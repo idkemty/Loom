@@ -38,8 +38,15 @@ final class Painter {
     }
 
     static func children(_ e: Element) -> [Element] {
-        let children = e.children.filter { !$0.style.hidden && !$0.style.maskContent && e.hostsChosenAlternative($0) }
-        guard children.contains(where: { $0.style.zIndex != 0 }) else { return children }
+        var children = e.children
+        var whole = e.kind != .fits, layered = false
+        for child in children {
+            let s = child.style
+            if s.hidden || s.maskContent { whole = false }
+            if s.zIndex != 0 { layered = true }
+        }
+        if !whole { children = children.filter { !$0.style.hidden && !$0.style.maskContent && e.hostsChosenAlternative($0) } }
+        guard layered else { return children }
         return children.enumerated().sorted { ($0.element.style.zIndex, $0.offset) < ($1.element.style.zIndex, $1.offset) }.map(\.element)
     }
 
@@ -56,7 +63,7 @@ final class Painter {
         let s = e.style
         if s.hidden { return }
         if e.kind.isTransparent {
-            for c in Self.children(e) { draw(c, canvas, visible) }
+            for c in Reach.rows(e, Self.children(e), in: Reach.Window(visible, in: canvas.t)) { draw(c, canvas, visible) }
             return
         }
         var c = canvas

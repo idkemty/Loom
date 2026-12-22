@@ -12,6 +12,7 @@ final class Screen: LoomRuntimeDelegate {
     private let clock: Clock
     private let mock: Mock
     private let environment: Environment
+    private lazy var appears = document.nodes.contains { $0.prop(.onAppear) != nil }
     private let type: Typesetter
     private let images: Images
     private let painter: Painter
@@ -145,6 +146,7 @@ final class Screen: LoomRuntimeDelegate {
     }
 
     private func appear(_ root: Element) -> Bool {
+        guard appears else { return false }
         var found: [(Element, Int32)] = []
         var present = Set<ObjectIdentifier>()
         root.forEachDescendant { e in
@@ -208,7 +210,7 @@ final class Screen: LoomRuntimeDelegate {
         let s = e.style
         if s.hidden { return nil }
         if e.kind.isTransparent {
-            for c in Painter.children(e).reversed() { if let found = hit(c, p, match) { return found } }
+            for c in Reach.rows(e, Painter.children(e), in: Reach.Window(around: p)).reversed() { if let found = hit(c, p, match) { return found } }
             return nil
         }
         guard let back = Painter.pose(e).inverse else { return nil }
@@ -470,6 +472,7 @@ final class Screen: LoomRuntimeDelegate {
     }
 
     private func more(_ scroll: Element) {
+        guard runtime.hasLoadMore else { return }
         let withinThreshold = scroll.maxScrollOffset - scroll.scrollOffset.y < 400
         scroll.forEachDescendant { e in
             guard let fields = e.style.loadMore.fields else { return }
