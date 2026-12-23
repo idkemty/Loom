@@ -49,6 +49,17 @@ final class SidebarListTests: XCTestCase {
         XCTAssertFalse(SidebarList([]).hasNoMatches)
     }
 
+    func testASectionIsOpenWhileAFilterShowsItsItems() {
+        var list = list()
+        XCTAssertTrue(list.toggleSection(at: 1))
+        _ = list.filter("alpha")
+        XCTAssertFalse(list.isCollapsed("Pages"))
+        XCTAssertFalse(list.toggleSection(at: 0))
+        _ = list.filter("")
+        XCTAssertTrue(list.isCollapsed("Pages"))
+        XCTAssertNil(list.row(of: 1))
+    }
+
     func testAFilterThatMatchesEverythingChangesOnlyTheCount() {
         var list = SidebarList([SidebarEntry(title: "A", subtitle: "", section: "Kit"), SidebarEntry(title: "B", subtitle: "", section: "Kit")])
         XCTAssertEqual(list.filter("kit"), .init(count: "2/2", changesRows: false))

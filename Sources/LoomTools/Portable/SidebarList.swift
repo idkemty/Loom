@@ -43,7 +43,7 @@ struct SidebarList {
 
     func row(of index: Int) -> Int? { rows.firstIndex(of: .item(index)) }
 
-    func isCollapsed(_ section: String) -> Bool { collapsed.contains(section) }
+    func isCollapsed(_ section: String) -> Bool { query.isEmpty && collapsed.contains(section) }
 
     func height(ofRow row: Int, selected: Bool) -> CGFloat {
         switch rows[row] {
@@ -53,7 +53,7 @@ struct SidebarList {
     }
 
     mutating func toggleSection(at row: Int) -> Bool {
-        guard rows.indices.contains(row), case let .header(section, _) = rows[row] else { return false }
+        guard query.isEmpty, rows.indices.contains(row), case let .header(section, _) = rows[row] else { return false }
         collapsed.formSymmetricDifference([section])
         rebuild()
         return true
@@ -86,7 +86,7 @@ struct SidebarList {
             let section = entries[index].section
             if !section.isEmpty && section != current { rows.append(.header(section, counts[section] ?? 0)) }
             current = section
-            if !query.isEmpty || !collapsed.contains(section) { rows.append(.item(index)) }
+            if !isCollapsed(section) { rows.append(.item(index)) }
         }
     }
 
