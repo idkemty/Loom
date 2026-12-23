@@ -34,18 +34,10 @@ public final class LoomEditorBrowserView: NSView, NSTableViewDataSource, NSTable
     public private(set) var openTabs: [Int] = []
     public private(set) var isSidebarVisible: Bool
     public private(set) var hoveredSidebarRow: Int?
-    public var filterQuery: String { currentFilterQuery }
+    public var filterQuery: String { sidebar.query }
 
     private let items: [LoomEditorBrowserItem]
-    private var shown: [Int]
-    private var rows: [Row] = []
-    private var collapsedSections: Set<String> = []
-    private var currentFilterQuery = ""
-
-    private enum Row {
-        case header(String, Int)
-        case item(Int)
-    }
+    private var sidebar: SidebarList
 
     private let split = NSSplitView()
     private let sidebarEffect = NSVisualEffectView()
@@ -90,14 +82,13 @@ public final class LoomEditorBrowserView: NSView, NSTableViewDataSource, NSTable
 
     public init(items: [LoomEditorBrowserItem], selected: Int = 0, frame: NSRect = NSRect(x: 0, y: 0, width: 1440, height: 820), warmCapacity: Int = 4, cacheIdentity: (() -> AnyHashable?)? = nil, layoutStore: LoomEditorLayoutStore = .shared) {
         self.items = items
-        self.shown = Array(items.indices)
+        sidebar = SidebarList(items.map { SidebarEntry(title: $0.title, subtitle: $0.subtitle, section: $0.section) })
         self.warmCapacity = max(0, warmCapacity)
         self.cacheIdentity = cacheIdentity
         self.identity = cacheIdentity?()
         self.layoutStore = layoutStore
         self.isSidebarVisible = !layoutStore.sidebarCollapsed
         super.init(frame: frame)
-        rebuildRows()
         build()
         applySidebarAppearance()
         layoutSubtreeIfNeeded()
@@ -136,7 +127,7 @@ public final class LoomEditorBrowserView: NSView, NSTableViewDataSource, NSTable
 
     private func refreshVisibleRowsAppearance() {
         let dark = isDark
-        for rowIndex in 0..<rows.count {
+        for rowIndex in 0..<sidebar.rows.count {
             if let rowView = list.rowView(atRow: rowIndex, makeIfNecessary: false) as? SidebarRowView {
                 rowView.isDark = dark
                 rowView.needsDisplay = true
@@ -413,10 +404,7 @@ public final class LoomEditorBrowserView: NSView, NSTableViewDataSource, NSTable
     }
 
     public func setHoveredSidebarRow(_ row: Int?) {
-        let valid = row.flatMap { r -> Int? in
-            guard r >= 0, r < rows.count, case .item = rows[r] else { return nil }
-            return r
-        }
+        let valid = row.flatMap { sidebar.item(at: $0) == nil ? nil : $0 }
         guard valid != hoveredSidebarRow else { return }
         let previous = hoveredSidebarRow
         hoveredSidebarRow = valid
@@ -426,19 +414,19 @@ public final class LoomEditorBrowserView: NSView, NSTableViewDataSource, NSTable
     }
 
     public func sidebarRowHeight(forItemIndex index: Int) -> CGFloat? {
-        guard let r = row(of: index) else { return nil }
+        guard let r = sidebar.row(of: index) else { return nil }
         return tableView(list, heightOfRow: r)
     }
 
     public func sidebarRowRectInWindow(forItemIndex index: Int) -> NSRect? {
-        guard isSidebarVisible, let r = row(of: index), r >= 0, r < rows.count else { return nil }
+        guard isSidebarVisible, let r = sidebar.row(of: index) else { return nil }
         let rect = list.rect(ofRow: r)
         guard !rect.isEmpty else { return nil }
         return list.convert(rect.insetBy(dx: 8, dy: 1), to: nil)
     }
 
     public func sidebarRowShowsSecondaryText(forItemIndex index: Int) -> Bool {
-        guard let r = row(of: index),
+        guard let r = sidebar.row(of: index),
               let cell = list.view(atColumn: 0, row: r, makeIfNecessary: true) as? SidebarItemCellView else {
             return false
         }
@@ -446,7 +434,7 @@ public final class LoomEditorBrowserView: NSView, NSTableViewDataSource, NSTable
     }
 
     private func updateRowVisualState(_ rowIndex: Int) {
-        guard rowIndex >= 0, rowIndex < rows.count else { return }
+        guard rowIndex >= 0, rowIndex < sidebar.rows.count else { return }
         let selected = list.selectedRow == rowIndex
         let hovered = hoveredSidebarRow == rowIndex
         if let rowView = list.rowView(atRow: rowIndex, makeIfNecessary: false) as? SidebarRowView {
@@ -573,44 +561,13 @@ public final class LoomEditorBrowserView: NSView, NSTableViewDataSource, NSTable
         layoutStore.sidebarWidth = sidebarEffect.frame.width
     }
 
-    private func rebuildRows() {
-        rows = []
-        var sectionCounts: [String: Int] = [:]
-        for i in shown { sectionCounts[items[i].section, default: 0] += 1 }
-        var section: String?
-        let filtering = !currentFilterQuery.isEmpty
-        for i in shown {
-            let sec = items[i].section
-            if !sec.isEmpty && sec != section {
-                rows.append(.header(sec, sectionCounts[sec] ?? 0))
-            }
-            section = sec
-            if filtering || !collapsedSections.contains(sec) {
-                rows.append(.item(i))
-            }
-        }
-    }
-
-    private func row(of index: Int) -> Int? {
-        rows.firstIndex { if case let .item(i) = $0 { return i == index } else { return false } }
-    }
-
-    public var selectedIndex: Int? {
-        let r = list.selectedRow
-        guard r >= 0 && r < rows.count, case let .item(i) = rows[r] else { return nil }
-        return i
-    }
+    public var selectedIndex: Int? { sidebar.item(at: list.selectedRow) }
 
     public func select(_ index: Int) {
         guard items.indices.contains(index) else { return }
-        let sec = items[index].section
-        if collapsedSections.contains(sec) {
-            collapsedSections.remove(sec)
-            rebuildRows()
-            list.reloadData()
-        }
+        if sidebar.expandSection(of: index) { list.reloadData() }
         let previousRow = list.selectedRow
-        if let row = row(of: index) {
+        if let row = sidebar.row(of: index) {
             selectingRow = true
             list.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             refreshSelectionHeights(previous: previousRow, current: row)
@@ -622,8 +579,8 @@ public final class LoomEditorBrowserView: NSView, NSTableViewDataSource, NSTable
 
     private func refreshSelectionHeights(previous: Int, current: Int) {
         var changed = IndexSet()
-        if previous >= 0 && previous < rows.count { changed.insert(previous) }
-        if current >= 0 && current < rows.count { changed.insert(current) }
+        if previous >= 0 && previous < sidebar.rows.count { changed.insert(previous) }
+        if current >= 0 && current < sidebar.rows.count { changed.insert(current) }
         if !changed.isEmpty {
             list.noteHeightOfRows(withIndexesChanged: changed)
             for idx in changed {
@@ -858,61 +815,37 @@ public final class LoomEditorBrowserView: NSView, NSTableViewDataSource, NSTable
     }
 
     static func sectionIcon(_ section: String) -> String {
-        let lower = section.lowercased()
-        if let icon = LoomHostProfile.current.tooling.browserSectionIcons.first(where: { lower.contains($0.match) }) { return icon.symbol }
-        if lower.contains("assistant") { return "sparkles" }
-        if lower.contains("plugin") { return "puzzlepiece.extension" }
-        if lower.contains("game") { return "gamecontroller" }
-        if lower.contains("tool") { return "wrench.and.screwdriver" }
-        if lower.contains("3d") { return "cube" }
-        if lower.contains("2d") { return "atom" }
-        if lower.contains("basic") { return "square.grid.2x2" }
-        return "doc.text"
+        SidebarList.icon(for: section, host: LoomHostProfile.current.tooling.browserSectionIcons)
     }
 
     @objc private func sidebarClicked() {
-        let clicked = list.clickedRow
-        guard clicked >= 0 && clicked < rows.count, case let .header(section, _) = rows[clicked] else { return }
-        if collapsedSections.contains(section) { collapsedSections.remove(section) }
-        else { collapsedSections.insert(section) }
+        guard sidebar.toggleSection(at: list.clickedRow) else { return }
         let current = requested
-        rebuildRows()
         selectingRow = true
         list.reloadData()
-        if let current, let r = row(of: current) {
+        if let current, let r = sidebar.row(of: current) {
             list.selectRowIndexes(IndexSet(integer: r), byExtendingSelection: false)
             refreshSelectionHeights(previous: -1, current: r)
         }
         selectingRow = false
     }
 
-    public func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+    public func numberOfRows(in tableView: NSTableView) -> Int { sidebar.rows.count }
 
     public func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool {
         false
     }
 
     public func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
-        if case .header = rows[row] { return false }
-        return true
+        sidebar.item(at: row) != nil
     }
 
     public func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        switch rows[row] {
-        case .header:
-            return row == 0 ? 24 : 30
-        case let .item(index):
-            if tableView.selectedRow == row && !items[index].subtitle.isEmpty {
-                return 44
-            }
-            return 32
-        }
+        sidebar.height(ofRow: row, selected: tableView.selectedRow == row)
     }
 
     public func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        if case .header = rows[row] {
-            return NSTableRowView()
-        }
+        guard sidebar.item(at: row) != nil else { return NSTableRowView() }
         let id = NSUserInterfaceItemIdentifier("sidebar.row")
         let rowView = (tableView.makeView(withIdentifier: id, owner: nil) as? SidebarRowView) ?? SidebarRowView(identifier: id)
         rowView.isDark = isDark
@@ -922,11 +855,11 @@ public final class LoomEditorBrowserView: NSView, NSTableViewDataSource, NSTable
     }
 
     public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        switch rows[row] {
+        switch sidebar.rows[row] {
         case let .header(title, count):
             let id = NSUserInterfaceItemIdentifier("sidebar.header")
             let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? SidebarSectionHeaderCell) ?? SidebarSectionHeaderCell(identifier: id)
-            cell.configure(title: title, count: count, collapsed: collapsedSections.contains(title), isFirst: row == 0, dark: isDark)
+            cell.configure(title: title, count: count, collapsed: sidebar.isCollapsed(title), isFirst: row == 0, dark: isDark)
             return cell
         case let .item(index):
             let item = items[index]
@@ -958,25 +891,16 @@ public final class LoomEditorBrowserView: NSView, NSTableViewDataSource, NSTable
     }
 
     private func applySearchFilter(_ raw: String) {
-        let previousQuery = currentFilterQuery.lowercased()
-        currentFilterQuery = raw
-        let query = raw.lowercased()
-        guard query != previousQuery else { return }
-        let matches = items.indices.filter { query.isEmpty || items[$0].title.lowercased().contains(query) || items[$0].subtitle.lowercased().contains(query) || items[$0].section.lowercased().contains(query) }
-        let filterModeChanged = query.isEmpty != previousQuery.isEmpty
-        if filterModeChanged || matches.count != shown.count {
-            sidebarCount.stringValue = query.isEmpty ? "\(items.count)" : "\(matches.count)/\(items.count)"
-        }
-        guard matches != shown || (filterModeChanged && !collapsedSections.isEmpty) else { return }
+        let change = sidebar.filter(raw)
+        if let count = change.count { sidebarCount.stringValue = count }
+        guard change.changesRows else { return }
         let current = requested
-        shown = matches
-        emptySearchView.isHidden = !shown.isEmpty || items.isEmpty
+        emptySearchView.isHidden = !sidebar.hasNoMatches
         listScroll.isHidden = !emptySearchView.isHidden
         hoveredSidebarRow = nil
-        rebuildRows()
         selectingRow = true
         list.reloadData()
-        if let current = current, let row = row(of: current) {
+        if let current, let row = sidebar.row(of: current) {
             list.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             lastSelectedRow = row
             refreshSelectionHeights(previous: -1, current: row)
@@ -993,7 +917,7 @@ public final class LoomEditorBrowserView: NSView, NSTableViewDataSource, NSTable
             if sidebarEffect.bounds.contains(inSidebar) {
                 let inList = list.convert(point, from: nil)
                 let hitRow = list.row(at: inList)
-                if hitRow >= 0, hitRow < rows.count, case let .item(index) = rows[hitRow] {
+                if let index = sidebar.item(at: hitRow) {
                     let item = items[index]
                     let isPlugin = item.pluginID != nil || item.pluginContext != nil
                         || item.section.lowercased().contains("plugin")
@@ -1090,6 +1014,223 @@ public enum LoomEditorBrowserWindow {
         }
         objc_setAssociatedObject(window, &WindowCloseObserver.key, observer, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         return window
+    }
+}
+
+final class SidebarHeaderDragView: NSView {
+    override func mouseDown(with event: NSEvent) {
+        if let window {
+            window.performDrag(with: event)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+}
+
+final class SidebarTableView: NSTableView {
+    var onHoverRow: ((Int?) -> Void)?
+    private var hoverArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        let r = row(at: local)
+        onHoverRow?(r >= 0 ? r : nil)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverRow?(nil)
+    }
+}
+
+final class SidebarRowView: NSTableRowView {
+    var isDark = false
+    var isRowSelected = false
+    var isHovered = false
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        selectionHighlightStyle = .none
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        guard isRowSelected || isHovered else { return }
+        guard let pill = SidebarPill.rect(in: bounds) else { return }
+        let path = NSBezierPath(roundedRect: pill, xRadius: SidebarPill.radius, yRadius: SidebarPill.radius)
+        if isRowSelected {
+            EditorDesign.listSelection(dark: isDark).setFill()
+        } else {
+            EditorDesign.listHover(dark: isDark).setFill()
+        }
+        path.fill()
+    }
+
+    override func drawSelection(in dirtyRect: NSRect) {}
+}
+
+final class SidebarItemCellView: NSTableCellView {
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let inlineDetailLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let textStack = NSStackView()
+    private let topRow = NSStackView()
+
+    private var rawSubtitle = ""
+    private var look = SidebarItemLook(subtitle: "", selected: false, hovered: false)
+
+    var isShowingSecondaryText: Bool {
+        !subtitleLabel.isHidden || !inlineDetailLabel.isHidden
+    }
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+
+        inlineDetailLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        inlineDetailLabel.lineBreakMode = .byTruncatingTail
+        inlineDetailLabel.setContentCompressionResistancePriority(.defaultLow - 1, for: .horizontal)
+        inlineDetailLabel.isHidden = true
+
+        subtitleLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.isHidden = true
+
+        topRow.orientation = .horizontal
+        topRow.alignment = .centerY
+        topRow.spacing = 6
+        topRow.addArrangedSubview(titleLabel)
+        topRow.addArrangedSubview(inlineDetailLabel)
+
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 1
+        textStack.addArrangedSubview(topRow)
+        textStack.addArrangedSubview(subtitleLabel)
+
+        for v in [iconView, textStack] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 17),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 15),
+            iconView.heightAnchor.constraint(equalToConstant: 15),
+            textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 9),
+            textStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(title: String, subtitle: String, icon: String, selected: Bool, hovered: Bool, dark: Bool) {
+        rawSubtitle = subtitle
+        titleLabel.stringValue = title
+        inlineDetailLabel.stringValue = subtitle
+        subtitleLabel.stringValue = subtitle
+        iconView.image = EditorDesign.symbolImage(icon, pointSize: 13.5, weight: .medium)
+        toolTip = subtitle.isEmpty ? nil : subtitle
+        setState(selected: selected, hovered: hovered, dark: dark)
+    }
+
+    func setState(selected: Bool, hovered: Bool, dark: Bool) {
+        look = SidebarItemLook(subtitle: rawSubtitle, selected: selected, hovered: hovered)
+        subtitleLabel.isHidden = !look.showsSubtitle
+        inlineDetailLabel.isHidden = !look.showsInlineDetail
+        applyAppearance(dark: dark)
+    }
+
+    func applyAppearance(dark: Bool) {
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: look.isBold ? .semibold : .regular)
+        titleLabel.textColor = Self.color(look.title, dark: dark)
+        subtitleLabel.textColor = Self.color(look.subtitle, dark: dark)
+        inlineDetailLabel.textColor = Self.color(look.inlineDetail, dark: dark)
+        if #available(macOS 10.14, *) { iconView.contentTintColor = Self.color(look.icon, dark: dark) }
+    }
+
+    private static func color(_ ink: SidebarItemLook.Ink, dark: Bool) -> NSColor {
+        switch ink {
+        case .selection: return EditorDesign.listSelectionText(dark: dark)
+        case .dimmedSelection: return EditorDesign.listSelectionText(dark: dark).withAlphaComponent(SidebarItemLook.dimmed)
+        case .text: return EditorDesign.text(dark: dark)
+        case .secondary: return EditorDesign.secondary(dark: dark)
+        case .muted: return EditorDesign.muted(dark: dark)
+        case .accent: return EditorDesign.accent(dark: dark)
+        }
+    }
+}
+
+final class SidebarSectionHeaderCell: NSTableCellView {
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let countLabel = NSTextField(labelWithString: "")
+    private let chevron = NSImageView()
+    private var topOffset: NSLayoutConstraint?
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        titleLabel.lineBreakMode = .byTruncatingTail
+        countLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        for v in [titleLabel, countLabel, chevron] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        let titleY = titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 2)
+        topOffset = titleY
+        NSLayoutConstraint.activate([
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            titleY,
+            countLabel.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 6),
+            countLabel.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            chevron.leadingAnchor.constraint(equalTo: countLabel.trailingAnchor, constant: 4),
+            chevron.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            chevron.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            chevron.widthAnchor.constraint(equalToConstant: 8),
+            chevron.heightAnchor.constraint(equalToConstant: 8),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(title: String, count: Int, collapsed: Bool, isFirst: Bool, dark: Bool) {
+        topOffset?.constant = isFirst ? 1 : 4
+        titleLabel.stringValue = title.uppercased()
+        countLabel.stringValue = "\(count)"
+        chevron.image = EditorDesign.symbolImage(collapsed ? "chevron.right" : "chevron.down", pointSize: 8, weight: .semibold)
+        applyAppearance(dark: dark)
+    }
+
+    func applyAppearance(dark: Bool) {
+        let color = EditorDesign.sectionHeader(dark: dark)
+        let current = titleLabel.stringValue
+        if !current.isEmpty {
+            LoomCoreTextBackend.Label(current, font: .systemFont(ofSize: 11, weight: .medium),
+                                      color: color.cgColor, kern: 0.4).apply(to: titleLabel)
+        }
+        countLabel.textColor = EditorDesign.muted(dark: dark)
+        if #available(macOS 10.14, *) { chevron.contentTintColor = EditorDesign.muted(dark: dark) }
     }
 }
 
