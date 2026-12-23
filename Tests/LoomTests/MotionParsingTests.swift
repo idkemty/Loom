@@ -1,5 +1,6 @@
 import XCTest
 @testable import LoomCore
+@testable import LoomCompiler
 
 final class MotionParsingTests: XCTestCase {
     func testTimingParseNamedBezierStringsListsAndRejections() {
@@ -40,6 +41,19 @@ final class MotionParsingTests: XCTestCase {
         XCTAssertNil(LoomTiming.parse(.list([.double(0), .double(0), .double(1)])))
         XCTAssertNil(LoomTiming.parse(.list([.double(0), .double(.nan), .double(1), .double(1)])))
         XCTAssertNil(LoomTiming.parse(.list([.double(0), .string("x"), .double(1), .double(1)])))
+    }
+
+    func testASpringOfAnyMassOrResponseSettles() throws {
+        let far = Value.double(1e300), records: [LoomRecord] = [
+            ["stiffness": 100, "mass": far], ["stiffness": 0, "mass": .double(.infinity)], ["stiffness": 100, "mass": .double(.nan)],
+            ["response": far], ["spring": .double(.infinity), "bounce": .double(.nan)], ["curve": "spring", "bounce": far]
+        ]
+        for record in records {
+            let (duration, curve) = LoomCurve.parse(.record(record))
+            guard case let .spring(mass, stiffness, _, _) = try XCTUnwrap(curve).kind else { return XCTFail("\(record)") }
+            XCTAssertGreaterThan((stiffness / mass).squareRoot(), 0.0009, "\(record)")
+            XCTAssertLessThanOrEqual(duration, 4, "\(record)")
+        }
     }
 
     func testCurveParsePresetsRecordsAndFallbacks() {
@@ -117,6 +131,87 @@ final class MotionParsingTests: XCTestCase {
         XCTAssertEqual(LoomCurve.parse(.bool(false)).0, 0)
         XCTAssertEqual(LoomCurve.parse(.null).0, 0)
         XCTAssertEqual(LoomCurve.parse(.double(0.75)).0, 0.75)
+    }
+
+    func testAnimationModifierLabelsAndFirstArgumentCompileIntoCurves() throws {
+        func animationValue(_ modifier: String) throws -> Value {
+            let document = try LoomCompiler.compile("Rect().\(modifier)")
+            let prop = try XCTUnwrap(document.nodes.flatMap(\.props).first { $0.key == .animation })
+            guard case let .constant(value) = prop.value else { throw XCTSkip("animation was not constant") }
+            return value
+        }
+        let spring = LoomCurve.spring(response: 0.5, bounce: 0)
+        let labeled = LoomCurve.parse(try animationValue("animation(duration: 0.4, curve: .spring)"))
+        XCTAssertEqual(labeled.0, 0.4)
+        guard case let .spring(mass, stiffness, damping, _) = spring.kind else { return XCTFail("expected a spring") }
+        XCTAssertEqual(labeled.1, LoomCurve(kind: .spring(mass: mass, stiffness: stiffness, damping: damping, springDuration: spring.duration), duration: 0.4, delay: 0))
+        XCTAssertNil(LoomCurve.parse(try animationValue("animation(duration: 0, curve: .spring)")).1)
+
+        let unlabeledCurve = LoomCurve.parse(try animationValue("animation(.spring, delay: 0.1)"))
+        XCTAssertEqual(unlabeledCurve.0, spring.duration)
+        XCTAssertEqual(unlabeledCurve.1, LoomCurve(kind: spring.kind, duration: spring.duration, delay: 0.1))
+
+        let unlabeledDuration = LoomCurve.parse(try animationValue("animation(0.4, curve: \"easeOut\")"))
+        XCTAssertEqual(unlabeledDuration.0, 0.4)
+        XCTAssertEqual(unlabeledDuration.1, LoomCurve(kind: .timing("easeOut"), duration: 0.4, delay: 0))
+
+        let delayed = LoomCurve.parse(try animationValue("animation(0.4, delay: 0.1)"))
+        XCTAssertEqual(delayed.0, 0.4)
+        XCTAssertEqual(delayed.1, LoomCurve(kind: .timing("default"), duration: 0.4, delay: 0.1))
+    }
+
+    func testACurveWrittenAsACallKeepsItsNameAndArguments() throws {
+        func style(_ modifier: String) throws -> ElementStyle {
+            let runtime = LoomRuntime(document: try LoomCompiler.compile("state on = true\nRect().\(modifier)"))
+            _ = runtime.flush()
+            return runtime.root.style
+        }
+        func assertSame(_ call: String, _ labels: String, line: UInt = #line) throws {
+            let written = try style("animation(\(call))"), expected = try style("animation(\(labels))")
+            XCTAssertEqual(written.animationCurve, expected.animationCurve, call, line: line)
+            XCTAssertEqual(written.animation, expected.animation, call, line: line)
+            XCTAssertEqual(try style("colorAnimation(\(call))").colorCurve, expected.animationCurve, call, line: line)
+        }
+        try assertSame(".linear(duration: 0.4)", "duration: 0.4, curve: .linear")
+        try assertSame(".easeOut(0.4)", "duration: 0.4, curve: .easeOut")
+        try assertSame(".bouncy(duration: 0.4)", "duration: 0.4, curve: .bouncy")
+        try assertSame(".easeOut(duration: 0.4), delay: 0.1", "duration: 0.4, curve: .easeOut, delay: 0.1")
+        try assertSame("on ? .linear(duration: 0.4) : .spring, delay: 0.1", "duration: 0.4, curve: .linear, delay: 0.1")
+        try assertSame(".spring(response: 0.4, bounce: 0.2)", "spring: 0.4, bounce: 0.2")
+        try assertSame(".spring(response: 0.4, bounce: 0.2), delay: 0.1", "spring: 0.4, bounce: 0.2, delay: 0.1")
+        try assertSame("curve: .spring(response: 0.4), delay: 0.1", "spring: 0.4, delay: 0.1")
+        try assertSame(".spring(bounce: 0.3)", "spring: 0.5, bounce: 0.3")
+    }
+
+    func testASpringGivenByItsResponseTakesPlaybackDurations() throws {
+        func style(_ modifier: String) throws -> ElementStyle {
+            let runtime = LoomRuntime(document: try LoomCompiler.compile("Rect().\(modifier)"))
+            _ = runtime.flush()
+            return runtime.root.style
+        }
+        for name in ["animation", "colorAnimation"] {
+            func curve(_ arguments: String) throws -> LoomCurve? {
+                let style = try style("\(name)(\(arguments))")
+                return name == "animation" ? style.animationCurve : style.colorCurve
+            }
+            let named = try XCTUnwrap(curve(".spring(bounce: 0.2), duration: 0.2"))
+            XCTAssertEqual(named.duration, 0.2, name)
+            XCTAssertEqual(try curve(".spring(response: 0.5, bounce: 0.2), duration: 0.2"), named, name)
+            XCTAssertEqual(try curve("spring: 0.5, bounce: 0.2, duration: 0.2"), named, name)
+            let both = try XCTUnwrap(curve("spring: 0.5, bounce: 0.2, springDuration: 0.4, duration: 0.2, delay: 0.1"))
+            XCTAssertEqual(both.duration, 0.2, name)
+            XCTAssertEqual(both.delay, 0.1, name)
+            guard case let .spring(mass, stiffness, damping, length) = both.kind, case let .spring(m, k, c, _) = named.kind else { return XCTFail(name) }
+            XCTAssertEqual([mass, stiffness, damping], [m, k, c], name)
+            XCTAssertEqual(length, 0.4, name)
+            XCTAssertNil(try curve("spring: 0.5, bounce: 0.2, springDuration: 0.5, duration: 0"), name)
+            XCTAssertNil(try curve(".spring(response: 0.5, bounce: 0.2), duration: 0"), name)
+            XCTAssertNil(try curve("spring: 0.5, springDuration: 0, duration: 0.2"), name)
+            XCTAssertEqual(try curve("spring: 0.5, bounce: 0.2, springDuration: 0.3"), try curve("spring: 0.5, bounce: 0.2"), name)
+            XCTAssertNotNil(try curve("spring: 0.5, bounce: 0.2"), name)
+        }
+        XCTAssertEqual(try style("animation(.spring(response: 0.5, bounce: 0.2), duration: 0.2)").animation, 0.2)
+        XCTAssertEqual(try style("animation(spring: 0.5, bounce: 0.2, springDuration: 0.5, duration: 0)").animation, 0)
     }
 
     func testKeyframesParseTracksAliasesCurvesAndBounds() {
@@ -224,6 +319,12 @@ final class MotionParsingTests: XCTestCase {
             ])),
         ]))
         XCTAssertEqual(LoomKeyframes.parse(manySpans)?.times?.count, LoomKeyframes.maxFrames)
+    }
+
+    func testKeyframeCopiesClampAHugeCountWithoutTrapping() {
+        let ramp = Value.list([.int(0), .int(1)])
+        let copies = LoomKeyframeCopies.parse(.record(["count": .double(1e30), "spacing": ramp, "counts": ramp, "alpha": ramp]))
+        XCTAssertEqual(copies?.count, 64)
     }
 
     func testKeyframeFallGridPreservesFiniteInteriorPoints() {

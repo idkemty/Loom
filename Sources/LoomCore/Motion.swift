@@ -8,7 +8,7 @@ public enum LoomTiming: Hashable {
     public static func parse(_ v: Value?) -> LoomTiming? {
         switch v {
         case let .string(name)?:
-            if LoomCurve.timings.contains(name) { return .named(name) }
+            if LoomCurve.Preset(rawValue: name) != nil { return .named(name) }
             return parseCubicBezier(name)
         case let .list(l)?:
             guard l.count == 4,
@@ -113,13 +113,21 @@ public enum LoomTiming: Hashable {
 public typealias LoomCurve = LoomAnimationTiming
 
 extension LoomCurve {
-    static let timings: Set<String> = ["linear", "easeIn", "easeOut", "easeInOut", "default"]
-
     public static func timed(_ timing: LoomTiming, duration: Double, delay: Double) -> LoomCurve {
         switch timing {
         case let .named(n): return LoomCurve(kind: .timing(n), duration: duration, delay: delay)
         case let .bezier(a, b, c, d): return LoomCurve(kind: .bezier(a, b, c, d), duration: duration, delay: delay)
         }
+    }
+
+    private static func spread(_ arguments: LoomRecord) -> LoomRecord {
+        for key in ["curve", "value"] {
+            guard case let .record(call)? = arguments[key] else { continue }
+            var rest = arguments
+            rest[key] = nil
+            return spread(call.merging(rest))
+        }
+        return arguments
     }
 
     public static func parse(_ v: Value) -> (Double, LoomCurve?) {
@@ -134,18 +142,27 @@ extension LoomCurve {
             case "snappy": let c = spring(response: 0.3, bounce: 0.15); return (c.duration, c)
             case "interactive": let c = spring(response: 0.15, bounce: 0); return (c.duration, c)
             default:
-                if timings.contains(name) { return (0.25, LoomCurve(kind: .timing(name), duration: 0.25, delay: 0)) }
+                if Preset(rawValue: name) != nil { return (0.25, LoomCurve(kind: .timing(name), duration: 0.25, delay: 0)) }
                 if let t = LoomTiming.parseCubicBezier(name) { return (0.25, timed(t, duration: 0.25, delay: 0)) }
                 return (Double(name) ?? 0, nil)
             }
-        case let .record(r):
+        case let .record(given):
+            let r = spread(given)
             let delay = max(0, r["delay"]?.asDouble ?? 0)
             if let response = r["spring"]?.asDouble ?? r["response"]?.asDouble {
-                let c = spring(response: response, bounce: r["bounce"]?.asDouble ?? 0, delay: delay)
+                var c = spring(response: response, bounce: r["bounce"]?.asDouble ?? 0, delay: delay)
+                if let duration = r["duration"]?.asDouble {
+                    let given = r["springDuration"]?.asDouble
+                    guard duration.isFinite, duration > 0, given.map({ $0.isFinite && $0 > 0 }) ?? true else { return (0, nil) }
+                    if case let .spring(mass, stiffness, damping, _) = c.kind {
+                        c.kind = .spring(mass: mass, stiffness: stiffness, damping: damping, springDuration: given.map { min(10, max(0.001, $0)) } ?? c.duration)
+                    }
+                    c.duration = min(10, duration)
+                }
                 return (c.duration, c)
             }
             if let stiffness = r["stiffness"]?.asDouble {
-                let mass = max(0.01, r["mass"]?.asDouble ?? 1)
+                let mass = min(maximumMass, max(0.01, r["mass"]?.asDouble ?? 1))
                 let k = max(0.01, stiffness)
                 let damping = max(0, r["damping"]?.asDouble ?? 2 * sqrt(k * mass))
                 if let springDuration = r["springDuration"]?.asDouble, let duration = r["duration"]?.asDouble {
@@ -159,8 +176,32 @@ extension LoomCurve {
                 let d = settling(mass: mass, stiffness: k, damping: damping)
                 return (d, LoomCurve(kind: .spring(mass: mass, stiffness: k, damping: damping), duration: d, delay: delay))
             }
-            let duration = max(0, min(10, r["duration"]?.asDouble ?? 0.25))
-            return (duration, timed(LoomTiming.parse(r["curve"]) ?? .named("default"), duration: duration, delay: delay))
+            let first = r["value"] ?? r["_0"]
+            let durationValue = r["duration"]?.asDouble ?? first?.asDouble
+            let duration = durationValue.map { max(0, min(10, $0)) }
+            let curveValue = r["curve"] ?? (first?.asDouble == nil ? first : nil) ?? r["case"]
+            if let name = curveValue?.asString {
+                let preset: LoomCurve?
+                switch name {
+                case "spring", "smooth": preset = spring(response: 0.5, bounce: r["bounce"]?.asDouble ?? 0, delay: delay)
+                case "bouncy": preset = spring(response: 0.5, bounce: 0.3, delay: delay)
+                case "snappy": preset = spring(response: 0.3, bounce: 0.15, delay: delay)
+                case "interactive": preset = spring(response: 0.15, bounce: 0, delay: delay)
+                default: preset = nil
+                }
+                if var preset {
+                    if let duration {
+                        guard duration > 0 else { return (0, nil) }
+                        if case let .spring(mass, stiffness, damping, _) = preset.kind {
+                            preset.kind = .spring(mass: mass, stiffness: stiffness, damping: damping, springDuration: preset.duration)
+                        }
+                        preset.duration = duration
+                    }
+                    return (preset.duration, preset)
+                }
+            }
+            let timedDuration = duration ?? 0.25
+            return (timedDuration, timed(LoomTiming.parse(curveValue) ?? .named("default"), duration: timedDuration, delay: delay))
         default:
             return (v.asDouble ?? (v.isTruthy ? 0.25 : 0), nil)
         }
@@ -298,7 +339,7 @@ public struct LoomKeyframeCopies: Hashable {
         guard let spacing = numbers("spacing"), let counts = numbers("counts"), let alpha = numbers("alpha"),
               spacing.count == counts.count, counts.count == alpha.count, spacing.count >= 2 else { return nil }
         let weights = (r["weights"]?.asList ?? []).prefix(64).map { ($0.asList ?? []).prefix(64).map { $0.asDouble ?? 0 } }
-        return LoomKeyframeCopies(count: min(64, Int(count)), spacing: spacing, counts: counts, alpha: alpha, weights: weights, color: r["color"] ?? .string("secondary"))
+        return LoomKeyframeCopies(count: Int(min(64, count)), spacing: spacing, counts: counts, alpha: alpha, weights: weights, color: r["color"] ?? .string("secondary"))
     }
 }
 
@@ -309,6 +350,11 @@ public struct LoomKeyframes: Hashable {
     public static let colorTracks = ["background", "foreground"]
     public static let listTracks = ["path", "gradientColors", "gradientStops", "text", "matrix", "maskRect"]
     public static let maxFrames = 512
+    public static let options: Set<String> = {
+        let named = tracks + colorTracks + listTracks + ["dashPhase", "color"]
+        return Set(named + named.map { $0 + "Curve" } + ["maskCurve", "params", "events", "fall", "copies", "timeline", "times", "duration", "delay", "curve", "curves", "repeat", "autoreverse",
+                                                       "restart", "since", "phase", "offset", "settle", "sampled", "maskInvert"])
+    }()
 
     public var values: [String: [Double]]
     public var colors: [String: [Value]] = [:]
@@ -419,7 +465,7 @@ public struct LoomKeyframes: Hashable {
         }
         var curves: [LoomTiming]?
         if let list = r["curves"]?.asList, !list.isEmpty {
-            curves = list.prefix(64).map { LoomTiming.parse($0) ?? .named("linear") }
+            curves = list.prefix(maxFrames).map { LoomTiming.parse($0) ?? .named("linear") }
         }
         var k = LoomKeyframes(values: values, times: times, duration: max(0.01, min(60, r["duration"]?.asDouble ?? 1)), repeatCount: repeatCount, autoreverse: r["autoreverse"]?.isTruthy ?? false, delay: max(0, r["delay"]?.asDouble ?? 0), timing: LoomTiming.parse(r["curve"]) ?? .named("linear"), curves: curves)
         k.colors = colors
@@ -478,47 +524,14 @@ public struct LoomTimingCurve {
     public init(_ timing: LoomTiming) {
         switch timing {
         case let .bezier(a, b, c, d): (x1, y1, x2, y2) = (a, b, c, d)
-        case let .named(name):
-            switch name {
-            case "easeIn": (x1, y1, x2, y2) = (0.42, 0, 1, 1)
-            case "easeOut": (x1, y1, x2, y2) = (0, 0, 0.58, 1)
-            case "easeInOut": (x1, y1, x2, y2) = (0.42, 0, 0.58, 1)
-            case "default": (x1, y1, x2, y2) = (0.25, 0.1, 0.25, 1)
-            default: (x1, y1, x2, y2) = (0, 0, 1, 1)
-            }
+        case let .named(name): (x1, y1, x2, y2) = (LoomCurve.Preset(rawValue: name) ?? .linear).controlPoints
         }
-    }
-
-    private func bezier(_ t: Double, _ p1: Double, _ p2: Double) -> Double {
-        let u = 1 - t
-        return 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t
-    }
-
-    private func slope(_ t: Double, _ p1: Double, _ p2: Double) -> Double {
-        let u = 1 - t
-        return 3 * u * u * p1 + 6 * u * t * (p2 - p1) + 3 * t * t * (1 - p2)
     }
 
     public func value(at progress: Double) -> Double {
         let x = min(1, max(0, progress))
-        if x == 0 || x == 1 { return x }
-        var t = x
-        for _ in 0..<8 {
-            let error = bezier(t, x1, x2) - x
-            if abs(error) < 1e-7 { return bezier(t, y1, y2) }
-            let d = slope(t, x1, x2)
-            if abs(d) < 1e-6 { break }
-            t = min(1, max(0, t - error / d))
-        }
-        var low = 0.0, high = 1.0
-        t = x
-        for _ in 0..<40 {
-            let value = bezier(t, x1, x2)
-            if abs(value - x) < 1e-7 { break }
-            if value < x { low = t } else { high = t }
-            t = (low + high) / 2
-        }
-        return bezier(t, y1, y2)
+        if x == 0 || x == 1 || (x1 == y1 && x2 == y2) { return x }
+        return LoomCurve.bezier(x1, y1, x2, y2, x)
     }
 }
 
@@ -554,6 +567,7 @@ public struct LoomSpringCurve: Hashable {
     public func settlingTime(distance: Double, tolerance: Double, rate: Double = 120, limit: Double = 2) -> Double {
         guard distance.isFinite, tolerance.isFinite, rate.isFinite, limit.isFinite, rate > 0, limit > 0 else { return 0 }
         let distance = abs(distance)
+        guard distance > tolerance else { return 0 }
         let step = 1 / max(1, min(1000, rate))
         let limit = min(limit, 60)
         var time = limit

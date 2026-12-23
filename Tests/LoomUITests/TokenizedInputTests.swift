@@ -76,9 +76,9 @@ final class TokenizedInputTests: XCTestCase {
     func testHeightIncludesTheInputAtBothWrapBoundaries() {
         let font = NSFont.systemFont(ofSize: 14)
         for title in ["A", "A sufficiently long recipient name"] {
-            let token = LoomTokenizedView.line(title, font: font, color: nil, maxWidth: 1000).width + LoomTokenizedView.tokenChrome
-            let occupied = token + 4 * LoomTokenizedView.between.x
-            let width = min(occupied * 3 / 2, occupied + LoomTokenizedView.minInputWidth)
+            let token = LoomTokenizedView.line(title, font: font, color: nil, maxWidth: 1000).width + LoomTokenFlow.tokenChrome
+            let occupied = token + 4 * LoomTokenFlow.spacing.x
+            let width = min(occupied * 3 / 2, occupied + LoomTokenFlow.minimumInputWidth)
             XCTAssertEqual(LoomTokenizedView.height(titles: [title], width: width, font: font), 30)
             XCTAssertEqual(LoomTokenizedView.height(titles: [title], width: width - 1, font: font), 56)
         }
@@ -157,6 +157,18 @@ final class TokenizedInputTests: XCTestCase {
         XCTAssertTrue(v.perform(command: #selector(NSResponder.insertNewline(_:))))
     }
 
+    func testFocusIsReportedBeforeAnythingIsTyped() {
+        let (w, v) = make()
+        defer { w.close() }
+        var focus: [Bool] = []
+        v.onFocus = { focus.append($0) }
+        v.focus()
+        XCTAssertEqual(focus, [true])
+        XCTAssertTrue(v.isFocused)
+        w.makeFirstResponder(nil)
+        XCTAssertEqual(focus, [true, false])
+    }
+
     func testTypingClearsTheSelectionAndHidesThePlaceholder() {
         let (_, v) = make()
         var texts: [String] = []
@@ -168,6 +180,16 @@ final class TokenizedInputTests: XCTestCase {
         XCTAssertTrue(v.placeholder.isHidden)
         XCTAssertEqual(texts.last, "Hello")
         XCTAssertEqual(v.query, "Hello")
+    }
+
+    func testComposedTextHidesThePlaceholderUntilItIsCancelled() {
+        let (w, v) = make()
+        defer { w.close() }
+        let notFound = NSRange(location: NSNotFound, length: 0)
+        v.input.setMarkedText("n", selectedRange: NSRange(location: 1, length: 0), replacementRange: notFound)
+        XCTAssertTrue(v.placeholder.isHidden)
+        v.input.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: notFound)
+        XCTAssertFalse(v.placeholder.isHidden)
     }
 
     func testAnimatedChangesUseLegacyTimings() {

@@ -1,8 +1,16 @@
 #![forbid(unsafe_code)]
 
+mod frames;
+mod process;
+mod sound;
+mod stickers;
 mod video;
 
+pub use sound::{SOUND_RATE, decode_sound};
+pub use stickers::{STICKER_REST, loom_media_rest};
+
 use flate2::read::GzDecoder;
+use frames::Frames;
 use image::{
     AnimationDecoder, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::gif::GifDecoder,
 };
@@ -14,10 +22,11 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, LazyLock, Mutex},
 };
-use tlottie::{CPURenderer, Composition};
+use tlottie::Composition;
 
 const MAX_INPUT: usize = 32 << 20;
-const MAX_JSON: usize = 4 << 20;
+const MAX_INFO: usize = 128 << 10;
+pub const MAX_LOTTIE_JSON_BYTES: usize = 4 << 20;
 const MAX_EDGE: u32 = 8192;
 const MAX_PIXELS: usize = 16 << 20;
 const MAX_OUTPUT: usize = 256 << 20;
@@ -61,7 +70,20 @@ impl Size {
 
 enum Source {
     Pixels(Vec<u8>),
+    Frames(Frames),
     Sticker(Arc<Composition>),
+    Clip(video::Clip),
+}
+
+fn premultiply(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        let alpha = u16::from(pixel[3]);
+        if alpha < 255 {
+            for c in &mut pixel[..3] {
+                *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
+            }
+        }
+    }
 }
 
 struct Media {
@@ -95,13 +117,17 @@ impl Media {
             ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP => {
                 let mut reader = ImageReader::with_format(Cursor::new(data), format);
                 reader.limits(limits);
-                let decoder = reader.into_decoder().ok()?;
+                let mut decoder = reader.into_decoder().ok()?;
                 let (width, height) = decoder.dimensions();
-                let size = Size::new(width, height)?;
-                let pixels = image::DynamicImage::from_decoder(decoder)
-                    .ok()?
-                    .into_rgba8();
-                Self::raster(size, vec![0], 0, pixels.into_raw())
+                let mut size = Size::new(width, height)?;
+                let orientation = decoder
+                    .orientation()
+                    .unwrap_or(image::metadata::Orientation::NoTransforms);
+                let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+                image.apply_orientation(orientation);
+                let pixels = image.into_rgba8();
+                (size.width, size.height) = pixels.dimensions();
+                Self::still(size, pixels.into_raw())
             }
             _ => None,
         }
@@ -113,60 +139,85 @@ impl Media {
         let (width, height) = gif.dimensions();
         let size = Size::new(width, height)?;
         let mut starts = Vec::new();
-        let mut pixels = Vec::new();
+        let mut frames = Frames::new(size);
         let mut duration = 0;
         for frame in gif.into_frames() {
-            if starts.len() >= MAX_FRAMES || pixels.len() + size.bytes > MAX_OUTPUT {
+            if frames.full() {
                 return None;
             }
-            let frame = frame.ok()?;
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(image::ImageError::IoError(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof && !starts.is_empty() =>
+                {
+                    break;
+                }
+                Err(image::ImageError::Decoding(error))
+                    if error.format_hint()
+                        == image::error::ImageFormatHint::Exact(ImageFormat::Gif)
+                        && std::error::Error::source(&error).is_some_and(|source| {
+                            source.to_string() == "Unexpected End of File"
+                        })
+                        && !starts.is_empty() =>
+                {
+                    break;
+                }
+                Err(_) => return None,
+            };
             let (num, den) = frame.delay().numer_denom_ms();
             starts.push(duration);
             duration += (u64::from(num) * 1000 / u64::from(den)).max(10_000);
             if duration > MAX_DURATION {
                 return None;
             }
-            if pixels.capacity() > MAX_OUTPUT / 2 && pixels.capacity() - pixels.len() < size.bytes {
-                pixels.try_reserve_exact(MAX_OUTPUT - pixels.len()).ok()?;
-            }
-            pixels.extend_from_slice(frame.buffer());
+            frames.push(frame.into_buffer().into_raw())?;
         }
-        Self::raster(size, starts, duration, pixels)
+        Self::animation(starts, duration, frames)
     }
 
-    fn raster(size: Size, starts: Vec<u64>, duration: u64, mut pixels: Vec<u8>) -> Option<Self> {
-        if starts.is_empty()
-            || starts.len() > MAX_FRAMES
-            || duration > MAX_DURATION
-            || pixels.len() > MAX_OUTPUT
-            || pixels.len() != size.bytes * starts.len()
-        {
+    fn still(size: Size, mut pixels: Vec<u8>) -> Option<Self> {
+        if pixels.len() != size.bytes {
             return None;
         }
-        for pixel in pixels.chunks_exact_mut(4) {
-            let alpha = u16::from(pixel[3]);
-            if alpha < 255 {
-                for c in &mut pixel[..3] {
-                    *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
-                }
-            }
-        }
+        premultiply(&mut pixels);
         Some(Self {
             size,
-            starts,
-            duration,
+            starts: vec![0],
+            duration: 0,
             source: Source::Pixels(pixels),
         })
     }
 
+    fn animation(starts: Vec<u64>, duration: u64, frames: Frames) -> Option<Self> {
+        if starts.is_empty()
+            || starts.len() > MAX_FRAMES
+            || duration > MAX_DURATION
+            || starts.len() != frames.len()
+        {
+            return None;
+        }
+        Some(Self {
+            size: frames.size,
+            starts,
+            duration,
+            source: Source::Frames(frames.finish()),
+        })
+    }
+
     fn sticker(data: &[u8]) -> Option<Self> {
-        let json = read_bounded(GzDecoder::new(data), MAX_JSON)?;
+        Self::lottie(&read_bounded(GzDecoder::new(data), MAX_LOTTIE_JSON_BYTES)?)
+    }
+
+    fn lottie(json: &[u8]) -> Option<Self> {
+        if json.len() > MAX_LOTTIE_JSON_BYTES {
+            return None;
+        }
         let limits = tlottie::Limits {
-            max_input_bytes: MAX_JSON,
+            max_input_bytes: MAX_LOTTIE_JSON_BYTES,
             max_dimension: 1024,
             ..Default::default()
         };
-        let comp = Composition::parse(&json, &limits).ok()?;
+        let comp = Composition::parse(json, &limits).ok()?;
         let size = Size::new(comp.width, comp.height)?;
         let count = comp.frame_count();
         let rate = f64::from(comp.frame_rate);
@@ -186,37 +237,33 @@ impl Media {
         })
     }
 
-    fn render(&self, seconds: f64, out: &mut [u8]) -> Option<()> {
+    fn duration_seconds(&self) -> f64 {
+        match &self.source {
+            Source::Pixels(_) | Source::Frames(_) | Source::Clip(_) => {
+                self.duration as f64 / SECOND as f64
+            }
+            Source::Sticker(comp) => self.starts.len() as f64 / f64::from(comp.frame_rate),
+        }
+    }
+
+    fn index(&self, seconds: f64) -> Option<usize> {
         if !seconds.is_finite() {
             return None;
         }
-        let out = out.get_mut(..self.size.bytes)?;
         let time = (seconds * SECOND as f64).round() as u64;
-        let index = self
-            .starts
+        self.starts
             .partition_point(|&start| start <= time)
-            .checked_sub(1)?;
+            .checked_sub(1)
+    }
+
+    fn render(&self, seconds: f64, out: &mut [u8]) -> Option<()> {
+        let index = self.index(seconds)?;
+        let out = out.get_mut(..self.size.bytes)?;
         match &self.source {
-            Source::Pixels(pixels) => {
-                let start = index * self.size.bytes;
-                out.copy_from_slice(&pixels[start..start + self.size.bytes]);
-            }
-            Source::Sticker(comp) => {
-                let mut renderer = CPURenderer::from_shared(Arc::clone(comp));
-                let mut words = vec![0; self.size.bytes / 4];
-                renderer
-                    .render(
-                        index as f32,
-                        &mut words,
-                        self.size.width,
-                        self.size.height,
-                        Default::default(),
-                    )
-                    .ok()?;
-                for (dst, word) in out.chunks_exact_mut(4).zip(words) {
-                    dst.copy_from_slice(&word.to_le_bytes());
-                }
-            }
+            Source::Pixels(pixels) => out.copy_from_slice(pixels),
+            Source::Frames(frames) => frames.render(index, out),
+            Source::Clip(clip) => clip.render(index, &self.starts, out)?,
+            Source::Sticker(comp) => stickers::render(comp, index, self.size, out)?,
         }
         Some(())
     }
@@ -267,6 +314,10 @@ pub fn loom_media_open_bytes(data: slice::Ref<'_, u8>) -> u64 {
     register(|| Media::open(&data))
 }
 
+pub fn loom_media_open_lottie_json(json: &[u8]) -> u64 {
+    register(|| Media::lottie(json))
+}
+
 #[ffi_export]
 pub fn loom_media_close(id: u64) {
     if let Ok(mut registry) = REGISTRY.lock() {
@@ -290,26 +341,63 @@ pub fn loom_media_frame_count(id: u64) -> u32 {
 }
 
 #[ffi_export]
+pub fn loom_media_frame_start(id: u64, index: u32) -> f64 {
+    get(id)
+        .and_then(|m| m.starts.get(index as usize).map(|start| *start as f64 / SECOND as f64))
+        .unwrap_or(0.0)
+}
+
+#[ffi_export]
 pub fn loom_media_duration(id: u64) -> f64 {
-    get(id).map_or(0.0, |m| m.duration as f64 / SECOND as f64)
+    get(id).map_or(0.0, |m| m.duration_seconds())
 }
 
 #[ffi_export]
 pub fn loom_media_clock(id: u64, elapsed_seconds: f64, repeat: bool) -> f64 {
-    let duration = loom_media_duration(id);
-    if duration == 0.0 || !elapsed_seconds.is_finite() || elapsed_seconds <= 0.0 {
+    let Some(media) = get(id) else {
+        return 0.0;
+    };
+    if media.duration == 0 || !elapsed_seconds.is_finite() || elapsed_seconds <= 0.0 {
         return 0.0;
     }
+    let duration = media.duration_seconds();
     if !repeat {
         return elapsed_seconds.min(duration);
     }
-    let position = ((elapsed_seconds % duration) * SECOND as f64).round();
-    (position / SECOND as f64) % duration
+    let position = ((elapsed_seconds % duration) * SECOND as f64).round() as u64;
+    (position % media.duration) as f64 / SECOND as f64
 }
 
 pub fn loom_media_frame_at(id: u64, seconds: f64, mut rgba: slice::Mut<'_, u8>) -> bool {
     catch_unwind(AssertUnwindSafe(|| get(id)?.render(seconds, &mut rgba)))
         .is_ok_and(|result| result.is_some())
+}
+
+pub fn loom_media_frame_index(id: u64, seconds: f64) -> Option<usize> {
+    get(id)?.index(seconds)
+}
+
+pub fn loom_media_take_still(id: u64) -> Option<(u32, u32, Vec<u8>)> {
+    let mut registry = REGISTRY.lock().ok()?;
+    let still = registry
+        .items
+        .get(&id)
+        .is_some_and(|m| matches!(m.source, Source::Pixels(_)));
+    if !still {
+        return None;
+    }
+    let media = registry.items.remove(&id)?;
+    drop(registry);
+    let Size { width, height, .. } = media.size;
+    let pixels = match Arc::try_unwrap(media) {
+        Ok(Media { source: Source::Pixels(pixels), .. }) => pixels,
+        Ok(_) => return None,
+        Err(shared) => match &shared.source {
+            Source::Pixels(pixels) => pixels.clone(),
+            Source::Frames(_) | Source::Sticker(_) | Source::Clip(_) => return None,
+        },
+    };
+    Some((width, height, pixels))
 }
 
 #[ffi_export(rename = "loom_media_open_path")]

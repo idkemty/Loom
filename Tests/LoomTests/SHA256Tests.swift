@@ -1,8 +1,6 @@
+import Foundation
 import XCTest
 @testable import LoomCore
-#if canImport(CryptoKit)
-import CryptoKit
-#endif
 
 final class SHA256Tests: XCTestCase {
     private func hex(_ bytes: [UInt8]) -> String {
@@ -43,16 +41,42 @@ final class SHA256Tests: XCTestCase {
         }
     }
 
-    #if canImport(CryptoKit)
-    func testMatchesCryptoKitAcrossBlockBoundaries() {
-        var generator = SystemRandomNumberGenerator()
-        for length in 0...200 {
-            let message = (0..<length).map { _ in UInt8.random(in: 0...255, using: &generator) }
-            let key = (0..<(length % 140)).map { _ in UInt8.random(in: 0...255, using: &generator) }
-            XCTAssertEqual(LoomSHA256.digest(message), Array(SHA256.hash(data: message)), "digest of \(length) bytes")
-            let mac = HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: key))
-            XCTAssertEqual(LoomSHA256.hmac(key: key, message: message), Array(mac), "HMAC of \(length) bytes, key \(key.count)")
+    func testStreamingHasherMatchesOneShotAcrossChunkSizesAndSlices() {
+        let messages: [[UInt8]] = [
+            [],
+            bytes("abc"),
+        ] + [55, 56, 63, 64, 65, 128, 200].map { length in
+            (0..<length).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) }
+        }
+        let chunkSizes = [1, 3, 7, 17, 63, 64, 65]
+        for message in messages {
+            let expected = LoomSHA256.digest(message)
+            let padded = Data([0xaa, 0xbb, 0xcc]) + Data(message) + Data([0xdd, 0xee])
+            let slice = padded[(padded.startIndex + 3)..<(padded.endIndex - 2)]
+            XCTAssertEqual(LoomSHA256.digest(slice), expected, "slice one-shot length \(message.count)")
+            for chunkSize in chunkSizes {
+                var hasher = LoomSHA256.Hasher()
+                var offset = slice.startIndex
+                while offset < slice.endIndex {
+                    let end = slice.index(offset, offsetBy: chunkSize, limitedBy: slice.endIndex) ?? slice.endIndex
+                    hasher.update(slice[offset..<end])
+                    offset = end
+                }
+                XCTAssertEqual(hasher.finalize(), expected, "length \(message.count), chunk \(chunkSize)")
+                XCTAssertEqual(hasher.finalize(), expected, "second finalize length \(message.count), chunk \(chunkSize)")
+            }
         }
     }
-    #endif
+
+    func testMatchesReferenceDigestsAcrossBlockBoundaries() {
+        var digests: [UInt8] = [], codes: [UInt8] = []
+        for length in 0...200 {
+            let message = (0..<length).map { UInt8(($0 * 31 + length * 7) & 255) }
+            let key = (0..<(length % 140)).map { UInt8(($0 * 17 + length * 13) & 255) }
+            digests += LoomSHA256.digest(message)
+            codes += LoomSHA256.hmac(key: key, message: message)
+        }
+        XCTAssertEqual(hex(LoomSHA256.digest(digests)), "f2f2cbebbe91cdad4379f0bbad470fe7106206989522a6badc5c9ca8023871dd")
+        XCTAssertEqual(hex(LoomSHA256.digest(codes)), "a4f5463236204747b34841dea6f8025b24fc931bbe5bd68232c68800d93f4c0f")
+    }
 }

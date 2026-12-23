@@ -269,6 +269,24 @@ final class SpoilerTests: XCTestCase {
         _ = window
     }
 
+    func testFreezeAndUnfreezeResumesLayerLocalTimeWithoutJumping() {
+        let layer = CALayer()
+        SpoilerDust.freeze(layer, true)
+        let pausedAt = layer.convertTime(CACurrentMediaTime(), from: nil)
+        XCTAssertEqual(layer.speed, 0)
+        Thread.sleep(forTimeInterval: 0.15)
+        XCTAssertEqual(layer.convertTime(CACurrentMediaTime(), from: nil), pausedAt, accuracy: 0.001)
+        let resumedWall = CACurrentMediaTime()
+        SpoilerDust.freeze(layer, false)
+        let resumedLocal = layer.convertTime(resumedWall, from: nil)
+        XCTAssertEqual(layer.speed, 1)
+        XCTAssertEqual(resumedLocal, pausedAt, accuracy: 0.03)
+        Thread.sleep(forTimeInterval: 0.08)
+        let advanced = layer.convertTime(CACurrentMediaTime(), from: nil) - resumedLocal
+        XCTAssertGreaterThan(advanced, 0.04)
+        XCTAssertLessThan(advanced, 0.2)
+    }
+
     func testShimmerMaskMatchesTextViewShimmer() throws {
         let (view, window) = try render("state on = true\nVStack { Text(\"Thinking\").mask(on ? \"shimmer\" : \"\") }")
         let e = try XCTUnwrap(text(view))
@@ -284,6 +302,29 @@ final class SpoilerTests: XCTestCase {
         view.runtime.set("on", .bool(false))
         view.updateNow()
         XCTAssertNil(layer.mask)
+        _ = window
+    }
+
+    func testShimmersStayOnTheirLayersOutOfAWindow() throws {
+        let (view, window) = try render("""
+        VStack {
+            Text("Thinking").mask("shimmer").id("shimmer")
+            Text("Sending").mask("pending").id("pending")
+            Rect().frame(width: 80, height: 12).gradient(type: "shimmer", colors: ["#00000020", "#FFFFFF80"], band: 40, duration: 1.2).id("skeleton")
+        }
+        """)
+        func layer(_ id: String) throws -> CALayer { try XCTUnwrap(view.element(id: id)?.renderObject as? CALayer) }
+        func band(in layer: CALayer) -> CALayer? {
+            layer is LoomShimmerBandLayer ? layer : layer.sublayers?.lazy.compactMap { band(in: $0) }.first
+        }
+        let animations = [
+            try layer("shimmer").mask?.animation(forKey: LoomShimmerMask.animationKey),
+            try layer("pending").mask?.animation(forKey: LoomPendingMask.animationKey),
+            try band(in: layer("skeleton"))?.animation(forKey: LoomShimmer.animationKey),
+        ]
+        for animation in animations {
+            XCTAssertFalse(try XCTUnwrap(animation).isRemovedOnCompletion)
+        }
         _ = window
     }
 

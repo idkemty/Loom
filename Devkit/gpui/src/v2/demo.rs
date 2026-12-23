@@ -31,7 +31,7 @@ impl List {
             1,
             &[
                 2,
-                0,
+                2,
                 seq as u32,
                 (seq >> 32) as u32,
                 time as u32,
@@ -505,7 +505,7 @@ fn photo_pixels() -> (u32, u32, Vec<u8>) {
             } else {
                 hsv(hue - 0.05 * v, 0.4 + 0.4 * v, 0.95 - 0.3 * v, 1.)
             };
-            px.extend(c.to_be_bytes());
+            px.extend(c.rotate_right(8).to_le_bytes());
         }
     }
     (w, h, px)
@@ -2220,7 +2220,7 @@ use super::*;
 
 fn surface(w: u32, h: u32) -> Result<Surface> {
     let mut s = Surface::new(MetalRenderer::new_headless(Default::default())?, w, h, 1.)?;
-    s.stage(&setup())?;
+    s.stage(&[&setup()])?;
     Ok(s)
 }
 
@@ -2288,7 +2288,7 @@ fn bench(
         for i in 0..warmup + timed {
             let bytes = frame(i as f32 / 60.);
             let start = Instant::now();
-            s.prepare(&bytes)?;
+            s.prepare(&[&bytes])?;
             let command = s.renderer.render_scene(&s.scene, s.viewport)?;
             let submitted = start.elapsed();
             command.waitUntilCompleted();
@@ -2458,12 +2458,12 @@ fn demo_video() {
 #[ignore]
 fn grid_profile() {
     let mut s = Surface::new(MetalRenderer::new_headless(Default::default()).unwrap(), 3200, 1800, 2.).unwrap();
-    s.stage(&setup()).unwrap();
+    s.stage(&[&setup()]).unwrap();
     let start = std::time::Instant::now();
     let mut n = 0u32;
     while start.elapsed().as_secs() < 12 {
         let frame = grid(n as f32 / 60., 1600., 900.);
-        s.prepare(&frame).unwrap();
+        s.prepare(&[&frame]).unwrap();
         let c = s.renderer.render_scene(&s.scene, s.viewport).unwrap();
         objc2_metal::MTLCommandBuffer::waitUntilCompleted(&*c);
         n += 1;

@@ -70,7 +70,7 @@ public struct LoomPixelArt: Equatable {
         var s = Substring(text)
         if s.hasPrefix("#") { s = s.dropFirst() }
         if s.count == 3 || s.count == 4 { s = Substring(s.map { "\($0)\($0)" }.joined()) }
-        guard s.count == 6 || s.count == 8, let n = UInt32(s, radix: 16) else { return nil }
+        guard s.count == 6 || s.count == 8, s.allSatisfy(\.isHexDigit), let n = UInt32(s, radix: 16) else { return nil }
         return s.count == 6 ? n << 8 | 0xFF : n
     }
 
@@ -94,15 +94,18 @@ public struct LoomPixelArt: Equatable {
         var out = [UInt8]()
         out.reserveCapacity(total)
         var run = 0
+        var hasRun = false
         for u in s.utf8 {
             if u >= 48 && u <= 57 {
+                if !hasRun && u == 48 { return nil }
+                hasRun = true
                 run = run * 10 + Int(u - 48)
                 guard run <= total else { return nil }
                 continue
             }
             let v = Int(u) - 65
             guard v >= 0, v < colors else { return nil }
-            let n = max(run, 1)
+            let n = hasRun ? run : 1
             guard out.count + n <= total else { return nil }
             if n == 1 {
                 out.append(UInt8(v))
@@ -110,8 +113,9 @@ public struct LoomPixelArt: Equatable {
                 out.append(contentsOf: repeatElement(UInt8(v), count: n))
             }
             run = 0
+            hasRun = false
         }
-        guard run == 0, out.count == total else { return nil }
+        guard !hasRun, out.count == total else { return nil }
         return out
     }
 

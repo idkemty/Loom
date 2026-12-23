@@ -1,5 +1,6 @@
 import XCTest
-import simd
+import Foundation
+import LoomSIMD
 @testable import LoomGame
 
 struct BoxWorld: LoomPlatformerWorld {
@@ -65,6 +66,10 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(LoomPixelArt.decode("A1B2CBA", width: 3, height: 2, colors: 3), [0, 1, 2, 2, 1, 0])
         XCTAssertNil(LoomPixelArt.decode("A1B2CBD", width: 3, height: 2, colors: 3))
         XCTAssertNil(LoomPixelArt.decode("A1B2CBAA", width: 3, height: 2, colors: 3))
+        XCTAssertNil(LoomPixelArt.decode("0A", width: 1, height: 1, colors: 2))
+        XCTAssertNil(LoomPixelArt.decode("00A", width: 1, height: 1, colors: 2))
+        XCTAssertNil(LoomPixelArt.decode("A0", width: 1, height: 1, colors: 2))
+        XCTAssertNil(LoomPixelArt.decode("2A00", width: 2, height: 1, colors: 2))
     }
 
     func testPixelArtPremultipliesPaletteChannelsIndependently() {
@@ -155,6 +160,40 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(rig.settled)
     }
 
+    func testCameraIsNotSettledWhileTheLastShakeIsStillDrawn() {
+        var rig = LoomCameraRig()
+        rig.smoothing = 0
+        rig.seed(7)
+        rig.reset(to: .zero)
+        rig.shake(1)
+        while rig.trauma > 0 { rig.step(target: .zero, velocity: .zero, dt: 1 / 60) }
+        XCTAssertNotEqual(rig.interpolated(0.5), .zero)
+        XCTAssertFalse(rig.settled)
+        rig.step(target: .zero, velocity: .zero, dt: 1 / 60)
+        XCTAssertEqual(rig.interpolated(0.5), .zero)
+        XCTAssertTrue(rig.settled)
+    }
+
+    func testCameraResetClearsActiveShakeTrauma() {
+        var rig = LoomCameraRig()
+        rig.smoothing = 0
+        rig.seed(7)
+        rig.reset(to: .zero)
+        rig.shake(0.9)
+        rig.step(target: .zero, velocity: .zero, dt: 1 / 60)
+        XCTAssertGreaterThan(rig.trauma, 0)
+
+        let spawn = SIMD3<Float>(100, 50, 0)
+        rig.reset(to: spawn)
+        XCTAssertEqual(rig.trauma, 0)
+        XCTAssertEqual(rig.shakeOffset, .zero)
+        XCTAssertTrue(rig.settled)
+
+        rig.step(target: spawn, velocity: .zero, dt: 1 / 60)
+        XCTAssertEqual(rig.shakeOffset, .zero)
+        XCTAssertEqual(rig.interpolated(0.5), spawn)
+    }
+
     func testCameraDeadZoneBoundsLookAheadAndShake() {
         var cam = LoomCameraRig()
         cam.smoothing = 0
@@ -211,6 +250,12 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(shaky.settled)
         let mid = shaky.interpolated(0.5)
         XCTAssertEqual(mid, .zero)
+    }
+
+    func testPixelColorRefusesASignInPlaceOfAHexDigit() {
+        XCTAssertNil(LoomPixelArt.color("#+fffff"))
+        XCTAssertNil(LoomPixelArt.color("+fffffff"))
+        XCTAssertEqual(LoomPixelArt.color("#fff"), 0xFFFF_FFFF)
     }
 
     func sheet() -> LoomSpriteSheet {
@@ -325,6 +370,17 @@ final class CoreTests: XCTestCase {
         }
     }
 
+    func groundChanges(_ world: BoxWorld, _ s: inout LoomPlatformerState, _ input: (Int) -> LoomPlatformerInput, steps: Int, hz: Float, tuning: LoomPlatformerTuning = LoomPlatformerTuning()) -> [String] {
+        var changes: [String] = []
+        var wasGrounded = s.grounded
+        simulate(world, &s, input, steps: steps, hz: hz, tuning: tuning) {
+            if $0.landed { changes.append("land") }
+            if wasGrounded && !$0.grounded { changes.append("fall") }
+            wasGrounded = $0.grounded
+        }
+        return changes
+    }
+
     func testGroundJumpDoesNotRequireGracePeriods() {
         let w = level()
         for (coyote, buffer): (Float, Float) in [(0, 0), (0, 0.1), (0.1, 0)] {
@@ -403,6 +459,42 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(without, 0)
     }
 
+    func testEachDropLandsOnTheNextFloor() {
+        let floors: [Float] = [6, 6.16, 6.5, 7.2, 8]
+        let w = BoxWorld(boxes: floors.map { .init(lo: SIMD2(-50, $0), hi: SIMD2(50, $0 + 0.04), oneWay: $0 < 8) })
+        for (move, hz): (Float, Float) in [(0, 30), (0, 60), (0, 120), (0, 240), (1, 60), (1, 120)] {
+            var s = LoomPlatformerState(position: SIMD2(0, 5.2))
+            simulate(w, &s, { _ in LoomPlatformerInput(move: move) }, steps: Int(hz / 2), hz: hz)
+            for floor in 1..<floors.count {
+                simulate(w, &s, { i in LoomPlatformerInput(move: move, jump: i == 0, down: true) }, steps: Int(hz / 2), hz: hz)
+                XCTAssertEqual(s.groundBody, Int32(floor), "move \(move) at \(hz) Hz")
+            }
+        }
+    }
+
+    func testDropFromAMovingPlatformLandsBelowIt() {
+        func groundsTouched(_ boxes: [BoxWorld.Box], movingFirstBy speed: Float) -> [Int32] {
+            var w = BoxWorld(boxes: boxes)
+            var s = LoomPlatformerState(position: SIMD2(0, 5.49))
+            var grounds: [Int32] = []
+            for i in 0..<90 {
+                simulate(w, &s, { _ in LoomPlatformerInput(jump: i == 12, down: true) }, steps: 1)
+                if s.grounded && grounds.last != s.groundBody { grounds.append(s.groundBody) }
+                w.boxes[0].lo.y += speed / 120
+                w.boxes[0].hi.y += speed / 120
+            }
+            return grounds
+        }
+        let below = BoxWorld.Box(lo: SIMD2(-5, 6.9), hi: SIMD2(5, 7), oneWay: true)
+        let floor = BoxWorld.Box(lo: SIMD2(-5, 10), hi: SIMD2(5, 12))
+        for speed: Float in [-2, 0.5, 2] {
+            let lift = BoxWorld.Box(lo: SIMD2(-5, 6), hi: SIMD2(5, 6.1), oneWay: true, velocity: SIMD2(0, speed))
+            XCTAssertEqual(groundsTouched([lift, below, floor], movingFirstBy: speed), [0, 1], "speed \(speed)")
+        }
+        let withoutVelocity = BoxWorld.Box(lo: SIMD2(-5, 6), hi: SIMD2(5, 6.1), oneWay: true)
+        XCTAssertEqual(groundsTouched([withoutVelocity, floor], movingFirstBy: 1), [0, 1])
+    }
+
     func testOneWayPlatformsPassUpwardLandAndDropThrough() {
         let w = level()
         var s = LoomPlatformerState(position: SIMD2(6.5, 9.49))
@@ -417,6 +509,49 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(s.grounded)
         XCTAssertFalse(s.groundOneWay)
         XCTAssertEqual(s.position.y, 9.49, accuracy: 0.01)
+    }
+
+    func testCharacterStandsStillWithoutSnapping() {
+        var tuning = LoomPlatformerTuning()
+        tuning.snap = 0
+        for (skin, hz): (Float, Float) in [(0.01, 60), (0.01, 120), (0, 60), (0, 120)] {
+            tuning.skin = skin
+            for height in stride(from: Float(5), to: 6, by: 0.1) {
+                var s = LoomPlatformerState(position: SIMD2(0, height))
+                let changes = groundChanges(level(), &s, { _ in LoomPlatformerInput() }, steps: 180, hz: hz, tuning: tuning)
+                XCTAssertEqual(changes, ["land"], "skin \(skin) at \(hz) Hz from \(height)")
+            }
+        }
+    }
+
+    func testStepsAsHighAsSnapAreWalkedDown() {
+        var tuning = LoomPlatformerTuning()
+        for (snap, hz): (Float, Float) in [(0.16, 60), (0.16, 120), (0.25, 60), (0.25, 120)] {
+            tuning.snap = snap
+            let stairs = BoxWorld(boxes: (0..<20).map { i in
+                .init(lo: SIMD2(Float(i) * 2, 3 + Float(i) * snap), hi: SIMD2(Float(i) * 2 + 2, 20))
+            })
+            var s = LoomPlatformerState(position: SIMD2(1, 2.4))
+            let changes = groundChanges(stairs, &s, { _ in LoomPlatformerInput(move: 1) }, steps: Int(hz) * 5, hz: hz, tuning: tuning)
+            XCTAssertEqual(changes, ["land"], "snap \(snap) at \(hz) Hz")
+            XCTAssertGreaterThan(s.position.x, 25)
+        }
+    }
+
+    func testDropThroughLandsOnceOnTheFloorBelow() {
+        let w = BoxWorld(boxes: [
+            .init(lo: SIMD2(-50, 10), hi: SIMD2(0.2, 12)),
+            .init(lo: SIMD2(0.2, 10.2), hi: SIMD2(50, 12)),
+            .init(lo: SIMD2(-5, 9.4), hi: SIMD2(5, 9.5), oneWay: true),
+        ])
+        for (move, hz): (Float, Float) in [(0, 60), (0, 120), (1, 60), (1, 120)] {
+            var s = LoomPlatformerState(position: SIMD2(0, 8.5))
+            simulate(w, &s, { _ in LoomPlatformerInput() }, steps: 60, hz: hz)
+            XCTAssertTrue(s.groundOneWay)
+            let changes = groundChanges(w, &s, { i in LoomPlatformerInput(move: move, jump: i == 0, down: true) }, steps: 60, hz: hz)
+            XCTAssertEqual(changes, ["fall", "land"], "move \(move) at \(hz) Hz")
+            XCTAssertFalse(s.groundOneWay)
+        }
     }
 
     func testMovingPlatformCarriesAndResultsMatchAcrossRates() {

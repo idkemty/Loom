@@ -48,7 +48,7 @@ final class TokenFieldTests: XCTestCase {
         theme.nativeFonts["tokenTitle"] = font
         let (_, view, field) = try make(TokenFieldTests.source, theme: theme)
         let expectedHeight = LoomTokenizedView.height(titles: field.tokens.map(\.title), width: 340, font: font)
-        XCTAssertEqual(field.style.font, font)
+        XCTAssertEqual(field.style.font as NSFont, font)
         XCTAssertEqual(field.frame.height, expectedHeight)
         XCTAssertEqual(view.element(id: "t")?.frame.height, expectedHeight)
     }
@@ -126,6 +126,20 @@ final class TokenFieldTests: XCTestCase {
         view.runtime.set("q", .string("abc"))
         view.updateNow()
         XCTAssertEqual(f.query, "abc")
+    }
+
+    func testATokenAddedByTheScreenClearsTheBoundQuery() throws {
+        let (_, view, f) = try make(TokenFieldTests.source)
+        f.setString("abc")
+        view.updateNow()
+        view.runtime.set("toks", .list([.record(["id": .int(4), "title": .string("Dana")])]))
+        view.updateNow()
+        XCTAssertEqual(f.query, "")
+        let reported = expectation(description: "query reported")
+        DispatchQueue.main.async { reported.fulfill() }
+        wait(for: [reported], timeout: 1)
+        XCTAssertEqual(view.runtime.value(of: "q"), .string(""))
+        XCTAssertEqual(view.runtime.value(of: "seen"), .string(""))
     }
 
     func testUpdatingTokenTitlesAndOrderMovesTheSelectionWithItsID() throws {
@@ -213,6 +227,30 @@ final class TokenFieldTests: XCTestCase {
         if type == .leftMouseUp { view.mouseUp(with: event) } else { view.mouseDown(with: event) }
     }
 
+    func testADisabledTokenFieldIgnoresClearFocusAndKeys() throws {
+        let source = """
+        state locked = true
+        state toks = [["id": 1, "title": "Alice"], ["id": 2, "title": "Bob Smith"], ["id": 3, "title": "Charlie Brown"]]
+        state q = ""
+        state seen = ""
+        state removed = 0
+        VStack(spacing: 0, alignment: .leading) { TokenField("Find", text: $q, tokens: toks).id("t").frame(width: 340).onChange { seen = newValue }.onRemove { removed = id }.disabled(locked); Spacer() }
+        """
+        let (window, view, f) = try make(source)
+        let bob = try XCTUnwrap(f.rect(forToken: 2))
+        mouse(.leftMouseDown, view, f, NSPoint(x: bob.maxX - 12, y: bob.midY))
+        mouse(.leftMouseUp, view, f, NSPoint(x: bob.maxX - 12, y: bob.midY))
+        view.updateNow()
+        XCTAssertEqual(view.runtime.value(of: "removed"), .int(0))
+        f.focus()
+        XCTAssertFalse(window.firstResponder === f.input)
+        XCTAssertTrue(f.perform(command: #selector(NSResponder.deleteBackward(_:))))
+        XCTAssertTrue(f.perform(command: #selector(NSResponder.deleteBackward(_:))))
+        view.updateNow()
+        XCTAssertEqual(view.runtime.value(of: "removed"), .int(0))
+        XCTAssertEqual(f.tokens.map(\.id), [1, 2, 3])
+    }
+
     func testTheViewRoutesPressesToTokensAndTheirClearButtons() throws {
         let (w, view, f) = try make(TokenFieldTests.source)
         let bob = try XCTUnwrap(f.rect(forToken: 2))
@@ -232,6 +270,18 @@ final class TokenFieldTests: XCTestCase {
         let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
         XCTAssertFalse(view.acceptsFirstMouse(for: down))
         XCTAssertNotNil(view.tokenRect(e, token: 3))
+    }
+
+    func testClickingATokenFocusesTheFieldSoDeleteRemovesIt() throws {
+        let (window, view, f) = try make(TokenFieldTests.source)
+        window.makeFirstResponder(nil)
+        let bob = try XCTUnwrap(f.rect(forToken: 2))
+        mouse(.leftMouseDown, view, f, NSPoint(x: bob.minX + 12, y: bob.midY))
+        mouse(.leftMouseUp, view, f, NSPoint(x: bob.minX + 12, y: bob.midY))
+        XCTAssertTrue(window.firstResponder === f.input)
+        window.firstResponder?.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+        view.updateNow()
+        XCTAssertEqual(view.runtime.value(of: "removed"), .int(2))
     }
 
     func testAnOverflowingFieldScrollsUnderTheWheelAndClipsItsInput() throws {
@@ -285,5 +335,62 @@ final class TokenFieldTests: XCTestCase {
         XCTAssertNil(f.layer.superlayer)
         XCTAssertNil(f.input.superview)
         XCTAssertEqual(token.accessibilityFrame(), .zero)
+    }
+
+    func testTextLongerThanTheFieldScrollsWithTheCaret() throws {
+        for text in ["a search for many people with long names", "חיפוש אחר אנשים רבים עם שמות ארוכים מאוד"] {
+            let (_, _, f) = try make("""
+            state q = "\(text)"
+            VStack(spacing: 0, alignment: .leading) { TokenField("Find", text: $q, tokens: [["id": 1, "title": "Alice"]]).id("t").frame(width: 220); Spacer() }
+            """)
+            let manager = try XCTUnwrap(f.input.layoutManager), container = try XCTUnwrap(f.input.textContainer)
+            func isVisible(_ character: Int) -> Bool {
+                manager.ensureLayout(for: container)
+                let glyph = manager.glyphIndexForCharacter(at: character)
+                guard NSLocationInRange(glyph, manager.glyphRange(for: container)) else { return false }
+                let rect = manager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).offsetBy(dx: f.input.textContainerOrigin.x, dy: 0)
+                return rect.minX >= -0.5 && rect.maxX <= f.input.bounds.width + 0.5
+            }
+            let last = text.utf16.count - 1
+            XCTAssertTrue(isVisible(0) && !isVisible(last), "a field without focus shows the start of \(text)")
+            f.focus()
+            f.input.string = ""
+            for character in text { f.input.insertText(String(character), replacementRange: f.input.selectedRange()) }
+            XCTAssertTrue(isVisible(last) && !isVisible(0), "the end of \(text) is shown while it is typed")
+            f.input.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
+            XCTAssertTrue(isVisible(0), text)
+            f.input.doCommand(by: #selector(NSResponder.moveToEndOfDocumentAndModifySelection(_:)))
+            XCTAssertTrue(isVisible(last), text)
+            f.input.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+            XCTAssertEqual(f.input.textContainerOrigin.x, 0, text)
+        }
+    }
+
+    func testTypingShowsTheLastRowOfAnOverflowingField() throws {
+        let tokens = (1...20).map { "[\"id\": \($0), \"title\": \"Person \($0)\"]" }.joined(separator: ", ")
+        let (_, _, f) = try make("""
+        state q = ""
+        VStack(spacing: 0, alignment: .leading) { TokenField("Find", text: $q, tokens: [\(tokens)]).id("t").frame(width: 340); Spacer() }
+        """)
+        XCTAssertTrue(f.scrolls)
+        f.focus()
+        f.input.insertText("a", replacementRange: f.input.selectedRange())
+        XCTAssertTrue(f.frame.contains(f.input.frame))
+    }
+
+    func testTheLeftArrowMovesIntoRightToLeftText() throws {
+        let (_, _, f) = try make(TokenFieldTests.source)
+        let left = #selector(NSResponder.moveLeft(_:)), backspace = #selector(NSResponder.deleteBackward(_:))
+        f.focus()
+        f.input.insertText("שלום", replacementRange: f.input.selectedRange())
+        f.input.setSelectedRange(NSRange(location: 0, length: 0))
+        f.input.doCommand(by: left)
+        XCTAssertEqual(f.input.selectedRange(), NSRange(location: 1, length: 0))
+        f.input.setSelectedRange(NSRange(location: 0, length: 0))
+        for command in [backspace, left, backspace] { f.input.doCommand(by: command) }
+        XCTAssertEqual(f.tokens.map(\.title), ["Alice", "Charlie Brown"], "with a token selected, the arrow goes to the token before it")
+        f.setString("")
+        for command in [left, backspace] { f.input.doCommand(by: command) }
+        XCTAssertEqual(f.tokens.map(\.title), ["Alice"])
     }
 }

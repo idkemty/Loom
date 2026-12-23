@@ -203,6 +203,48 @@ final class SecretFieldTests: XCTestCase {
         w.close()
     }
 
+    func testAFieldBoundAfterTheCodeShowedLetsGoOfItWhenTheCodeLeaves() throws {
+        let (w, view) = try make("""
+        state step = "login"
+        VStack {
+            if step == "login" { CodeField(count: 4).secretField("login").frame(width: 204, height: 40).id("login") }
+            if step == "pin" { CodeField(count: 4).secretField("pin").frame(width: 204, height: 40).id("pin") }
+        }.padding(20)
+        """, native: false)
+        let login = LoomSecretField()
+        view.bindSecretField("login", login)
+        XCTAssertTrue(login.isAttached)
+        view.runtime.set("step", .string("pin"))
+        view.updateNow()
+        XCTAssertFalse(login.isAttached)
+        let pin = try XCTUnwrap(view.element(id: "pin")?.renderObject as? CodeFieldLayer)
+        pin.setSecretText("1234")
+        XCTAssertEqual(view.secretField("pin").text, "1234")
+        XCTAssertEqual(login.text, "")
+        w.close()
+    }
+
+    func testAReplacedBindingStopsReadingTheField() throws {
+        for native in [false, true] {
+            for (source, name, id) in [(codeSource, "code", "code"), (textSource, "password", "password")] {
+                let (w, view) = try make(source, native: native)
+                let first = LoomSecretField(), second = LoomSecretField()
+                var attached = 0
+                second.onAttach = { attached += 1 }
+                view.bindSecretField(name, first)
+                view.bindSecretField(name, second)
+                let element = try XCTUnwrap(view.element(id: id))
+                XCTAssertTrue(view.automationType("12", into: element))
+                view.runtime.set("locked", .bool(true))
+                view.updateNow()
+                XCTAssertEqual(second.text, "12")
+                XCTAssertEqual(first.text, "")
+                XCTAssertEqual(attached, 1)
+                w.close()
+            }
+        }
+    }
+
     func testTheHostFocusesTheField() throws {
         let (w, view) = try make(codeSource, native: false)
         let secret = LoomSecretField()
@@ -311,6 +353,46 @@ final class SecretFieldTests: XCTestCase {
         w.close()
     }
 
+    func testTheEngineFieldHidesSecureTextUntilItIsRevealed() throws {
+        for startsRevealed in [false, true] {
+            let (w, view) = try make("""
+            state password = "hunter2"
+            state revealed = \(startsRevealed)
+            VStack { TextField("Password", text: $password).secure(!revealed).id("password").frame(width: 200, height: 20) }
+            """, native: false)
+            let element = try XCTUnwrap(view.element(id: "password"))
+            XCTAssertEqual(try XCTUnwrap(view.textField(for: element)).cell is NSSecureTextFieldCell, !startsRevealed)
+            XCTAssertTrue(w.makeFirstResponder(view.textField(for: element)))
+            for revealed in [!startsRevealed, startsRevealed, !startsRevealed] {
+                view.runtime.set("revealed", .bool(revealed))
+                view.updateNow()
+                let field = try XCTUnwrap(view.textField(for: element))
+                XCTAssertEqual(field.cell is NSSecureTextFieldCell, !revealed)
+                XCTAssertEqual(field.stringValue, "hunter2")
+                XCTAssertNotNil(field.currentEditor())
+                XCTAssertEqual(view.subviews.filter { $0 is NSTextField }, [field])
+            }
+            w.close()
+        }
+    }
+
+    func testARevealedPasswordIsStillAnnouncedAsSecure() throws {
+        let (window, view) = try make(textSource, native: false)
+        defer { window.close() }
+        window.orderFront(nil)
+        let field = try XCTUnwrap(view.textField(for: try XCTUnwrap(view.element(id: "password"))) as? NSSecureTextField)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        try XCTUnwrap(field.currentEditor()).insertText("hunter2")
+        view.runtime.set("revealed", .bool(true))
+        view.updateNow()
+        XCTAssertFalse(field.cell is NSSecureTextFieldCell)
+        XCTAssertEqual(field.accessibilitySubrole(), .secureTextField)
+        view.runtime.set("revealed", .bool(false))
+        view.updateNow()
+        XCTAssertTrue(field.cell is NSSecureTextFieldCell)
+        XCTAssertEqual(field.accessibilitySubrole(), .secureTextField)
+    }
+
     func testTheCompilerRejectsASecretFieldWithABindingOrOnAnotherView() throws {
         XCTAssertThrowsError(try LoomCompiler.compile("state t = \"\"\nTextField(\"x\", text: $t).secretField(\"a\")"))
         XCTAssertThrowsError(try LoomCompiler.compile("state c = \"\"\nCodeField(count: 4, code: $c).secretField(\"a\")"))
@@ -340,6 +422,28 @@ final class SecretFieldTests: XCTestCase {
         XCTAssertTrue(view.control(field, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:))))
         XCTAssertEqual(view.runtime.value(of: "submitted"), .list([.string("Ada")]))
         window.close()
+    }
+
+    func testTheEngineFieldKeepsTypedAndPastedTextWithinItsLimit() throws {
+        let (w, view) = try make("""
+        state pin = ""
+        VStack { TextField("PIN", text: $pin).limit(4).id("pin").frame(width: 200, height: 20) }
+        """, native: false)
+        let element = try XCTUnwrap(view.element(id: "pin"))
+        let field = try XCTUnwrap(view.textField(for: element))
+        XCTAssertTrue(w.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.insertText("123456", replacementRange: editor.selectedRange())
+        view.updateNow()
+        XCTAssertEqual(field.stringValue, "1234")
+        XCTAssertEqual(view.runtime.value(of: "pin"), .string("1234"))
+        editor.setSelectedRange(NSRange(location: 1, length: 0))
+        editor.insertText("9", replacementRange: editor.selectedRange())
+        view.updateNow()
+        XCTAssertEqual(field.stringValue, "1234")
+        XCTAssertEqual(view.runtime.value(of: "pin"), .string("1234"))
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 1, length: 0))
+        w.close()
     }
 
     func testTheModifierIsAStyleProperty() throws {

@@ -77,6 +77,20 @@ final class CodeFieldTests: XCTestCase {
         w.close()
     }
 
+    func testABoundCodePutsOneDecimalDigitInEachCell() throws {
+        let (w, view) = try make(code: "十2345")
+        defer { w.close() }
+        let f = try field(view)
+        XCTAssertEqual(f.code, "2345")
+        XCTAssertEqual(f.digits, [2, 3, 4, 5, nil])
+        f.invoke()
+        XCTAssertEqual(submits(view), [])
+        f.focus(4)
+        digit(6, f)
+        XCTAssertEqual(slot(view, "code").text, "23456")
+        XCTAssertEqual(submits(view), ["23456"])
+    }
+
     func testFocusBordersTheFirstEmptyCellAndLockingClearsIt() throws {
         let (w, view) = try make(code: "12")
         let f = try field(view)
@@ -160,7 +174,29 @@ final class CodeFieldTests: XCTestCase {
         key(48, f)
         XCTAssertEqual(f.focusedCell, 0)
         XCTAssertEqual(submits(view), ["123", "123"])
+        f.focus(2)
+        let shiftTab = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.shift], timestamp: 0, windowNumber: w.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48)!
+        _ = f.keyDown(shiftTab)
+        XCTAssertEqual(f.focusedCell, 1)
+        XCTAssertEqual(submits(view), ["123", "123"])
+        f.focus(0)
+        _ = f.keyDown(shiftTab)
+        XCTAssertEqual(f.focusedCell, 2)
+        XCTAssertEqual(submits(view), ["123", "123"])
         w.close()
+    }
+
+    func testShiftTabMovesLeftWithoutSubmitting() throws {
+        let (w, view) = try make(count: 4, code: "1234")
+        defer { w.close() }
+        let f = try field(view)
+        f.focus(3)
+        for expected in [2, 1, 0, 3] {
+            key(48, f, modifiers: .shift)
+            XCTAssertEqual(f.focusedCell, expected)
+        }
+        view.updateNow()
+        XCTAssertEqual(submits(view), [])
     }
 
     func testReturnSubmitsOrShakesTheFirstEmptyCell() throws {
@@ -189,6 +225,33 @@ final class CodeFieldTests: XCTestCase {
         w.close()
     }
 
+    func testATypedDigitRisesAndGrowsAndADeletedDigitShrinksAway() throws {
+        let (w, view) = try make(count: 4)
+        defer { w.close() }
+        let f = try field(view)
+        f.focus(0)
+        digit(7, f)
+        let text = try XCTUnwrap(cells(f)[0].sublayers?.first)
+        let fade = try XCTUnwrap(text.animation(forKey: "opacity") as? CABasicAnimation)
+        XCTAssertEqual(fade.duration, 0.2)
+        XCTAssertEqual(fade.timingFunction, CAMediaTimingFunction(name: .easeOut))
+        let rise = try XCTUnwrap(text.animation(forKey: "position") as? CABasicAnimation)
+        XCTAssertEqual((rise.fromValue as? NSValue)?.pointValue, CGPoint(x: text.position.x, y: text.position.y + 5))
+        XCTAssertEqual((rise.toValue as? NSValue)?.pointValue, text.position)
+        let grow = try XCTUnwrap(text.animation(forKey: "transform") as? CASpringAnimation)
+        XCTAssertEqual([grow.mass, grow.stiffness, grow.damping], [5, 900, 88])
+        XCTAssertEqual(grow.duration / Double(grow.speed), 0.2, accuracy: 1e-6)
+        XCTAssertEqual(grow.settlingDuration, 0.2, accuracy: 1e-6)
+        XCTAssertEqual((grow.fromValue as? NSValue)?.caTransform3DValue.m11 ?? 0, 0.1, accuracy: 1e-9)
+        f.focus(0)
+        key(51, f)
+        let shrink = try XCTUnwrap(text.animation(forKey: "transform") as? CABasicAnimation)
+        XCTAssertEqual((shrink.toValue as? NSValue)?.caTransform3DValue.m11 ?? 0, 0.01, accuracy: 1e-9)
+        XCTAssertEqual(shrink.duration, 0.2)
+        XCTAssertFalse(shrink.isRemovedOnCompletion)
+        XCTAssertTrue(text.superlayer === cells(f)[0], "a deleted digit stays until it has faded")
+    }
+
     func testLockedIgnoresKeys() throws {
         let (w, view) = try make(locked: true)
         let f = try field(view)
@@ -198,6 +261,23 @@ final class CodeFieldTests: XCTestCase {
         view.updateNow()
         XCTAssertEqual(slot(view, "code"), .string(""))
         XCTAssertEqual(submits(view), [])
+        w.close()
+    }
+
+    func testTabLeavesALockedField() throws {
+        let doc = try LoomCompiler.compile("""
+        VStack { CodeField(count: 4).disabled(true).frame(width: 204, height: 40).id("code"); Button("After") { } }.padding(20)
+        """)
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 200), styleMask: [.borderless], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        let view = LoomView(document: doc, context: LoomUIContext(theme: .light, localize: { $0 }), frame: NSRect(x: 0, y: 0, width: 400, height: 200), trust: .app)
+        w.contentView = view
+        view.updateNow()
+        let f = try field(view)
+        f.focus(0)
+        XCTAssertTrue(w.firstResponder === f.responder)
+        key(48, f)
+        XCTAssertFalse(w.firstResponder === f.responder)
         w.close()
     }
 
@@ -213,6 +293,22 @@ final class CodeFieldTests: XCTestCase {
         XCTAssertEqual(kinds(view), ["paste"])
         XCTAssertEqual(submits(view), ["54321"])
         XCTAssertEqual(f.focusedCell, 4)
+        w.close()
+    }
+
+    func testPasteTakesTheCodeFromAMessageWithChineseNumerals() throws {
+        let (w, view) = try make(count: 5)
+        let f = try field(view)
+        let saved = NSPasteboard.general.string(forType: .string)
+        defer {
+            NSPasteboard.general.clearContents()
+            if let saved { NSPasteboard.general.setString(saved, forType: .string) }
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("验证码 12345，一分钟内有效", forType: .string)
+        f.focus(0)
+        NSApp.sendAction(#selector(NSText.paste(_:)), to: f.responder, from: nil)
+        XCTAssertEqual(f.code, "12345")
         w.close()
     }
 

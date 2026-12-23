@@ -127,6 +127,43 @@ final class HostDependentBuiltinTests: XCTestCase {
         XCTAssertThrowsError(try LoomCompiler.compile("Text(percentEncode())"))
     }
 
+    func testSymbolCacheValidatesNamesAndRemembersMisses() {
+        var requests: [String] = []
+        let supported = String(repeating: "a", count: 128)
+        let cache = LoomSymbolCache { name in
+            requests.append(name)
+            return name == supported
+        }
+        for _ in 0..<2 {
+            XCTAssertFalse(cache.isAvailable(""))
+            XCTAssertFalse(cache.isAvailable(supported + "a"))
+            XCTAssertTrue(cache.isAvailable(supported))
+            XCTAssertFalse(cache.isAvailable("unknown"))
+        }
+        XCTAssertEqual(requests, [supported, "unknown"])
+    }
+
+    private final class SymbolHost: LoomEnvironment {
+        var asked: [String] = []
+        func localized(_ key: String) -> String { key }
+        func drawsSymbol(_ name: String) -> Bool? {
+            asked.append(name)
+            return name == "star" ? true : name == "gone" ? false : nil
+        }
+    }
+
+    func testAHostWithItsOwnSymbolsAnswersBeforeTheSystem() {
+        let host = SymbolHost(), long = String(repeating: "a", count: 129)
+        XCTAssertTrue(LoomSymbolAvailability.isAvailable("star", host: host))
+        XCTAssertFalse(LoomSymbolAvailability.isAvailable("gone", host: host))
+        XCTAssertFalse(LoomSymbolAvailability.isAvailable("", host: host))
+        XCTAssertFalse(LoomSymbolAvailability.isAvailable(long, host: host))
+        XCTAssertEqual(host.asked, ["star", "gone"])
+        XCTAssertEqual(LoomSymbolAvailability.isAvailable("lock", host: host), LoomSymbolAvailability.isAvailable("lock"))
+        XCTAssertTrue(HostEnvironment(inner: host, pure: []).drawsSymbol("star") == true)
+        XCTAssertNil(HostEnvironment(inner: nil, pure: []).drawsSymbol("star"))
+    }
+
     func testSymbolAvailableFollowsTheSystemAndIsNeverFolded() throws {
         var system = false
         #if canImport(AppKit)

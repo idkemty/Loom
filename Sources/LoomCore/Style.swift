@@ -21,8 +21,33 @@ public enum ColorRef: Hashable {
         self.init(string: s)
     }
 
+    static func fits(_ s: String) -> Bool {
+        s.utf8.count <= maxLength || (s.utf8.count <= maxMixedLength && (s.hasPrefix("mix") || s.contains("|mix")))
+    }
+
+    private static func packedHex(_ text: String) -> UInt32? {
+        let bytes = text.utf8
+        guard bytes.first == UInt8(ascii: "#"), bytes.count == 9 else { return nil }
+        var packed: UInt32 = 0
+        for byte in bytes.dropFirst() {
+            let digit: UInt8
+            switch byte {
+            case UInt8(ascii: "0")...UInt8(ascii: "9"): digit = byte - UInt8(ascii: "0")
+            case UInt8(ascii: "A")...UInt8(ascii: "F"): digit = byte - UInt8(ascii: "A") + 10
+            case UInt8(ascii: "a")...UInt8(ascii: "f"): digit = byte - UInt8(ascii: "a") + 10
+            default: return nil
+            }
+            packed = packed << 4 | UInt32(digit)
+        }
+        return packed
+    }
+
     public init?(string s: String) {
-        guard !s.isEmpty, s != "clear", s != "none", s.utf8.count <= ColorRef.maxLength || (s.utf8.count <= ColorRef.maxMixedLength && s.hasPrefix("mix")) || (s.utf8.count <= ColorRef.maxMixedLength && s.contains("|mix")) else { return nil }
+        if let packed = ColorRef.packedHex(s) {
+            self = .rgba(packed)
+            return
+        }
+        guard !s.isEmpty, s != "clear", s != "none", ColorRef.fits(s) else { return nil }
         if let bar = s.utf8.firstIndex(of: UInt8(ascii: "|")) {
             let rest = s[s.utf8.index(after: bar)...]
             guard !rest.utf8.contains(UInt8(ascii: "|")), let light = ColorRef(side: s[..<bar]), let dark = ColorRef(side: rest) else { return nil }
@@ -36,10 +61,27 @@ public enum ColorRef: Hashable {
     init?(side: Substring) {
         let hsb = side.hasPrefix("mixhsb(")
         if hsb || side.hasPrefix("mix(") {
-            guard let close = side.utf8.firstIndex(of: UInt8(ascii: ")")) else { return nil }
-            let parts = side[side.index(side.startIndex, offsetBy: hsb ? 7 : 4)..<close].split(separator: ",", omittingEmptySubsequences: false)
-            guard parts.count == 3, let from = ColorRef(side: parts[0]), let to = ColorRef(side: parts[1]), let fraction = Double(parts[2]), fraction.isFinite else { return nil }
-            let rest = side[side.index(after: close)...]
+            var arguments = side.dropFirst(hsb ? 7 : 4)
+            func nextColor() -> ColorRef? {
+                var depth = 0
+                for index in arguments.utf8.indices {
+                    switch arguments.utf8[index] {
+                    case UInt8(ascii: "("): depth += 1
+                    case UInt8(ascii: ")"):
+                        guard depth > 0 else { return nil }
+                        depth -= 1
+                    case UInt8(ascii: ",") where depth == 0:
+                        let part = arguments[..<index]
+                        arguments = arguments[arguments.utf8.index(after: index)...]
+                        return ColorRef(side: part)
+                    default: break
+                    }
+                }
+                return nil
+            }
+            guard let from = nextColor(), let to = nextColor(), let close = arguments.utf8.firstIndex(of: UInt8(ascii: ")")),
+                  let fraction = Double(arguments[..<close]), fraction.isFinite else { return nil }
+            let rest = arguments[arguments.utf8.index(after: close)...]
             let clamped = Swift.max(0, Swift.min(1, fraction))
             let mixed = hsb ? ColorRef.mixHSB(from, to, clamped) : ColorRef.mixColors(from, to, clamped)
             if rest.isEmpty {
@@ -86,10 +128,12 @@ public enum ColorRef: Hashable {
     }
 
     var isMix: Bool {
-        if case .mix = self { return true }
-        if case .mixColors = self { return true }
-        if case .mixHSB = self { return true }
-        return false
+        switch self {
+        case .mix, .mixColors, .mixHSB: return true
+        case let .alpha(base, _), let .fixed(base, _), let .shade(base, _): return base.isMix
+        case let .themed(l, d): return l.isMix || d.isMix
+        case .rgba, .token: return false
+        }
     }
 
     public static func operand(_ v: Value) -> ColorRef? {
@@ -147,7 +191,12 @@ public enum ColorRef: Hashable {
     public static func mixedComponents(_ a: [Double], _ b: [Double], _ t: Double) -> [Double] {
         let alpha = a[3] + (b[3] - a[3]) * t
         guard alpha > 0 else { return [0, 0, 0, 0] }
-        return (0..<3).map { (a[$0] * a[3] + (b[$0] * b[3] - a[$0] * a[3]) * t) / alpha } + [alpha]
+        func channel(_ i: Int) -> Double {
+            let from: Double = a[i] * a[3]
+            let to: Double = b[i] * b[3]
+            return (from + (to - from) * t) / alpha
+        }
+        return [channel(0), channel(1), channel(2), alpha]
     }
 
     static func components(_ v: UInt32) -> [Double] {
@@ -158,8 +207,23 @@ public enum ColorRef: Hashable {
         c.reduce(UInt32(0)) { $0 << 8 | UInt32((Swift.max(0, Swift.min(1, $1)) * 255).rounded()) }
     }
 
+    @inline(__always)
+    private static func packByte(_ v: Double) -> UInt32 {
+        UInt32((Swift.max(0, Swift.min(1, v)) * 255).rounded())
+    }
+
     static func mixedRGBA(_ a: UInt32, _ b: UInt32, _ t: Double) -> UInt32 {
-        packed(mixedComponents(components(a), components(b), t))
+        let a3 = Double(a & 0xff) / 255
+        let b3 = Double(b & 0xff) / 255
+        let alpha = a3 + (b3 - a3) * t
+        guard alpha > 0 else { return 0 }
+        let a0 = Double(a >> 24) / 255, b0 = Double(b >> 24) / 255
+        let a1 = Double((a >> 16) & 0xff) / 255, b1 = Double((b >> 16) & 0xff) / 255
+        let a2 = Double((a >> 8) & 0xff) / 255, b2 = Double((b >> 8) & 0xff) / 255
+        let r = (a0 * a3 + (b0 * b3 - a0 * a3) * t) / alpha
+        let g = (a1 * a3 + (b1 * b3 - a1 * a3) * t) / alpha
+        let bl = (a2 * a3 + (b2 * b3 - a2 * a3) * t) / alpha
+        return (packByte(r) << 24) | (packByte(g) << 16) | (packByte(bl) << 8) | packByte(alpha)
     }
 
     public static func scaledBrightness(_ c: [Double], _ k: Double) -> [Double] {
@@ -170,7 +234,13 @@ public enum ColorRef: Hashable {
     }
 
     static func scaledBrightness(_ v: UInt32, _ k: Double) -> UInt32 {
-        packed(scaledBrightness(components(v), k))
+        let r = Double(v >> 24) / 255
+        let g = Double((v >> 16) & 0xff) / 255
+        let b = Double((v >> 8) & 0xff) / 255
+        let value = Swift.max(r, g, b)
+        guard value > 0 else { return v }
+        let ratio = Swift.min(1, value * k) / value
+        return (packByte(r * ratio) << 24) | (packByte(g * ratio) << 16) | (packByte(b * ratio) << 8) | (v & 0xff)
     }
 
     init?(base: Substring) {
@@ -243,7 +313,7 @@ public enum ColorRef: Hashable {
     public var string: String {
         switch self {
         case let .token(t): return t
-        case let .rgba(v): return "#" + String(format: "%08x", v)
+        case let .rgba(v): return ColorRef.hex(v)
         case let .themed(l, d): return l.string + "|" + d.string
         case let .alpha(base, o): return base.string + "@" + ColorRef.format(o)
         case let .fixed(base, o): return base.string + "@=" + ColorRef.format(o)
@@ -252,6 +322,11 @@ public enum ColorRef: Hashable {
         case let .mixColors(from, to, f): return "mix(" + from.string + "," + to.string + "," + ColorRef.format(f) + ")"
         case let .mixHSB(from, to, f): return "mixhsb(" + from.string + "," + to.string + "," + ColorRef.format(f) + ")"
         }
+    }
+
+    static func hex(_ v: UInt32) -> String {
+        let digits = String(v, radix: 16)
+        return "#" + String(repeating: "0", count: 8 - digits.utf8.count) + digits
     }
 
     static func format(_ o: Double) -> String {
@@ -301,7 +376,7 @@ public enum LoomFontFeatures {
         let tags: [String]
         switch v {
         case let .list(items): tags = items.compactMap { $0.asString }
-        case let .string(text): tags = text.split(separator: ",").map { String($0) }
+        case let .string(text): tags = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         default: tags = []
         }
         var valid: [String] = []
@@ -505,6 +580,7 @@ private func mutateStyleBox<Box: StyleValueBox>(_ box: inout Box?, _ body: (inou
     var onDisappear: Int32? = nil
     var flightSource: String = ""
     var flightTarget: Value = .null
+    var rowPin: Value = .null
     var onFlight: Int32? = nil
     var embedState: Value = .null
     var symbol: Value = .null
@@ -866,6 +942,10 @@ private func mutateStyleBox<Box: StyleValueBox>(_ box: inout Box?, _ body: (inou
         get { text?.v.suffix ?? "" }
         set { mutateText { $0.suffix = newValue } }
     }
+    var contentType: String {
+        get { text?.v.contentType ?? "" }
+        set { mutateText { $0.contentType = newValue } }
+    }
     var steps: Value {
         get { control?.v.steps ?? .null }
         set { mutateControl { $0.steps = newValue } }
@@ -993,6 +1073,10 @@ private func mutateStyleBox<Box: StyleValueBox>(_ box: inout Box?, _ body: (inou
     var fit: Bool {
         get { text?.v.fit ?? false }
         set { mutateText { $0.fit = newValue } }
+    }
+    var glassSize: String {
+        get { text?.v.glassSize ?? "" }
+        set { mutateText { $0.glassSize = newValue } }
     }
     var compact: Bool {
         get { text?.v.compact ?? false }
@@ -1308,14 +1392,6 @@ private func mutateStyleBox<Box: StyleValueBox>(_ box: inout Box?, _ body: (inou
         get { control?.v.cellHeight ?? 0 }
         set { mutateControl { $0.cellHeight = newValue } }
     }
-    var peaks: Value {
-        get { control?.v.peaks ?? .null }
-        set { mutateControl { $0.peaks = newValue } }
-    }
-    var bars: Value {
-        get { control?.v.bars ?? .null }
-        set { mutateControl { $0.bars = newValue } }
-    }
     var storyRing: Value {
         get { control?.v.storyRing ?? .null }
         set { mutateControl { $0.storyRing = newValue } }
@@ -1453,9 +1529,11 @@ private func mutateStyleBox<Box: StyleValueBox>(_ box: inout Box?, _ body: (inou
     @usableFromInline var allow: String = ""
     @usableFromInline var prefix: String = ""
     @usableFromInline var suffix: String = ""
+    @usableFromInline var contentType: String = ""
     @usableFromInline var compact: Bool = false
     @usableFromInline var overlapping: Bool = false
     @usableFromInline var fit: Bool = false
+    @usableFromInline var glassSize: String = ""
     @usableFromInline var spans: Value = .null
     @usableFromInline var contentMode: String = ""
     @usableFromInline var crossfade: Double = 0
@@ -1515,12 +1593,10 @@ private func mutateStyleBox<Box: StyleValueBox>(_ box: inout Box?, _ body: (inou
     @usableFromInline var offTint: ColorRef? = nil
     @usableFromInline var disabledTint: ColorRef? = nil
     @usableFromInline var blobs: Value = .null
-    @usableFromInline var peaks: Value = .null
     @usableFromInline var gridMode: Bool = false
     @usableFromInline var rowSpacing: CGFloat? = nil
     @usableFromInline var minCellWidth: CGFloat = 0
     @usableFromInline var cellHeight: CGFloat = 0
-    @usableFromInline var bars: Value = .null
     @usableFromInline var storyRing: Value = .null
     @usableFromInline var glassWave: Value = .null
     @usableFromInline var glassGroup: CGFloat = -1
@@ -1894,14 +1970,6 @@ public struct Style: Hashable {
     public var cellHeight: CGFloat {
         get { rare?.v.control?.v.cellHeight ?? 0 }
         set { if newValue == 0 && rare?.v.control == nil { return }; mutateRare { $0.cellHeight = newValue } }
-    }
-    public var peaks: Value {
-        get { rare?.v.control?.v.peaks ?? .null }
-        set { if newValue == .null && rare?.v.control == nil { return }; mutateRare { $0.peaks = newValue } }
-    }
-    public var bars: Value {
-        get { rare?.v.control?.v.bars ?? .null }
-        set { if newValue == .null && rare?.v.control == nil { return }; mutateRare { $0.bars = newValue } }
     }
     public var storyRing: Value {
         get { rare?.v.control?.v.storyRing ?? .null }
@@ -2399,6 +2467,11 @@ public struct Style: Hashable {
         get { rare?.v.flightTarget ?? .null }
         set { mutateRare { $0.flightTarget = newValue } }
     }
+
+    public var rowPin: Value {
+        get { rare?.v.rowPin ?? .null }
+        set { mutateRare { $0.rowPin = newValue } }
+    }
     public var onFlight: Int32? {
         get { rare?.v.onFlight }
         set { mutateRare { $0.onFlight = newValue } }
@@ -2491,6 +2564,10 @@ public struct Style: Hashable {
     public var fit: Bool {
         get { rare?.v.text?.v.fit ?? false }
         set { mutateRare { $0.fit = newValue } }
+    }
+    public var glassSize: String {
+        get { rare?.v.text?.v.glassSize ?? "" }
+        set { mutateRare { $0.glassSize = newValue } }
     }
     public var compact: Bool {
         get { rare?.v.text?.v.compact ?? false }
@@ -2739,7 +2816,7 @@ public struct Style: Hashable {
     public var needsLayer: Bool {
         if background != nil || opacity < 1 || clip { return true }
         guard let b = rare else { return false }
-        if flightTargetId != nil { return true }
+        if flightTargetId != nil || b.v.rowPin != .null { return true }
         if b.v.borderWidth > 0 || b.v.shadow > 0 || b.v.scale != 1 || b.v.scaleX != 1 || b.v.scaleY != 1 || b.v.rotation != 0 || b.v.offsetX != 0 || b.v.offsetY != 0 || b.v.animation > 0 { return true }
         if let i = b.v.interact, i.v.pressColor != nil || i.v.hoverColor != nil || i.v.ripple != nil || i.v.pressScale != 1 { return true }
         if let m = b.v.motion, m.v.colorCurve != nil || (!m.v.transition.isEmpty && m.v.transition != "none") || m.v.keyframes != nil || !m.v.matchedGeometry.isEmpty || m.v.zIndex != 0 { return true }
@@ -2787,6 +2864,10 @@ public struct Style: Hashable {
     public var suffix: String {
         get { rare?.v.text?.v.suffix ?? "" }
         set { mutateRare { $0.suffix = newValue } }
+    }
+    public var contentType: String {
+        get { rare?.v.text?.v.contentType ?? "" }
+        set { mutateRare { $0.contentType = newValue } }
     }
 
     public var rawText = ""
@@ -2845,7 +2926,7 @@ public struct Style: Hashable {
     mutating func applyFont(_ key: PropKey, _ v: Value) {
         switch key {
         case .font:
-            if let size = v.asDouble, v.asString == nil { font.size = Style.fontSize(size) } else { font.style = v.text }
+            if let size = v.asDouble, v.asString == nil { font.size = Style.fontSize(size) } else { font.style = v == .null ? nil : v.text }
         case .fontSize: font.size = v.asDouble.flatMap { Style.fontSize($0) }
         case .fontWeight: font.weight = v == .null ? nil : v.text
         case .fontDesign: font.design = FontSpec.designCode(v)
@@ -2855,7 +2936,7 @@ public struct Style: Hashable {
                 font.monospaced = false
                 font.digits = true
             } else {
-                font.monospaced = v.isTruthy
+                font.monospaced = v == .null ? nil : v.isTruthy
                 font.digits = nil
             }
         }
@@ -2876,6 +2957,11 @@ public struct Style: Hashable {
         if case let .string(s) = v, s == "infinity" || s == "fill" || s == "inf" { return .infinity }
         guard let d = v.asDouble, !d.isNaN else { return nil }
         return d == .infinity ? .infinity : CGFloat(max(-LoomRuntimeLimits.coordinate, min(LoomRuntimeLimits.coordinate, d)))
+    }
+
+    static func number(_ v: Value) -> Double? {
+        guard let d = v.asDouble, !d.isNaN else { return nil }
+        return d
     }
 
     static func finite(_ v: Value) -> CGFloat? {
@@ -2911,10 +2997,10 @@ public struct Style: Hashable {
         case .maxHeight: maxHeight = Style.length(v)
         case .grow: grow = Style.finite(v) ?? (v.isTruthy ? 1 : 0)
         case .background: background = ColorRef(v)
-        case .foreground: foreground = ColorRef(v)
+        case .foreground: foreground = ColorRef.operand(v)
         case .tint: tint = ColorRef(v)
         case .cornerRadius: cornerRadius = Style.finite(v) ?? 0
-        case .borderColor: borderColor = ColorRef(v)
+        case .borderColor: borderColor = ColorRef.operand(v)
         case .borderWidth: borderWidth = Style.finite(v) ?? 0
         case .opacity: opacity = Style.finite(v) ?? 1
         case .shadow: shadow = Style.finite(v) ?? 0
@@ -2926,9 +3012,9 @@ public struct Style: Hashable {
             textAlign = Align(v, default: .start)
             naturalTextAlignment = v.text == "natural"
         case .image: image = v.text
-        case .value: value = v.asDouble ?? 0
-        case .minValue: minValue = v.asDouble ?? 0
-        case .maxValue: maxValue = v.asDouble ?? 1
+        case .value: value = Style.number(v) ?? 0
+        case .minValue: minValue = Style.number(v) ?? 0
+        case .maxValue: maxValue = Style.number(v) ?? 1
         case .placeholder: placeholder = v.text
         case .columns:
             columns = max(1, min(64, v.asInt ?? 2))
@@ -2961,8 +3047,6 @@ public struct Style: Hashable {
         case .placeholderLines: placeholderLines = max(0, v.asInt ?? 1)
         case .rich: rich = v
         case .blobs: blobs = v
-        case .peaks: peaks = v
-        case .bars: bars = v
         case .storyRing: storyRing = v
         case .glassWave: glassWave = v
         case .glassGroup: glassGroup = v == .null || v == .bool(false) ? -1 : max(0, Style.finite(v) ?? 0)
@@ -3003,6 +3087,7 @@ public struct Style: Hashable {
             switch v {
             case let .bool(on):
                 markdown = on ? "semibold" : ""
+                markdownInk = nil
                 markdownLink = ""
                 markdownLinkInk = nil
             case let .record(r):
@@ -3012,6 +3097,7 @@ public struct Style: Hashable {
                 markdownLinkInk = r["linkColor"].flatMap(ColorRef.init)
             default:
                 markdown = v.text
+                markdownInk = nil
                 markdownLink = ""
                 markdownLinkInk = nil
             }
@@ -3056,6 +3142,7 @@ public struct Style: Hashable {
         case .compact: compact = v.isTruthy
         case .overlapping: overlapping = v.isTruthy
         case .fit: fit = v.isTruthy
+        case .glassSize: glassSize = v.asString ?? ""
         case .progress:
             if case let .record(options) = v, let value = options["value"]?.asDouble {
                 progress = value
@@ -3069,10 +3156,10 @@ public struct Style: Hashable {
         case .pager: pager = v.isTruthy
         case .elastic: elastic = LoomElastic(v)
         case .position: position = v == .null ? nil : v.asDouble.flatMap { $0.isFinite ? $0 : nil }
-        case .lineWidth: lineWidth = v == .null ? nil : v.asDouble.map { CGFloat($0) }
+        case .lineWidth: lineWidth = v.asCoordinate
         case .knob: knob = Style.finite(v).flatMap { $0 > 0 ? CGFloat($0) : nil }
         case .origin: origin = Style.finite(v).map { Double($0) }
-        case .step: step = v == .null ? nil : v.asDouble
+        case .step: step = Style.number(v)
         case .accessibilityAction:
             if let names = v.asList {
                 accessibilityActions = names.map { $0.text }
@@ -3087,14 +3174,14 @@ public struct Style: Hashable {
         case .cancelIcon: cancelIcon = v.asString ?? ""
         case .iconOffset:
             let l = v.asList ?? []
-            iconOffset = CGPoint(x: CGFloat(l.first?.asDouble ?? 0), y: CGFloat(l.dropFirst().first?.asDouble ?? 0))
-        case .inset: inset = CGFloat(v.asDouble ?? 0)
+            iconOffset = CGPoint(x: l.first?.asCoordinate ?? 0, y: l.dropFirst().first?.asCoordinate ?? 0)
+        case .inset: inset = v.asCoordinate ?? 0
         case .cutout: cutout = v.isTruthy
         case .animated: animated = v.isTruthy
         case .force: force = v.isTruthy
         case .loading: loading = v.isTruthy
         case .badge:
-            let l = (v.asList ?? []).map { CGFloat($0.asDouble ?? 0) }
+            let l = (v.asList ?? []).map { $0.asCoordinate ?? 0 }
             badge = l.count == 4 ? CGRect(x: l[0], y: l[1], width: l[2], height: l[3]) : nil
         case .ceilShares: ceilShares = v.isTruthy
         case .aboveNatives:
@@ -3106,10 +3193,10 @@ public struct Style: Hashable {
                 if aboveNativesInScroll { aboveNativesInScroll = false }
             }
         case .belowNatives: belowNatives = v.isTruthy
-        case .scrollIndicators: scrollIndicators = v.isTruthy
+        case .scrollIndicators: scrollIndicators = v == .null || v.isTruthy
         case .bendsBottom: bendsBottom = v.isTruthy
         case .yieldsToControls: yieldsToControls = v.isTruthy
-        case .takesFocus: declinesFocus = !v.isTruthy
+        case .takesFocus: declinesFocus = v != .null && !v.isTruthy
         case .dragThreshold: dragThreshold = Style.finite(v).map { max(0, $0) }
         case .longPressDelay: longPressDelay = Style.finite(v).map { min(10, max(0, Double($0))) }
         case .focusable: skipsTab = v != .null && !v.isTruthy
@@ -3235,6 +3322,7 @@ public struct Style: Hashable {
         case .allow: allow = v.text
         case .prefix: prefix = v.text
         case .suffix: suffix = v.text
+        case .contentType: contentType = v.text
         case .dropKinds: dropKinds = DropKinds.parse(v)
         case .chartType: chartType = v.text
         case .series: series = v
@@ -3245,6 +3333,7 @@ public struct Style: Hashable {
         case .onAppear, .onDisappear, .onFlight: break
         case .flightSource: flightSource = v.text
         case .flightTarget: flightTarget = v
+        case .rowPin: rowPin = v
         case .embedState: embedState = v
         case .symbol: symbol = v
         case .changeOf, .onChangeOf: break

@@ -265,6 +265,24 @@ final class GameCoreTests: XCTestCase {
         XCTAssertEqual(p.query("p2d.raycast", [.double(25), .double(-50), .double(25), .double(300), .string("ground")]).asRecord?["id"]?.asString, "floor")
     }
 
+    func testUnlistedLayerNamesKeepTheirBitsWhenTheConfigChanges() throws {
+        let source = """
+        import p2d
+        state slow = false
+        Physics(gravity: [0, 0], bounds: false, timeScale: slow ? 0.5 : 1) {
+            Rectangle().frame(width: 20, height: 100).offset(x: 50, y: 0).body(.static, layer: "wall").id("wall")
+            Rectangle().frame(width: 20, height: 100).offset(x: 120, y: 0).body(.static, layer: "door").id("door")
+        }.frame(width: 200, height: 100)
+        """
+        let (v, p) = try view(source)
+        let ray: [Value] = [.double(0), .double(50), .double(200), .double(50), .string("door")]
+        XCTAssertEqual(p.query("p2d.raycast", ray).asRecord?["id"]?.asString, "door")
+        v.runtime.set("slow", .bool(true))
+        v.updateNow()
+        XCTAssertEqual(p.game.clock.timeScale, 0.5)
+        XCTAssertEqual(p.query("p2d.raycast", ray).asRecord?["id"]?.asString, "door")
+    }
+
     func testTilemapCollidersOneWayTriggersAndSetTile() throws {
         let (v, p) = try view(platformerSource())
         let t = p.game.tilemaps[0]
@@ -282,6 +300,37 @@ final class GameCoreTests: XCTestCase {
         let objects = p.query("p2d.objects", [.string("spawn")]).asList ?? []
         XCTAssertEqual(objects.count, 1)
         _ = v
+    }
+
+    func testRemovingATilemapKeepsTriggerNamesOfLaterTilemaps() throws {
+        let (v, p) = try view(GameCoreTests.art + #"""
+        import p2d
+        tilemap first(tileset: "tiles", tile: 8, legend: ["^": 3], triggers: ["^": "door"], data: "^..")
+        tilemap second(tileset: "tiles", tile: 8, legend: ["^": 3], triggers: ["^": "spikes"], data: ".^.")
+        tilemap third(tileset: "tiles", tile: 8, legend: ["^": 3], triggers: ["^": "lava"], data: "..^")
+        state showFirst = true
+        state touched = ""
+        on sensor(a, b) { touched = touched + a + ";" }
+        Physics(gravity: [0, 0], bounds: false) {
+            if showFirst { Tilemap("first") }
+            Tilemap("second")
+            Tilemap("third")
+            Rectangle().frame(width: 4, height: 4).offset(x: 100, y: 0).body(.dynamic).id("box")
+        }.frame(width: 24, height: 8)
+        """#)
+        XCTAssertEqual(p.game.tilemaps.count, 3)
+        v.runtime.set("showFirst", .bool(false))
+        v.updateNow()
+        XCTAssertEqual(p.game.tilemaps.count, 2)
+        for (i, tilemap) in p.game.tilemaps.enumerated() {
+            for body in tilemap.bodies where body >= 0 { XCTAssertEqual(p.game.tileBodies[body], i) }
+        }
+        place(p, "box", 12, 4)
+        run(p, frames: 6, hz: 60)
+        XCTAssertEqual(v.runtime.value(of: "touched"), .string("spikes;"))
+        place(p, "box", 20, 4)
+        run(p, frames: 6, hz: 60)
+        XCTAssertEqual(v.runtime.value(of: "touched"), .string("spikes;lava;"))
     }
 
     func testPlatformerReachesSlopeAndTriggersSpikes() throws {
@@ -452,6 +501,70 @@ final class GameCoreTests: XCTestCase {
         XCTAssertNotEqual(p.game.cameraShown, still)
         run(p, frames: 180, hz: 60)
         XCTAssertEqual(Double(p.game.cameraShown.x), 900, accuracy: 0.6)
+    }
+
+    func testSpatialAudioPositionsAreSeenThroughTheCamera() throws {
+        let (view, p) = try view("""
+        Physics(bounds: false, camera: .fixed(at: [600, 50])) {
+            Rectangle().frame(width: 10, height: 10).offset(x: 595, y: 45).body(.static).id("bell")
+            Rectangle().frame(width: 10, height: 10).offset(x: 615, y: 65).id("lamp")
+        }.frame(width: 200, height: 100)
+        """, size: CGSize(width: 200, height: 100))
+        run(p, frames: 2, hz: 60)
+        let origin = try view.absoluteFrame(XCTUnwrap(p.container)).origin
+        for (id, x, y) in [("bell", 100.0, 50.0), ("lamp", 120.0, 70.0)] {
+            let element = try XCTUnwrap(view.element(withId: id))
+            XCTAssertTrue(p.spatialContains(element), id)
+            guard let position = p.spatialPosition(of: element) else { continue }
+            XCTAssertEqual(Double(position.x), Double(origin.x) + x, accuracy: 0.6, id)
+            XCTAssertEqual(Double(position.y), Double(origin.y) + y, accuracy: 0.6, id)
+        }
+    }
+
+    func testCameraFollowsAResizeWithoutMoving() throws {
+        for paused in [true, false] {
+            let (view, p) = try view("""
+            state w = 200
+            HStack {
+                Physics(paused: \(paused), bounds: false, camera: .fixed(at: [600, 50])) {
+                    Rectangle().frame(width: 10, height: 10).offset(x: 595, y: 45).body(.static)
+                }.frame(width: w, height: 100)
+            }
+            """, size: CGSize(width: 400, height: 100))
+            for width in [200.0, 400, 120] {
+                view.runtime.set("w", .double(width))
+                view.updateNow()
+                run(p, frames: 2, hz: 60)
+                let container = try XCTUnwrap(p.container)
+                XCTAssertEqual(container.frame.width, width)
+                let layer = try XCTUnwrap(container.renderObject as? CALayer)
+                XCTAssertEqual(layer.sublayerTransform.m41, width / 2 - 600, accuracy: 0.6, "\(paused) \(width)")
+                let mapped = try CGPoint(x: width / 2, y: 50).applying(XCTUnwrap(p.contentTransform(for: container)))
+                XCTAssertEqual(mapped.x, 600, accuracy: 0.6, "\(paused) \(width)")
+            }
+        }
+    }
+
+    func testIdleCameraMovesToANewPointAndStaysInsideItsBounds() throws {
+        for paused in [true, false] {
+            let (view, p) = try view("""
+            state x = 0
+            Physics(paused: \(paused), bounds: false, world: [1000, 1000], camera: .fixed(at: [x, 500])) {
+                Rectangle().frame(width: 10, height: 10).offset(x: 595, y: 45).body(.static)
+            }.frame(width: 200, height: 200)
+            """, size: CGSize(width: 200, height: 200))
+            run(p, frames: 2, hz: 60)
+            XCTAssertEqual(p.game.cameraShown, CGPoint(x: 100, y: 500), "\(paused)")
+            for (x, shown) in [(600.0, 600.0), (2000, 900), (-50, 100)] {
+                view.runtime.set("x", .double(x))
+                view.updateNow()
+                if !paused {
+                    XCTAssertNotNil(p.stopFrames)
+                    run(p, frames: 180, hz: 60)
+                }
+                XCTAssertEqual(p.game.cameraShown.x, shown, accuracy: 0.6, "\(paused) \(x)")
+            }
+        }
     }
 
     func testTurningOffTheCameraRestoresTheUntransformedView() throws {
@@ -678,6 +791,90 @@ final class GameCoreTests: XCTestCase {
         }
     }
 
+    func testStillWorldDrawsEveryVisibleTilemapChunkWithoutStepping() throws {
+        let rows = Array(repeating: String(repeating: "#", count: 80), count: 60).joined(separator: "\n")
+        for options in ["paused: true, bounds: false", "bounds: false"] {
+            let (view, physics) = try view("""
+            import p2d
+            \(GameCoreTests.art)
+            tilemap board(tileset: "tiles", tile: 8, legend: ["#": 0], data: \"\"\"
+            \(rows)
+            \"\"\")
+            Physics(\(options)) { Tilemap("board") }.frame(width: 640, height: 480)
+            """, size: CGSize(width: 640, height: 480))
+            func drawn() -> Int { physics.game.tilemaps[0].chunks.values.filter { $0.layer.contents != nil }.count }
+            XCTAssertEqual(physics.game.tilemaps[0].chunks.count, 20)
+            XCTAssertLessThan(drawn(), 20)
+            for frame in 1...3 {
+                let before = drawn()
+                view.frameClock?.deliver(Double(frame))
+                XCTAssertLessThanOrEqual(drawn() - before, LoomGame2D.chunkDrawsPerFrame)
+            }
+            XCTAssertEqual(drawn(), 20, options)
+            XCTAssertEqual(physics.stats.steps, 0)
+            XCTAssertEqual(view.frameClock?.subscriberCount, 0)
+        }
+    }
+
+    func testPausedWorldDrawsTheTilemapChunksUnderItsCamera() throws {
+        let rows = Array(repeating: String(repeating: "#", count: 80), count: 60).joined(separator: "\n")
+        let (_, physics) = try view("""
+        import p2d
+        \(GameCoreTests.art)
+        tilemap board(tileset: "tiles", tile: 8, legend: ["#": 0], data: \"\"\"
+        \(rows)
+        \"\"\")
+        Physics(paused: true, bounds: false, camera: .fixed(at: [600, 440])) { Tilemap("board") }.frame(width: 100, height: 100)
+        """, size: CGSize(width: 100, height: 100))
+        XCTAssertNotNil(physics.game.tilemaps[0].chunks[19]?.layer.contents)
+    }
+
+    func testChunkLayersKeepPixelArtSharpAndDoNotAnimate() throws {
+        let (_, physics) = try view("""
+        import p2d
+        \(GameCoreTests.art)
+        tilemap board(tileset: "tiles", tile: 8, legend: ["#": 0], data: "#")
+        Physics(paused: true, bounds: false) { Tilemap("board") }.frame(width: 100, height: 100)
+        """, size: CGSize(width: 100, height: 100))
+        let layer = try XCTUnwrap(physics.game.tilemaps[0].chunks[0]?.layer)
+        XCTAssertEqual(layer.magnificationFilter, .nearest)
+        XCTAssertEqual(layer.minificationFilter, .nearest)
+        XCTAssertEqual(layer.contentsGravity, .resize)
+        for key in ["contents", "position", "bounds", "onOrderIn", "onOrderOut"] {
+            XCTAssertTrue(layer.actions?[key] is NSNull, key)
+        }
+    }
+
+    func testCompilerRejectsAssetValuesOutsideTheRuntimeLimits() throws {
+        let art = "pixels t(palette: [\"a\": \"#ff0000\"], size: [2, 4], data: \"aa\\naa\\naa\\naa\")\n"
+        func sheet(_ arguments: String) -> String {
+            "import p2d\n" + art + "spritesheet s(image: \"t\", frame: 2, \(arguments))\nPhysics { Sprite(\"s\") }"
+        }
+        func map(_ arguments: String) -> String {
+            "import p2d\n" + art + "tilemap m(tileset: \"t\", tile: 2, legend: [\"#\": 0], \(arguments))\nPhysics { Tilemap(\"m\") }"
+        }
+        func assertMessage(_ source: String, _ message: String, line: UInt = #line) {
+            XCTAssertThrowsError(try LoomCompiler.compile(source), line: line) { XCTAssertTrue("\($0)".contains(message), "\($0)", line: line) }
+        }
+        for frame in ["3000000000", "-1", "65536"] {
+            assertMessage(sheet("clips: [\"idle\": [\"frames\": \(frame)]]"), "frame indexes 0…65535")
+        }
+        for label in ["margin", "spacing"] {
+            for value in ["-2", "1025", "5000000000000000000"] {
+                assertMessage(sheet("\(label): \(value)"), "spritesheet \(label): is 0…1024 pixels")
+                assertMessage(map("\(label): \(value), data: \"#\""), "tilemap \(label): is 0…1024 pixels")
+            }
+        }
+        for columns in ["0", "4097", "9000000000000000000"] {
+            assertMessage(sheet("columns: \(columns)"), "spritesheet columns: is 1…4096")
+            assertMessage(map("columns: \(columns), data: \"#\""), "tilemap columns: is 1…4096")
+        }
+        let wide = String(repeating: "#", count: 1025), tall = Array(repeating: "#", count: 1024).joined(separator: "\\n")
+        assertMessage(map("layers: [\"a\": \"\(wide)\", \"b\": \"\(tall)\"]"), "cells over all layers")
+        XCTAssertNoThrow(try LoomCompiler.compile(sheet("margin: 0, spacing: 1024, columns: 4096, clips: [\"idle\": [\"frames\": 65535]]")))
+        XCTAssertNoThrow(try LoomCompiler.compile(map("layers: [\"a\": \"#\", \"b\": \"##\"]")))
+    }
+
     func testUntrustedTilemapBudgetsAndNoPerFrameGrowth() throws {
         let rows = (0..<64).map { y in String(repeating: y % 7 == 0 ? "#" : ".", count: 256) }.joined(separator: "\n")
         let source = """
@@ -699,6 +896,59 @@ final class GameCoreTests: XCTestCase {
             XCTAssertLessThanOrEqual(p.game.tilemaps[0].chunks.values.filter { $0.layer.contents != nil }.count, 48)
         }
         XCTAssertGreaterThan(p.game.tilemaps[0].chunks.count, 0)
+    }
+
+    func testTilemapCollidersFollowAChangedPhysicsScale() throws {
+        let (v, p) = try view(GameCoreTests.art + """
+
+        import p2d
+        state unit = 50.0
+        tilemap floor(tileset: "tiles", tile: 16, legend: ["#": 0], collision: ["#": .solid], data: \"\"\"
+        ..........
+        ..........
+        ..........
+        ..........
+        ##########
+        \"\"\")
+        Physics(gravity: [0, 900], bounds: false, scale: unit) {
+            Tilemap("floor")
+            Rect().frame(width: 16, height: 16).offset(x: 40, y: 8).body(.dynamic).id("box")
+        }.frame(width: 160, height: 80)
+        """, size: CGSize(width: 160, height: 80))
+        v.runtime.set("unit", .double(100))
+        v.updateNow()
+        run(p, frames: 180, hz: 60)
+        XCTAssertEqual(Double(position(p, "box").y), 56, accuracy: 2)
+    }
+
+    func testTilemapCollidesMustNameItsLayers() {
+        func source(_ collides: String) -> String {
+            GameCoreTests.art + """
+
+            tilemap floor(tileset: "tiles", tile: 8, legend: ["#": 0], layers: ["back": "#", "ground": "#"], collides: \(collides))
+            import p2d
+            Physics { Tilemap("floor") }
+            """
+        }
+        XCTAssertNoThrow(try LoomCompiler.compile(source("[\"ground\"]")))
+        for wrong in ["\"ground\"", "[\"grund\"]", "[1]"] {
+            XCTAssertThrowsError(try LoomCompiler.compile(source(wrong)), wrong)
+        }
+    }
+
+    func testSpriteEventsOutsideTheClipAreRejected() {
+        func source(_ position: String) -> String {
+            GameCoreTests.art + """
+
+            spritesheet runner(image: "heroArt", frame: 8, clips: ["run": ["frames": [0, 1], "events": ["\(position)": "step"]]])
+            import p2d
+            Physics { Sprite("runner") }
+            """
+        }
+        XCTAssertNoThrow(try LoomCompiler.compile(source("1")))
+        for wrong in ["2", "-1"] {
+            XCTAssertThrowsError(try LoomCompiler.compile(source(wrong)), wrong)
+        }
     }
 }
 

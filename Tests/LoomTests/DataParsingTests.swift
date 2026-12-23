@@ -78,6 +78,9 @@ final class DataParsingTests: XCTestCase {
             "2024-03-15T10:60:00Z",
             "2024-03-15T10:20:60Z",
             "2024-03-15T10:20:30.Z",
+            "2024-03-15T10:20:30.1",
+            "2024-03-15T10:20:30.12",
+            "2024-03-15T10:20:30.123",
             "2024-03-15T10:20:30.1234Z",
             "2024-03-15T10:20:30+24:00",
             "2024-03-15T10:20:30+01:60",
@@ -168,6 +171,42 @@ final class DataParsingTests: XCTestCase {
         XCTAssertEqual(failures, [])
     }
 
+    func testJSONEncodingRespectsParserContainerDepth() throws {
+        let containers: [(empty: Value, wrap: (Value) -> Value)] = [
+            (.list([]), { .list([$0]) }),
+            (.record([:]), { .record(["child": $0]) }),
+        ]
+        for (empty, wrap) in containers {
+            let emptyAtLimit = (1..<LoomJSON.depthLimit).reduce(empty) { value, _ in wrap(value) }
+            for value in [Value.int(7), .bool(true), .string("leaf"), .null] {
+                let atLimit = (0..<LoomJSON.depthLimit).reduce(value) { value, _ in wrap(value) }
+                XCTAssertEqual(LoomJSON.parse(try XCTUnwrap(LoomJSON.encode(atLimit))), atLimit)
+            }
+            XCTAssertEqual(LoomJSON.parse(try XCTUnwrap(LoomJSON.encode(emptyAtLimit))), emptyAtLimit)
+            XCTAssertNil(LoomJSON.encode(wrap(emptyAtLimit)))
+        }
+    }
+
+    func testJSONEncodingWritesTheShortestDoubleThatReadsBack() throws {
+        let cases: [(Double, String)] = [
+            (19.99, "19.99"), (0.1, "0.1"), (-0.3, "-0.3"), (1234.5678, "1234.5678"), (0.0001, "0.0001"), (2, "2"), (-0.0, "-0"),
+            (1e-5, "1e-05"), (-2.5e-8, "-2.5e-08"), (1e300, "1e+300"), (5e-324, "5e-324"),
+        ]
+        for (number, text) in cases {
+            XCTAssertEqual(LoomJSON.encode(.double(number)), text)
+        }
+        let record = Value.record([
+            "price": .double(19.99), "rates": .list([.double(0.1), .int(-12), .int(3)]),
+            "0.10000000000000001": .string(#"say "0.10000000000000001" -1.5000000000000000"#),
+        ])
+        XCTAssertEqual(LoomJSON.encode(record), #"{"0.10000000000000001":"say \"0.10000000000000001\" -1.5000000000000000","price":19.99,"rates":[0.1,-12,3]}"#)
+        XCTAssertEqual(LoomJSON.boundedObject(.double(19.99)) as? Double, 19.99)
+        for number in [0.1 + 0.2, 1e-7, 5e-324, 9_999_999_999_999.998, 1.7976931348623157e308, -1.23456789e105] {
+            let encoded = try XCTUnwrap(LoomJSON.encode(.double(number)))
+            XCTAssertEqual(LoomJSON.parse(encoded), .double(number), encoded)
+        }
+    }
+
     func testJSONSchemaMatching() {
         XCTAssertTrue(LoomJSON.matches(.int(5), schema: .string("int")))
         XCTAssertTrue(LoomJSON.matches(.int(5), schema: .string("double")))
@@ -223,6 +262,51 @@ final class DataParsingTests: XCTestCase {
                 XCTFail("\(source) failed with \(error)")
             }
         }
+    }
+
+    func testRootAnnotationsMatchPayloadEnumsImportedFromModules() throws {
+        let resolver: LoomModuleResolver = { path, _ in
+            LoomModuleSource(id: path, text: "export enum Status { idle, done(string) }")
+        }
+        let sources = [
+            """
+            state status: Status = Status.done("ok")
+            Text(match(status, Status.done, value => value, "fallback"))
+            """,
+            """
+            func label(status: Status) -> string = match(status, Status.done, value => value, "fallback")
+            Text(label(Status.done("ok")))
+            """,
+            """
+            type Job { status: Status }
+            state job: Job = ["status": Status.done("ok")]
+            Text(match(job.status, Status.done, value => value, "fallback"))
+            """,
+        ]
+        for source in sources {
+            for (declaration, name) in [("import \"./ui.loom\"", "Status"), ("import ui from \"./ui.loom\"", "ui.Status")] {
+                let screen = declaration + "\n" + source.replacingOccurrences(of: "Status", with: name)
+                do {
+                    let document = try LoomCompiler.compile(screen, modules: resolver)
+                    XCTAssertEqual(LoomRuntime(document: document).root.style.text, "ok", screen)
+                } catch {
+                    XCTFail("\(screen) failed with \(error)")
+                }
+            }
+        }
+    }
+
+    func testTypedJSONDecodingAcceptsPayloadEnumsImportedFromModules() throws {
+        let source = """
+        import "./ui.loom"
+        type Job { status: Status }
+        state job: Job = ["status": Status.done("ok")]
+        Text(jsonDecode(jsonEncode(job) ?? "", Job) == job ? "decoded" : "rejected")
+        """
+        let document = try LoomCompiler.compile(source, modules: { path, _ in
+            LoomModuleSource(id: path, text: "export enum Status { idle, done(string) }")
+        })
+        XCTAssertEqual(LoomRuntime(document: document).root.style.text, "decoded")
     }
 
     func testJSONRecordValidationAcrossShapesAndDepths() {

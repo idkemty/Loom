@@ -279,7 +279,7 @@ final class LazyRowResourceTests: XCTestCase {
         let detaches = view.layerDetaches
         view.renderer.scale = window.backingScaleFactor == 1 ? 2 : 1
         view.viewDidChangeBackingProperties()
-        XCTAssertGreaterThan(view.layerDetaches, detaches)
+        XCTAssertEqual(view.layerDetaches, detaches)
         view.update(context: probe.context())
         XCTAssertTrue(list.lazyRows?[0] === row)
         XCTAssertTrue(probe.lifetime("r0") === lifetime)
@@ -351,7 +351,7 @@ final class LazyRowResourceTests: XCTestCase {
         assertDrawn(view, payload: try XCTUnwrap(probe.current[try XCTUnwrap(probe.lifetime("r0"))]))
     }
 
-    func testSameTurnUnrealizeAndRealizeRetireOnlyTheOldPhysicalRowAfterPaint() throws {
+    func testSameTurnUnrealizeAndRealizeRetireOnlyTheOldLifetimeAfterPaint() throws {
         let probe = Probe()
         let view = try makeView(probe)
         let list = try XCTUnwrap(view.runtime.lazyForEaches.first)
@@ -372,7 +372,7 @@ final class LazyRowResourceTests: XCTestCase {
         XCTAssertNotNil(probe.registry.layout(oldPayload.id))
         probe.onRetire = { [weak view, weak old] lifetime, _ in
             guard lifetime == first, let view else { return }
-            XCTAssertNil(old?.renderObject)
+            XCTAssertTrue(view.element(id: "mr0") === old)
             self.assertDrawn(view, payload: payload)
         }
         view.updateNow()
@@ -460,7 +460,7 @@ final class LazyRowResourceTests: XCTestCase {
         let retiringTop = try XCTUnwrap(wrapper.renderObject as? LoomLayer)
         let host = try XCTUnwrap(retiringTop.superlayer)
         XCTAssertTrue(frozen.superlayer === retiringTop)
-        XCTAssertEqual(Renderer.exitKind(wrapper), "shrink/0.3")
+        XCTAssertEqual(LoomTransition(wrapper.style.transition).exit, LoomTransition("|shrink/0.3").exit)
 
         let third = try XCTUnwrap(probe.stage(token, revision: 3))
         let oldLayout = try XCTUnwrap(probe.registry.layout(second.id))

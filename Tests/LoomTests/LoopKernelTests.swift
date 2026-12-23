@@ -87,6 +87,28 @@ final class LoopKernelTests: XCTestCase {
         XCTAssertTrue(slow.loopKernels.isEmpty)
     }
 
+    func testLoopKernelKeepsOuterLocalsReadAfterTheLoop() throws {
+        let (fast, slow) = try runtimes("""
+        state ents = map(range(4), i => ["x": i])
+        state last = ["x": 0]
+        on step() {
+            var seen = ["x": 0]
+            for i in range(count(ents)) {
+                seen = ents[i]
+                ents[i] = ["x": ents[i].x + 1]
+            }
+            last = seen
+        }
+        Text("\\(last.x)")
+        """)
+        for round in 0..<8 {
+            fast.handle("step", [])
+            slow.handle("step", [])
+            assertSame(fast, slow, "round \(round)")
+        }
+        XCTAssertFalse(fast.loopKernels.isEmpty)
+    }
+
     func testLoopKernelStopsAtTheActionStepLimit() throws {
         let (fast, slow) = try runtimes(LoopKernelTests.source)
         for n in [20, 20, 20, 20, 20, 30_000, 12_000, 13_000, 30_000] {
@@ -97,6 +119,24 @@ final class LoopKernelTests: XCTestCase {
             _ = slow.flush()
         }
         XCTAssertFalse(fast.loopKernels.isEmpty)
+    }
+
+    func testInPlaceMapKernelLeavesAnotherTargetToTheInterpreter() throws {
+        let (fast, slow) = try runtimes("""
+        state nums = [1, 2, 3]
+        state shifted = [10]
+        on advance() { nums = map(nums, n => n + 1) }
+        on preview() { shifted = map(nums, n => n + 1) }
+        VStack { Text("loops") }
+        """)
+        for _ in 0..<20 {
+            fast.handle("advance", [])
+            slow.handle("advance", [])
+        }
+        XCTAssertEqual(fast.inPlaceKernels.count, 1)
+        fast.handle("preview", [])
+        slow.handle("preview", [])
+        assertSame(fast, slow, "preview")
     }
 
     final class Flushes: LoomRuntimeDelegate {
@@ -128,5 +168,19 @@ final class LoopKernelTests: XCTestCase {
         XCTAssertEqual(flushes.count, 5)
         XCTAssertEqual(rt.loopKernels.count, 2)
         XCTAssertEqual(rt.value(of: "ents")?.asList?[3], .record(["x": .int(8), "v": .int(1)]))
+    }
+
+    func testLoopKernelFallbackKeepsConditionallyAssignedLocals() throws {
+        let (fast, slow) = try runtimes("""
+        state items = map(range(40), i => ["id": i, "pinned": i == 30, "title": "t"])
+        state out = []
+        on run(target) { var hit = -1; var name = nil; for m, i in items { if m.id == target { hit = i }; if m.pinned { name = m.title } }; out = [hit, name] }
+        VStack { Text("loops") }
+        """)
+        fast.handle("run", [.int(20)])
+        slow.handle("run", [.int(20)])
+        assertSame(fast, slow, "run")
+        XCTAssertFalse(fast.loopKernels.isEmpty)
+        XCTAssertEqual(fast.value(of: "out")?.asList?.first, .int(20))
     }
 }

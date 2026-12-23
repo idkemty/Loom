@@ -1,5 +1,6 @@
 import AppKit
 import XCTest
+@testable import LoomCompiler
 @testable import LoomCore
 @testable import LoomUI
 
@@ -14,11 +15,27 @@ final class TextBlockTests: XCTestCase {
     }
 
     func testCloseLineWidthsMergeAndEveryLineIsPadded() {
-        let merged = TextBox.blockShape([CGRect(x: 0, y: 0, width: 100, height: 15), CGRect(x: 0, y: 16, width: 120, height: 15)])
+        let merged = LoomBackgroundFigure.blockRects([CGRect(x: 0, y: 0, width: 100, height: 15), CGRect(x: 0, y: 16, width: 120, height: 15)])
         XCTAssertEqual(merged, [CGRect(x: -5, y: -3, width: 130, height: 20), CGRect(x: -5, y: 13, width: 130, height: 20)])
-        let apart = TextBox.blockShape([CGRect(x: 0, y: 0, width: 100, height: 15), CGRect(x: 0, y: 16, width: 200, height: 15)])
+        let apart = LoomBackgroundFigure.blockRects([CGRect(x: 0, y: 0, width: 100, height: 15), CGRect(x: 0, y: 16, width: 200, height: 15)])
         XCTAssertEqual(apart.map(\.width), [110, 210])
-        XCTAssertTrue(TextBox.blockShape([]).isEmpty)
+        XCTAssertTrue(LoomBackgroundFigure.blockRects([]).isEmpty)
+    }
+
+    func testABlockCoversARightToLeftLine() throws {
+        let spans = "[[\"text\": \"שלום עולם\", \"background\": \"accent\", \"block\": true]]"
+        let view = LoomView(document: try LoomCompiler.compile("ZStack { Text(spans: \(spans)).font(size: 13).id(\"t\") }"), frame: NSRect(x: 0, y: 0, width: 300, height: 100))
+        view.updateNow()
+        let box = try XCTUnwrap(view.element(id: "t")?.textLayout as? TextBox)
+        let rects = box.backgroundFigures().flatMap { entry -> [CGRect] in
+            if case .block(let rects) = entry.figure { return rects }
+            return []
+        }
+        XCTAssertEqual(rects.count, 1)
+        let rect = try XCTUnwrap(rects.first)
+        let line = try XCTUnwrap(box.lines.first)
+        XCTAssertEqual(rect.minX, try XCTUnwrap(box.origins.first).x - LoomBackgroundFigure.blockPadding, accuracy: 0.5)
+        XCTAssertEqual(rect.width, LoomTypesetter.lineWidth(line) + LoomBackgroundFigure.blockPadding * 2, accuracy: 0.5)
     }
 
     private func render(_ rects: [CGRect]) -> (Int, Int) -> UInt8 {
@@ -34,7 +51,7 @@ final class TextBlockTests: XCTestCase {
     }
 
     func testTheBlockIsOneShapeWithRoundedOuterAndConcaveInnerCorners() {
-        let rects = TextBox.blockShape([CGRect(x: 0, y: 0, width: 100, height: 15), CGRect(x: 0, y: 16, width: 200, height: 15)])
+        let rects = LoomBackgroundFigure.blockRects([CGRect(x: 0, y: 0, width: 100, height: 15), CGRect(x: 0, y: 16, width: 200, height: 15)])
         let alpha = render(rects)
         XCTAssertEqual(Int(alpha(50, 2)), 128, accuracy: 2)
         XCTAssertEqual(Int(alpha(50, 15)), 128, accuracy: 2)
@@ -48,7 +65,7 @@ final class TextBlockTests: XCTestCase {
     }
 
     func testASingleLineIsAPill() {
-        let rects = TextBox.blockShape([CGRect(x: 0, y: 0, width: 100, height: 15)])
+        let rects = LoomBackgroundFigure.blockRects([CGRect(x: 0, y: 0, width: 100, height: 15)])
         let alpha = render(rects)
         XCTAssertEqual(Int(alpha(50, 7)), 128, accuracy: 2)
         XCTAssertEqual(alpha(-4, -2), 0)

@@ -21,17 +21,19 @@ final class LayoutBoundaryTests: XCTestCase {
         }.pixelCenter("roundX").frame(width: 300, height: 50)
         """)
         let size = CGSize(width: 300, height: 50)
-        let cases: [(CGFloat, CGFloat, CGFloat)] = [(1, 16, 0), (2, 15.5, -0.5)]
+        let session = LoomLayoutSession(document: document, measurer: M())
+        let cases: [(CGFloat, CGFloat, CGFloat)] = [(1, 16, 0), (2, 15.5, -0.5), (1, 16, 0)]
         for (scale, labelY, overflowY) in cases {
-            let runtime = LoomRuntime(document: document)
-            let layout = LayoutEngine(measurer: M())
-            layout.scale = scale
-            layout.layout(runtime.root, in: size)
+            session.engine.scale = scale
+            let root = session.layout(in: size)
 
-            XCTAssertEqual(LayoutEngine.descendant(of: runtime.root, id: "label")?.frame.origin, CGPoint(x: 110, y: labelY))
-            XCTAssertEqual(LayoutEngine.descendant(of: runtime.root, id: "overflow")?.frame.origin, CGPoint(x: 110, y: overflowY))
-            XCTAssertEqual(LayoutEngine.descendant(of: runtime.root, id: "leading")?.frame.origin, .zero)
+            XCTAssertEqual(LayoutEngine.descendant(of: root, id: "label")?.frame.origin, CGPoint(x: 110, y: labelY))
+            XCTAssertEqual(LayoutEngine.descendant(of: root, id: "overflow")?.frame.origin, CGPoint(x: 110, y: overflowY))
+            XCTAssertEqual(LayoutEngine.descendant(of: root, id: "leading")?.frame.origin, .zero)
         }
+        let arranged = session.engine.arrangeCount
+        _ = session.layout(in: size)
+        XCTAssertEqual(session.engine.arrangeCount, arranged)
     }
 
     func testAlignsOverflowCentresAChildTallerThanItsStack() throws {
@@ -75,6 +77,207 @@ final class LayoutBoundaryTests: XCTestCase {
         XCTAssertEqual(aligned["bottom"]?.minY, -28)
         XCTAssertEqual(aligned["cross"]?.minY, -10)
         XCTAssertEqual(aligned["first"]?.minY, -10)
+    }
+
+    func testFlexibleChildrenStopAtTheirMaximumLength() throws {
+        let document = try LoomCompiler.compile("""
+        VStack(spacing: 0, alignment: .leading) {
+            HStack(spacing: 8) {
+                Rect().frame(height: 10, maxWidth: 100).grow().id("capped")
+                Rect().frame(height: 10).grow().id("rest")
+            }.frame(width: 400)
+            HStack {
+                Rect().frame(height: 10, maxWidth: 100).grow().id("alone")
+            }.frame(width: 400)
+            HStack(spacing: 0) {
+                Spacer().frame(maxWidth: 30)
+                Rect().frame(height: 10).grow().id("after")
+            }.frame(width: 400)
+            VStack(spacing: 0) {
+                Rect().frame(width: 10, maxHeight: 50).grow().id("top")
+                Rect().frame(width: 10).grow().id("bottom")
+            }.frame(height: 200)
+        }
+        """)
+        let runtime = LoomRuntime(document: document)
+        LayoutEngine(measurer: M()).layout(runtime.root, in: CGSize(width: 400, height: 230))
+        func frame(_ id: String) throws -> CGRect {
+            try XCTUnwrap(LayoutEngine.descendant(of: runtime.root, id: id)).frame
+        }
+        XCTAssertEqual(try frame("capped").width, 100)
+        XCTAssertEqual(try frame("rest").minX, 108)
+        XCTAssertEqual(try frame("rest").width, 292)
+        XCTAssertEqual(try frame("alone").minX, 150)
+        XCTAssertEqual(try frame("alone").width, 100)
+        XCTAssertEqual(try frame("after").minX, 30)
+        XCTAssertEqual(try frame("after").width, 370)
+        XCTAssertEqual(try frame("top").height, 50)
+        XCTAssertEqual(try frame("bottom").height, 150)
+    }
+
+    func testInfiniteFrameLengthsFillLikeInfiniteMaximums() throws {
+        for (width, height) in [("width", "height"), ("maxWidth", "maxHeight")] {
+            let document = try LoomCompiler.compile("""
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    Rect().frame(width: 40, height: 10)
+                    Rect().frame(\(width): "infinity", height: 10).id("row")
+                }
+                Wrap(spacing: 0) {
+                    Rect().frame(width: 40, height: 10)
+                    Rect().frame(\(width): "infinity", height: 10, minWidth: 80).id("wrapped")
+                }
+                ZStack {
+                    ViewThatFits { Rect().frame(\(height): "infinity").id("fitted") }
+                }.frame(height: 50)
+                ScrollView {
+                    Rect().frame(height: 10)
+                    Rect().frame(\(height): "infinity").id("scrolled")
+                }.frame(height: 50)
+                ScrollView(anchor: .bottom) {
+                    Rect().frame(height: 10)
+                    Rect().frame(\(height): "infinity").id("anchored")
+                }.frame(height: 50)
+                Rect().frame(\(height): "infinity").id("column")
+            }
+            """)
+            let runtime = LoomRuntime(document: document)
+            LayoutEngine(measurer: M()).layout(runtime.root, in: CGSize(width: 200, height: 300))
+            func frame(_ id: String) throws -> CGRect {
+                try XCTUnwrap(LayoutEngine.descendant(of: runtime.root, id: id)).frame
+            }
+            XCTAssertEqual(try frame("row"), CGRect(x: 40, y: 0, width: 160, height: 10), width)
+            XCTAssertEqual(try frame("wrapped"), CGRect(x: 40, y: 0, width: 160, height: 10), width)
+            XCTAssertEqual(try frame("fitted"), CGRect(x: 0, y: 0, width: 200, height: 50), height)
+            XCTAssertEqual(try frame("scrolled"), CGRect(x: 0, y: 10, width: 200, height: 40), height)
+            XCTAssertEqual(try frame("anchored"), CGRect(x: 0, y: 10, width: 200, height: 40), height)
+            XCTAssertEqual(try frame("column"), CGRect(x: 0, y: 170, width: 200, height: 130), height)
+        }
+    }
+
+    func testDividerKeepsItsCrossAxisFrame() throws {
+        let document = try LoomCompiler.compile("""
+        VStack(spacing: 0) {
+            Divider().id("full")
+            Divider().frame(width: 40).id("fixed")
+            Divider().frame(maxWidth: 60).id("capped")
+            Divider().frame(width: "50%").id("half")
+            HStack(spacing: 0) {
+                Divider().id("tall")
+                Divider().frame(height: 16).id("short")
+            }.frame(height: 44)
+        }.frame(width: 300)
+        """)
+        let runtime = LoomRuntime(document: document)
+        LayoutEngine(measurer: M()).layout(runtime.root, in: CGSize(width: 300, height: 200))
+        func size(_ id: String) throws -> CGSize { try XCTUnwrap(LayoutEngine.descendant(of: runtime.root, id: id)).frame.size }
+        XCTAssertEqual(try size("full").width, 300)
+        XCTAssertEqual(try size("fixed").width, 40)
+        XCTAssertEqual(try size("capped").width, 60)
+        XCTAssertEqual(try size("half").width, 150)
+        XCTAssertEqual(try size("tall").height, 44)
+        XCTAssertEqual(try size("short").height, 16)
+    }
+
+    func testDividerStandsUprightInEveryKindOfRow() throws {
+        let document = try LoomCompiler.compile("""
+        VStack(spacing: 0, alignment: .leading) {
+            Button {
+                Text("a")
+                Divider().id("button")
+                Text("b")
+            }.onTap { }.frame(height: 30)
+            ScrollView(.horizontal) {
+                Text("a")
+                Divider().id("strip")
+                Text("b")
+            }.frame(height: 40)
+            ScrollView(.horizontal) {
+                List(.horizontal, spacing: 0) {
+                    for i in range(1) key i {
+                        Divider().id("list")
+                    }
+                }
+            }.frame(height: 50)
+        }.frame(width: 300)
+        """)
+        let runtime = LoomRuntime(document: document)
+        runtime.realize(try XCTUnwrap(runtime.lazyForEaches.first), row: 0)
+        LayoutEngine(measurer: M()).layout(runtime.root, in: CGSize(width: 300, height: 200))
+        func size(_ id: String) throws -> CGSize { try XCTUnwrap(LayoutEngine.descendant(of: runtime.root, id: id)).frame.size }
+        XCTAssertEqual(try size("button"), CGSize(width: 1, height: 30))
+        XCTAssertEqual(try size("strip"), CGSize(width: 1, height: 40))
+        XCTAssertEqual(try size("list"), CGSize(width: 1, height: 50))
+    }
+
+    func testFlexibleChildrenTakeTheirMinimumLengthBeforeTheSharesAreSplit() throws {
+        let document = try LoomCompiler.compile("""
+        VStack(spacing: 0, alignment: .leading) {
+            HStack(spacing: 0) {
+                Rect().frame(height: 10).grow().id("free")
+                Rect().frame(height: 10, minWidth: 300).grow().id("floored")
+            }.frame(width: 400)
+            HStack(spacing: 0) {
+                Rect().frame(height: 10, minWidth: 90).grow().id("first")
+                Rect().frame(height: 10).grow().id("middle")
+                Rect().frame(height: 10, minWidth: 150).grow().id("last")
+            }.frame(width: 300)
+            VStack(spacing: 0) {
+                Rect().frame(width: 10).grow().id("top")
+                Rect().frame(width: 10, minHeight: 150).grow().id("bottom")
+            }.frame(height: 200)
+            HStack(spacing: 0) {
+                Rect().frame(height: 10).grow().id("rest")
+                HStack(spacing: 0) {
+                    Rect().frame(width: 350, height: 10)
+                }.frame(minWidth: 300).grow().id("wide")
+            }.frame(width: 400)
+            HStack(spacing: 0) {
+                Rect().frame(height: 10, maxWidth: 100).grow().id("shrunk")
+                Rect().frame(height: 10, minWidth: 350).grow().id("kept")
+            }.frame(width: 400)
+        }
+        """)
+        let runtime = LoomRuntime(document: document)
+        LayoutEngine(measurer: M()).layout(runtime.root, in: CGSize(width: 400, height: 240))
+        func frame(_ id: String) throws -> CGRect {
+            try XCTUnwrap(LayoutEngine.descendant(of: runtime.root, id: id)).frame
+        }
+        XCTAssertEqual(try frame("free").width, 100)
+        XCTAssertEqual(try frame("floored").minX, 100)
+        XCTAssertEqual(try frame("floored").width, 300)
+        XCTAssertEqual(try frame("first").width, 90)
+        XCTAssertEqual(try frame("middle").width, 60)
+        XCTAssertEqual(try frame("last").minX, 150)
+        XCTAssertEqual(try frame("last").width, 150)
+        XCTAssertEqual(try frame("top").height, 50)
+        XCTAssertEqual(try frame("bottom").height, 150)
+        XCTAssertEqual(try frame("rest").width, 50)
+        XCTAssertEqual(try frame("wide").width, 350)
+        XCTAssertEqual(try frame("shrunk").width, 50)
+        XCTAssertEqual(try frame("kept").width, 350)
+    }
+
+    func testChangingAMinimumLengthSplitsTheSharesAgain() throws {
+        let document = try LoomCompiler.compile("""
+        state least = 150
+        VStack(spacing: 0) {
+            Rect().frame(width: 10).grow().id("top")
+            Rect().frame(width: 10, minHeight: least).grow().id("bottom")
+        }
+        """)
+        let runtime = LoomRuntime(document: document)
+        let engine = LayoutEngine(measurer: M())
+        func heights() throws -> [CGFloat] {
+            _ = runtime.flush()
+            engine.layout(runtime.root, in: CGSize(width: 400, height: 200))
+            return try ["top", "bottom"].map { try XCTUnwrap(LayoutEngine.descendant(of: runtime.root, id: $0)).frame.height }
+        }
+        XCTAssertEqual(try heights(), [50, 150])
+        runtime.set("least", .int(20))
+        XCTAssertEqual(try heights(), [100, 100])
+        runtime.set("least", .int(120))
+        XCTAssertEqual(try heights(), [80, 120])
     }
 
     func testPixelSharesSplitFreeSpaceAtDevicePixels() throws {
@@ -202,6 +405,20 @@ final class LayoutBoundaryTests: XCTestCase {
         XCTAssertTrue(runtime.root.dirty.contains(.paint))
     }
 
+    func testAnInheritedColorChangeRepaintsAGlassWave() throws {
+        let doc = try LoomCompiler.compile("""
+        state warm = false
+        VStack { GlassWave(level: 0.5) }.color(warm ? .red : .blue)
+        """)
+        let runtime = LoomRuntime(document: doc, trust: .app)
+        _ = runtime.flush()
+        let wave = try XCTUnwrap(runtime.root.children.first)
+        runtime.clearDirty(wave)
+        runtime.set("warm", .bool(true))
+        _ = runtime.flush()
+        XCTAssertTrue(wave.dirty.contains(.paint))
+    }
+
     func testSelfAlignmentChangesMoveEqualSizeChildrenOnTheNextLayout() throws {
         let doc = try LoomCompiler.compile("""
         state edge = "leading"
@@ -269,6 +486,39 @@ final class LayoutBoundaryTests: XCTestCase {
         }
     }
 
+    func testInfiniteLengthsChangeHowTheStackDividesItsBounds() throws {
+        let text = "Text(\"x\").frame(width: fill ? .infinity : 20, height: fill ? .infinity : 17, maxHeight: most).id(\"child\")"
+        for view in [text, "ViewThatFits { \(text) }"] {
+            let doc = try LoomCompiler.compile("""
+            state fill = false
+            state most = nil
+            VStack(spacing: 0, alignment: .leading) {
+                \(view)
+                Rect().grow()
+            }
+            """)
+            let runtime = LoomRuntime(document: doc)
+            let engine = LayoutEngine(measurer: M())
+            let size = CGSize(width: 200, height: 100)
+            engine.layout(runtime.root, in: size)
+            let child = try XCTUnwrap(LayoutEngine.descendant(of: runtime.root, id: "child"))
+            XCTAssertEqual(child.frame.size, CGSize(width: 20, height: 17), view)
+            let steps: [(Bool, Value, CGSize)] = [
+                (true, .null, CGSize(width: 200, height: 50)),
+                (true, .int(30), CGSize(width: 200, height: 30)),
+                (false, .null, CGSize(width: 20, height: 17)),
+                (true, .null, CGSize(width: 200, height: 50))
+            ]
+            for (fill, most, expected) in steps {
+                runtime.set("fill", .bool(fill))
+                runtime.set("most", most)
+                XCTAssertTrue(runtime.flush().needsLayout)
+                engine.layout(runtime.root, in: size)
+                XCTAssertEqual(child.frame.size, expected, "\(view) \(fill) \(most)")
+            }
+        }
+    }
+
     func testNaturalTextAlignmentMovesWithinItsStack() throws {
         let doc = try LoomCompiler.compile("""
         state edge = "top"
@@ -329,6 +579,35 @@ final class LayoutBoundaryTests: XCTestCase {
         XCTAssertTrue(runtime.flush().needsLayout)
         engine.layout(runtime.root, in: size)
         XCTAssertEqual(row.layoutChildren.map(\.frame.width), [15, 35])
+    }
+
+    func testEqualPrioritiesFillTheirIdealWidthsBeforeALowerOne() throws {
+        let doc = try LoomCompiler.compile("""
+        state names = 0
+        state detail = 0
+        VStack {
+            HStack(spacing: 0) {
+                Text("twenty letters first").priority(names)
+                Text("twenty letters other").priority(names)
+                Text("twenty letters below").priority(detail)
+            }
+        }
+        """)
+        let runtime = LoomRuntime(document: doc)
+        let engine = LayoutEngine(measurer: M())
+        engine.layout(runtime.root, in: CGSize(width: 330, height: 100))
+        let row = try XCTUnwrap(runtime.root.layoutChildren.first)
+        XCTAssertEqual(row.layoutChildren.map(\.frame.width), [110, 110, 110])
+        let cases: [(CGFloat, [CGFloat])] = [(420, [140, 140, 140]), (330, [140, 140, 50]), (200, [100, 100, 0])]
+        for (names, detail) in [(0, -1), (1, 0)] {
+            runtime.set("names", .int(names))
+            runtime.set("detail", .int(detail))
+            XCTAssertTrue(runtime.flush().needsLayout)
+            for (width, expected) in cases {
+                engine.layout(runtime.root, in: CGSize(width: width, height: 100))
+                XCTAssertEqual(row.layoutChildren.map(\.frame.width), expected, "\(names) over \(detail) in \(width)")
+            }
+        }
     }
 
     func testBoundariesLayOutLikeAFreshRuntime() throws {
@@ -892,18 +1171,143 @@ final class LayoutBoundaryTests: XCTestCase {
         """)
         let rt = LoomRuntime(document: doc)
         weak var list: Element?
+        weak var parked: Element?
         do {
             let fe = try XCTUnwrap(rt.lazyForEaches.first)
             list = fe
             rt.realize(fe, row: 0)
+            parked = rt.realize(fe, row: 1)
+            rt.unrealize(fe, row: 1)
         }
         _ = rt.flush()
+        XCTAssertNotNil(parked)
         rt.set("show", .bool(false))
         _ = rt.flush()
         XCTAssertTrue(rt.lazyForEaches.isEmpty)
         XCTAssertNil(list)
+        XCTAssertNil(parked)
         rt.set("show", .bool(true))
         _ = rt.flush()
         XCTAssertEqual(rt.lazyForEaches.count, 1)
+    }
+
+    private final class ImageMeasurer: TextMeasurer {
+        var asked: [String] = []
+        func measureText(_ element: Element, maxWidth: CGFloat) -> CGSize { CGSize(width: 7, height: 17) }
+        func imageSize(_ element: Element) -> CGSize {
+            asked.append(element.style.image)
+            return CGSize(width: 500, height: 400)
+        }
+    }
+
+    private func imageFrames(_ body: String, asked: [String], file: StaticString = #filePath, line: UInt = #line) throws -> [String: CGRect] {
+        let measurer = ImageMeasurer()
+        let runtime = LoomRuntime(document: try LoomCompiler.compile("VStack(spacing: 0, alignment: .leading) { \(body) }"))
+        LayoutEngine(measurer: measurer).layout(runtime.root, in: CGSize(width: 900, height: 900))
+        XCTAssertEqual(Set(measurer.asked), Set(asked), file: file, line: line)
+        var frames: [String: CGRect] = [:]
+        for id in ["box", "image", "label"] { frames[id] = LayoutEngine.descendant(of: runtime.root, id: id)?.frame }
+        return frames
+    }
+
+    func testAnImageThatFillsAFixedBoxIsNotAskedForItsSize() throws {
+        let filled = try imageFrames("""
+        ZStack(alignment: .bottomTrailing) {
+            Image("a").fillWidth().fillHeight().id("image")
+            Text("x").id("label")
+        }.padding(10).frame(width: 120, height: 80).id("box")
+        """, asked: [])
+        XCTAssertEqual(filled["box"]?.size, CGSize(width: 120, height: 80))
+        XCTAssertEqual(filled["image"], CGRect(x: 10, y: 10, width: 100, height: 60))
+        XCTAssertEqual(filled["label"], CGRect(x: 103, y: 53, width: 7, height: 17))
+    }
+
+    func testAnImageThatFillsABoxSizedByAPercentOrAnAspectIsNotAskedForItsSize() throws {
+        let fill = "Image(\"a\").fillWidth().fillHeight().id(\"image\")"
+        let boxes: [(String, CGSize)] = [
+            (".frame(width: \"50%\", height: 80)", CGSize(width: 450, height: 80)),
+            (".frame(width: 120, height: \"50%\")", CGSize(width: 120, height: 450)),
+            (".frame(width: \"50%\").aspect(1.5)", CGSize(width: 450, height: 300)),
+            (".frame(width: 120).aspect(1.5)", CGSize(width: 120, height: 80)),
+            (".frame(width: 120, height: 80).margin(5)", CGSize(width: 120, height: 80))
+        ]
+        for (box, size) in boxes {
+            for content in [fill, "ZStack { Rect(); \(fill) }.fillWidth().fillHeight()", "ZStack { ZStack { \(fill) }.fillWidth().fillHeight() }.fillWidth().fillHeight()"] {
+                let frames = try imageFrames("ZStack { ZStack { \(content) }\(box).id(\"box\") }.fillWidth().fillHeight()", asked: [])
+                XCTAssertEqual(frames["box"]?.size, size, box)
+                XCTAssertEqual(frames["image"], CGRect(origin: .zero, size: size), box)
+            }
+        }
+    }
+
+    func testAnImageIsStillAskedWhereItsSizeCounts() throws {
+        let natural = try imageFrames("ZStack { Image(\"a\").id(\"image\") }.frame(width: 120, height: 80).id(\"box\")", asked: ["a"])
+        XCTAssertEqual(natural["image"]?.size, CGSize(width: 500, height: 400))
+        let oneAxis = try imageFrames("ZStack { Image(\"a\").fillWidth().id(\"image\") }.frame(width: 120, height: 80).id(\"box\")", asked: ["a"])
+        XCTAssertEqual(oneAxis["image"]?.size, CGSize(width: 120, height: 400))
+        let openBox = try imageFrames("ZStack { Image(\"a\").fillWidth().fillHeight().id(\"image\") }.frame(width: 120).id(\"box\")", asked: ["a"])
+        XCTAssertEqual(openBox["box"]?.size, CGSize(width: 120, height: 400))
+        let margin = try imageFrames("ZStack { Image(\"a\").fillWidth().fillHeight().margin(5).id(\"image\") }.frame(width: 120, height: 80).id(\"box\")", asked: ["a"])
+        XCTAssertEqual(margin["image"], CGRect(x: 5, y: 5, width: 110, height: 70))
+        let fill = "Image(\"a\").fillWidth().fillHeight().id(\"image\")"
+        let cases: [(String, CGSize)] = [
+            ("ZStack { ZStack { \(fill) } }.frame(width: 120, height: 80)", CGSize(width: 500, height: 400)),
+            ("ZStack { HStack { \(fill) }.fillWidth().fillHeight() }.frame(width: 120, height: 80)", CGSize(width: 500, height: 80)),
+            ("ScrollView { ZStack { \(fill) }.frame(width: 120, height: \"50%\") }", CGSize(width: 120, height: 400)),
+            ("ScrollView { ZStack { \(fill) }.frame(width: 120, height: .infinity).aspect(1) }", CGSize(width: 120, height: 400)),
+            ("ScrollView(.horizontal) { ZStack { \(fill) }.frame(width: \"50%\", height: 80) }", CGSize(width: 500, height: 80)),
+            ("ScrollView(.horizontal) { ZStack { \(fill) }.frame(width: \"50%\", height: 80).frame(maxWidth: 150) }", CGSize(width: 150, height: 80)),
+            ("ZStack { \(fill) }.frame(maxWidth: 120).aspect(1)", CGSize(width: 120, height: 400)),
+            ("ScrollView { ZStack { \(fill) }.frame(width: 120, height: \"50%\").frame(maxHeight: 450) }", CGSize(width: 120, height: 450)),
+            ("ZStack { \(fill) }.frame(width: 120).aspect(0)", CGSize(width: 120, height: 400))
+        ]
+        for (body, size) in cases {
+            XCTAssertEqual(try imageFrames(body, asked: ["a"])["image"]?.size, size, body)
+        }
+    }
+
+    func testAnImageIsAskedOnceItsBoxStopsBeingFixed() throws {
+        let measurer = ImageMeasurer()
+        let runtime = LoomRuntime(document: try LoomCompiler.compile("""
+        state fixed = true
+        VStack(spacing: 0, alignment: .leading) {
+            ZStack { Image("a").frame(maxWidth: fixed ? "infinity" : 300, maxHeight: fixed ? "infinity" : 200).id("image") }.frame(width: 120, height: 80).id("box")
+        }
+        """))
+        let engine = LayoutEngine(measurer: measurer)
+        engine.layout(runtime.root, in: CGSize(width: 900, height: 900))
+        XCTAssertEqual(LayoutEngine.descendant(of: runtime.root, id: "image")?.frame, CGRect(x: 0, y: 0, width: 120, height: 80))
+        XCTAssertTrue(measurer.asked.isEmpty)
+        runtime.set("fixed", .bool(false))
+        _ = runtime.flush()
+        engine.layout(runtime.root, in: CGSize(width: 900, height: 900))
+        XCTAssertEqual(LayoutEngine.descendant(of: runtime.root, id: "image")?.frame.size, CGSize(width: 300, height: 200))
+        XCTAssertFalse(measurer.asked.isEmpty)
+    }
+
+    func testAPhotoWhoseBoxLosesItsSizeTakesTheSizeOfItsImage() throws {
+        for box in [".frame(width: fixed ? 120 : null, height: 80)", ".frame(width: 120).aspect(fixed ? 1.5 : null)", ".frame(width: 120, height: fixed ? \"50%\" : null)"] {
+            func frames(_ states: [Bool]) throws -> [CGRect?] {
+                let measurer = ImageMeasurer()
+                let runtime = LoomRuntime(document: try LoomCompiler.compile("""
+                state fixed = \(states[0])
+                VStack(spacing: 0, alignment: .leading) {
+                    ZStack { ZStack { Image("a").fillWidth().fillHeight().id("image") }.fillWidth().fillHeight() }\(box).id("box")
+                }
+                """))
+                let engine = LayoutEngine(measurer: measurer)
+                engine.layout(runtime.root, in: CGSize(width: 900, height: 900))
+                XCTAssertEqual(measurer.asked.isEmpty, states[0], box)
+                for state in states.dropFirst() {
+                    runtime.set("fixed", .bool(state))
+                    _ = runtime.flush()
+                    engine.layout(runtime.root, in: CGSize(width: 900, height: 900))
+                }
+                return ["box", "image"].map { LayoutEngine.descendant(of: runtime.root, id: $0)?.frame }
+            }
+            XCTAssertEqual(try frames([true, false]), try frames([false]), box)
+            XCTAssertEqual(try frames([true, false, true]), try frames([true]), box)
+            XCTAssertNotEqual(try frames([true]), try frames([false]), box)
+        }
     }
 }

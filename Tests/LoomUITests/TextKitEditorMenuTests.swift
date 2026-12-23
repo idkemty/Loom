@@ -107,6 +107,21 @@ final class TextKitEditorMenuTests: XCTestCase {
         XCTAssertEqual(editor.string, "HELLO world here")
     }
 
+    func testCaseTransformationsKeepFormattingWhenTheLengthChanges() {
+        let (editor, view, _) = makeEditor()
+        let mark = NSAttributedString.Key("mark")
+        let text = NSMutableAttributedString(string: "straße bold end", attributes: [.font: font])
+        text.addAttribute(mark, value: "bold", range: NSRange(location: 7, length: 4))
+        editor.setAttributedText(text)
+        editor.select(NSRange(location: 0, length: text.length))
+        view.tryToPerform(NSSelectorFromString("uppercaseWord:"), with: nil)
+        XCTAssertEqual(editor.string, "STRASSE BOLD END")
+        var marked = NSRange()
+        XCTAssertNil(editor.textStorage.attribute(mark, at: 0, effectiveRange: nil))
+        XCTAssertEqual(editor.textStorage.attribute(mark, at: 8, longestEffectiveRange: &marked, in: NSRange(location: 0, length: editor.textStorage.length)) as? String, "bold")
+        XCTAssertEqual(marked, NSRange(location: 8, length: 4))
+    }
+
     func testReplaceInSelectionAppliesTheCheckerResultsAsOneStep() {
         let (editor, view, _) = makeEditor()
         editor.setAttributedText(NSAttributedString(string: "a -- b -- c", attributes: [.font: font]))
@@ -126,9 +141,10 @@ final class TextKitEditorMenuTests: XCTestCase {
         editor.select(NSRange(location: 0, length: 6))
         view.tryToPerform(NSSelectorFromString("replaceDashesInSelection:"), with: nil)
         XCTAssertEqual(editor.string, "a \u{2014} b -- c")
-        editor.select(NSRange(location: 0, length: 0))
+        editor.select(NSRange(location: 10, length: 0))
         view.tryToPerform(NSSelectorFromString("replaceDashesInSelection:"), with: nil)
         XCTAssertEqual(editor.string, "a \u{2014} b \u{2014} c")
+        XCTAssertEqual(editor.selection, NSRange(location: 9, length: 0))
         editor.undoManager?.undo()
         XCTAssertEqual(editor.string, "a \u{2014} b -- c")
     }

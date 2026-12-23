@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCompiler
 @_spi(LoomTools) import LoomCore
 @_spi(LoomTools) import LoomUI
@@ -49,7 +49,7 @@ public final class LoomDeveloperTools {
         strings = root.flatMap { root in profile.tooling.stringsPath.map { LoomDirectoryHost.loadStrings(root.appendingPathComponent($0)) } } ?? [:]
     }
 
-    public func test(_ path: URL, filter: String? = nil, scenario selected: String? = nil) throws -> LoomTestReport {
+    public func test(_ path: URL, filter: String? = nil, scenario selected: String? = nil, screenSource: String? = nil) throws -> LoomTestReport {
         let files = try Self.testFiles(path)
         guard !files.isEmpty else { throw LoomToolError("no .test.loom files in \(path.path)") }
         var results: [LoomTestReport.Result] = []
@@ -64,7 +64,7 @@ public final class LoomDeveloperTools {
                 let registry = try fixtureRegistry(for: screen)
                 let doc: Document
                 do {
-                    doc = try compileFixtureScreen(screen, registry: registry)
+                    doc = try compileFixtureScreen(screen, source: screenSource, registry: registry)
                 } catch let error as CompileError {
                     results.append(.init(file: error.file ?? screen.path, name: "\(file.lastPathComponent) did not run, the screen does not compile",
                                          scenario: selected, line: error.line, error: error.message))
@@ -83,7 +83,7 @@ public final class LoomDeveloperTools {
         return LoomTestReport(tests: results)
     }
 
-    private func fixtureRegistry(for screen: URL) throws -> LoomLibraries {
+    func fixtureRegistry(for screen: URL) throws -> LoomLibraries {
         let manifest = screen.deletingPathExtension().appendingPathExtension("libraries.json")
         guard FileManager.default.fileExists(atPath: manifest.path) else { return registry }
         let library = try LoomLibraryManifest.load(manifest)
@@ -279,8 +279,8 @@ public final class LoomDeveloperTools {
         themes.isEmpty && profile.name == LoomHostProfile.engine.name ? Self.standaloneTheme : nil
     }
 
-    func compileFixtureScreen(_ file: URL, registry: LoomLibraries) throws -> Document {
-        let source = try String(contentsOf: file, encoding: .utf8)
+    func compileFixtureScreen(_ file: URL, source text: String? = nil, registry: LoomLibraries) throws -> Document {
+        let source = try text ?? String(contentsOf: file, encoding: .utf8)
         do {
             return try compile(file, source: source, registry: registry)
         } catch let error as CompileError where error.isViewlessModule {
@@ -291,12 +291,14 @@ public final class LoomDeveloperTools {
     func compile(_ file: URL, source: String? = nil, registry: LoomLibraries? = nil, localizationReferences: (([(key: String, line: Int)]) -> Void)? = nil,
                  warnings: ((CompileError) -> Void)? = nil) throws -> Document {
         let text = try source ?? String(contentsOf: file, encoding: .utf8)
-        let document = try LoomCompiler.compile(text, prelude: prelude.get(), libraries: registry ?? self.registry, trust: trust,
-                                                resources: LoomSVG.fileResolver(base: file.deletingLastPathComponent()),
-                                                modules: LoomModules.fileResolver(root: file.deletingLastPathComponent()),
-                                                theme: themeVocabulary, warnings: warnings, localizationReferences: localizationReferences)
         let folder = file.deletingLastPathComponent()
-        document.symbols?.assignRootFile(file.lastPathComponent, directories: [folder.path, folder.resolvingSymlinksInPath().path])
+        let resolvedFolder = folder.standardizedFileURL.resolvingSymlinksInPath()
+        let document = try LoomCompiler.compile(text, prelude: prelude.get(), libraries: registry ?? self.registry, trust: trust,
+                                                resources: LoomSVG.fileResolver(base: folder),
+                                                modules: LoomModules.fileResolver(root: LoomScreenBuild.moduleRoot(from: resolvedFolder)),
+                                                sourceID: resolvedFolder.appendingPathComponent(file.lastPathComponent).path,
+                                                theme: themeVocabulary, warnings: warnings, localizationReferences: localizationReferences)
+        document.symbols?.assignRootFile(file.lastPathComponent, directories: [folder.path, resolvedFolder.path])
         return document
     }
 
@@ -371,7 +373,7 @@ final class LoomDeveloperSession {
     init(_ document: Document, context: LoomUIContext, registry: LoomLibraries, scenario: LoomScenario,
          diagnostics: LoomDiagnostics?, recordCalls: Bool, trust: LoomTrust = .app, frame overrideFrame: CGRect? = nil,
          profiler: LoomProfiler? = nil, trace: LoomRecording? = nil, willOpen: () -> Void = {}) throws {
-        let start = CACurrentMediaTime()
+        let start = ProcessInfo.processInfo.systemUptime
         self.scenario = scenario
         mocks = LoomMockSession(recordCalls: recordCalls)
         var context = context
@@ -403,9 +405,12 @@ final class LoomDeveloperSession {
         view.runtime.developerTimerClock = { [weak mocks] kind, seconds, fire in
             mocks?.scheduleTimer(kind, seconds: seconds, fire: fire)
         }
+        view.runtime.developerAwaitClock = { [weak mocks] seconds, expire in
+            mocks?.scheduleTimer(.after, seconds: seconds, fire: expire)
+        }
         try trace?.attach(view)
         view.runtime.activateSources()
-        prepareMs = (CACurrentMediaTime() - start) * 1000
+        prepareMs = (ProcessInfo.processInfo.systemUptime - start) * 1000
         view.updateNow()
     }
 
@@ -476,8 +481,8 @@ final class LoomDeveloperSession {
             let element = try existing(id, "tap")
             if element.kind == .segments { throw LoomToolError("cannot tap #\(id): it is a Segments control, and a tap does not say which segment; use select(\"\(id)\", index)") }
             if let problem = view.automationTapProblem(element) { throw LoomToolError("cannot tap #\(id): \(problem)\(duplicates(id))") }
-            let point = args.named["x"].flatMap { x in args.named["y"].map { CGPoint(x: x.asDouble ?? 0, y: $0.asDouble ?? 0) } }
-            guard view.automationTap(element, at: point) else { throw LoomToolError("cannot tap #\(id)") }
+            let location = try coordinates(args)
+            guard view.automationTap(element, at: location) else { throw LoomToolError("cannot tap #\(id)") }
         case "type":
             try args.validate(2)
             let id = try args.string(0)
@@ -493,8 +498,8 @@ final class LoomDeveloperSession {
             let id = try args.string(0)
             let element = try existing(id, "open the menu of")
             if let hidden = view.automationHiddenReason(element) { throw LoomToolError("cannot open the menu of #\(id): \(hidden)") }
-            let point = args.named["x"].flatMap { x in args.named["y"].map { CGPoint(x: x.asDouble ?? 0, y: $0.asDouble ?? 0) } }
-            guard view.automationMenu(element, at: point) else { throw LoomToolError("cannot open the menu of #\(id): neither it nor a view around it has .onMenu { … }") }
+            let location = try coordinates(args)
+            guard view.automationMenu(element, at: location) else { throw LoomToolError("cannot open the menu of #\(id): neither it nor a view around it has .onMenu { … }") }
         case "focus":
             try args.validate(1)
             let id = try args.string(0)
@@ -549,7 +554,7 @@ final class LoomDeveloperSession {
             guard index == index.rounded(), index >= 0, titles == 0 || Int(index) < titles else {
                 throw LoomToolError("cannot select in #\(id): index \(args.positional[1].text) is out of range\(titles > 0 ? "; it has \(titles) segments, from 0" : "")")
             }
-            guard view.automationSelect(element, index: Int(index)) else { throw LoomToolError("cannot select in #\(id): it is disabled") }
+            guard view.automationSelect(element, index: Int(index)) else { throw LoomToolError("cannot select in #\(id): it is disabled or busy") }
         case "move":
             let target = args.named["to"] ?? (args.positional.count == 2 ? args.positional[1] : nil)
             guard args.positional.count == (args.named["to"] == nil ? 2 : 1), Set(args.named.keys).isSubset(of: ["to"]),
@@ -605,6 +610,14 @@ final class LoomDeveloperSession {
         guard let value else { return nil }
         guard let list = value.asList else { throw LoomToolError("args must be a list") }
         return list
+    }
+
+    private func coordinates(_ args: FixtureArgs) throws -> CGPoint? {
+        guard args.named["x"] != nil || args.named["y"] != nil else { return nil }
+        guard let x = args.named["x"]?.asDouble, let y = args.named["y"]?.asDouble, x.isFinite, y.isFinite else {
+            throw LoomToolError("\(args.name) takes x and y together, as numbers: \(args.name)(\"id\", x: 30, y: 10)")
+        }
+        return CGPoint(x: x, y: y)
     }
 
     private func existing(_ id: String, _ verb: String) throws -> Element {

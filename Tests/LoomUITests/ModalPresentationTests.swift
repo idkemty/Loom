@@ -82,13 +82,15 @@ final class ModalPresentationTests: XCTestCase {
         let w = window()
         defer { w.close() }
         let parent = w.contentView!
+        let floating = Floating(frame: .zero)
+        parent.addSubview(floating)
         let externalOverlay = content()
         parent.addSubview(externalOverlay)
         LoomModalView.isExternalOverlayRoot = { $0 === externalOverlay }
 
         let modal = LoomModalView.present(content(), size: NSSize(width: 200, height: 100), in: parent, style: style, animated: false, options: .contentBelowBackground)
         defer { modal.close(.noneDelayed(0)) }
-        XCTAssertEqual(parent.subviews, [modal.content, modal.view, externalOverlay])
+        XCTAssertEqual(parent.subviews, [floating, modal.content, modal.view, externalOverlay])
     }
 
     func testModalsOpenBelowFloatingViews() {
@@ -186,6 +188,26 @@ final class ModalPresentationTests: XCTestCase {
         XCTAssertEqual(progressEscapes, 1)
     }
 
+    func testEscapeGoesToTheInputMethodWhileComposing() {
+        let w = window()
+        defer { w.close() }
+        let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        let modal = LoomModalView.present(field, size: field.frame.size, in: w.contentView!, style: style, animated: false)
+        defer { modal.close(.noneDelayed(0)) }
+        var escapes = 0
+        modal.onEscape = {
+            escapes += 1
+            return true
+        }
+        XCTAssertTrue(w.makeFirstResponder(field))
+        field.setMarkedText("ka", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertFalse(modal.routeKey(53))
+        XCTAssertEqual(escapes, 0)
+        field.unmarkText()
+        XCTAssertTrue(modal.routeKey(53))
+        XCTAssertEqual(escapes, 1)
+    }
+
     func testRedirectMouseAfterClosingDismissesWithoutConsumingTheKey() {
         let w = window()
         w.orderFront(nil)
@@ -214,7 +236,7 @@ final class ModalPresentationTests: XCTestCase {
     func testMenuOwnerBecomesTheMorphSourceOnce() {
         let w = window()
         w.orderFront(nil)
-        let owner = content(NSSize(width: 40, height: 40))
+        let owner = LoomPresentationHost(frame: NSRect(x: 0, y: 0, width: 40, height: 40))
         w.contentView!.addSubview(owner)
         LoomModalMorphContext.registerOwner(owner)
         let modal = LoomModalView.present(content(), size: NSSize(width: 200, height: 100), in: w.contentView!, style: style)
@@ -226,6 +248,8 @@ final class ModalPresentationTests: XCTestCase {
     }
 
     func testOwnerFilterAndClear() {
+        let previous = LoomModalMorphContext.acceptsOwner
+        defer { LoomModalMorphContext.acceptsOwner = previous }
         let w = window()
         let owner = content(NSSize(width: 40, height: 40))
         w.contentView!.addSubview(owner)
@@ -306,6 +330,39 @@ final class ModalPresentationTests: XCTestCase {
         XCTAssertFalse(LoomModalView.hasModals(in: w))
     }
 
+    func testAdoptingTheSameWindowAndHostInstallsOnlyOneCloseObserver() {
+        let w = window(), main = window(), source = window()
+        defer {
+            w.close()
+            source.close()
+            main.close()
+        }
+        let host = NSObject()
+        var installed = 0, removed = 0
+        var close: (() -> Void)?
+        func adopt() -> LoomModalOverlayPresentation {
+            LoomModalOverlayPresentation.adopt(window: w, main: main, source: source, retaining: host) { handler in
+                installed += 1
+                close = handler
+                return { removed += 1 }
+            }
+        }
+        weak var released: LoomModalOverlayPresentation?
+        autoreleasepool {
+            let item = adopt()
+            released = item
+            XCTAssertTrue(adopt() === item)
+            XCTAssertTrue(LoomModalOverlayPresentation.resolve(for: w) === item)
+            XCTAssertTrue(item.contains(main) && item.contains(source))
+            XCTAssertEqual(installed, 1)
+            XCTAssertEqual(removed, 0)
+        }
+        XCTAssertNil(released)
+        XCTAssertEqual(removed, 1)
+        close?()
+        XCTAssertEqual(removed, 1)
+    }
+
     func testChildWindowPresentsInAnOverlayAboveTheMainWindow() {
         let main = window(NSRect(x: 100, y: 100, width: 600, height: 450))
         let child = window(NSRect(x: 200, y: 150, width: 300, height: 250))
@@ -364,5 +421,24 @@ final class ModalPresentationTests: XCTestCase {
         XCTAssertTrue(modal?.view.superview === w.contentView)
         modal?.close(.noneDelayed(0))
         w.close()
+    }
+
+    func testASurfaceStaysTheSameForItsViewAndDoesNotKeepItAlive() {
+        let parent = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        var surface: ModalViewSurface?
+        weak var freed: NSView?
+        autoreleasepool {
+            let view = NSView(frame: NSRect(x: 10, y: 20, width: 30, height: 40))
+            freed = view
+            surface = .of(view)
+            ModalViewSurface.of(parent).insert(.of(view), below: nil)
+            XCTAssertTrue(surface === ModalViewSurface.of(view))
+            XCTAssertTrue(surface?.parent === ModalViewSurface.of(parent))
+            XCTAssertEqual(surface.map { ModalViewSurface.of(parent).convert($0.bounds, from: $0) }, view.frame)
+            surface?.removeFromSuperview()
+        }
+        XCTAssertNil(freed)
+        XCTAssertNil(surface?.view)
+        XCTAssertEqual(surface?.isHiddenOrHasHiddenAncestor, true)
     }
 }

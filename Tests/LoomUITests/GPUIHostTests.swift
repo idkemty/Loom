@@ -8,14 +8,33 @@ import XCTest
 
 private final class RecordingRenderer: ValueTransformer {
     var calls: [[Any]] = []
+    var refuses = false
+    var handle: UInt64 = 7
 
     override func transformedValue(_ value: Any?) -> Any? {
         guard let call = value as? [Any], let name = call.first as? String else { return nil }
         calls.append(call)
-        return name == "create" ? NSNumber(value: UInt64(7)) : NSNumber(value: true)
+        return name == "create" ? NSNumber(value: handle) : NSNumber(value: !(refuses && name == "submit"))
     }
 
     func count(_ name: String) -> Int { calls.filter { $0.first as? String == name }.count }
+}
+
+private final class FrameWatcher: ValueTransformer {
+    weak var frame: AnyObject?
+    var sizes: [Int] = []
+    var ready = true
+
+    override func transformedValue(_ value: Any?) -> Any? {
+        guard let call = value as? [Any], let name = call.first as? String else { return nil }
+        if name == "submit" {
+            let parts = call[2] as? [NSData] ?? []
+            frame = parts.max { $0.length < $1.length }
+            sizes.append(parts.reduce(0) { $0 + $1.length })
+        }
+        if name == "ready" { return NSNumber(value: ready) }
+        return name == "create" ? NSNumber(value: UInt64(7)) : NSNumber(value: true)
+    }
 }
 
 final class GPUIHostTests: XCTestCase {
@@ -89,6 +108,7 @@ final class GPUIHostTests: XCTestCase {
         let siblings = try XCTUnwrap(root.superlayer?.sublayers)
         let index = try XCTUnwrap(siblings.firstIndex { $0 === root })
         XCTAssertTrue(siblings[index - 1] is LoomGPUISurfaceLayer)
+        XCTAssertEqual((siblings[index - 1] as? LoomGPUISurfaceLayer)?.colorspace, CGColorSpace(name: CGColorSpace.sRGB))
         XCTAssertNotNil(root.mask)
         XCTAssertTrue(content.superview?.hitTest(CGPoint(x: 30, y: 30)) === button)
         XCTAssertEqual(renderer.count("create"), 1)
@@ -97,6 +117,242 @@ final class GPUIHostTests: XCTestCase {
         window.close()
         XCTAssertEqual(renderer.count("destroy"), 1)
         XCTAssertNil(root.mask)
+    }
+
+    func testClosingARetainedWindowReleasesTheMirrorUntilItReopens() throws {
+        _ = NSApplication.shared
+        let before = (LoomGPUIRenderer.shared, LoomGPUIHost.enabled, LoomFrameClock.assumeVisible, GPUIMirror.makeHook)
+        let renderer = RecordingRenderer()
+        var mirrors = 0
+        LoomGPUIRenderer.shared = renderer
+        LoomGPUIHost.enabled = true
+        LoomFrameClock.assumeVisible = true
+        GPUIMirror.makeHook = {
+            mirrors += 1
+            return before.3()
+        }
+        defer {
+            (LoomGPUIRenderer.shared, LoomGPUIHost.enabled, LoomFrameClock.assumeVisible, GPUIMirror.makeHook) = before
+        }
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+        content.wantsLayer = true
+        func open() {
+            window.orderFrontRegardless()
+            content.superview?.wantsLayer = true
+            content.superview?.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            LoomGPUIHost.attach(window)
+        }
+        open()
+        let surface = try XCTUnwrap(LoomGPUIHost.surface(for: window))
+        surface.pass()
+        XCTAssertTrue(surface.showsFrames)
+        XCTAssertTrue(surface.keepsClock)
+        weak var mirror = surface.backend?.mirror
+        XCTAssertNotNil(mirror)
+        let initial = mirrors
+        XCTAssertGreaterThan(initial, 0)
+        window.close()
+        XCTAssertFalse(surface.showsFrames)
+        XCTAssertFalse(surface.keepsClock)
+        XCTAssertNil(mirror)
+        XCTAssertEqual(mirrors, initial)
+        surface.release()
+        surface.pass(at: 2)
+        XCTAssertEqual(mirrors, initial)
+        XCTAssertEqual(renderer.count("destroy"), 1)
+
+        open()
+        XCTAssertTrue(LoomGPUIHost.surface(for: window) === surface)
+        surface.pass(at: 3)
+        XCTAssertTrue(surface.showsFrames)
+        XCTAssertEqual(mirrors, initial + 1)
+        XCTAssertEqual(renderer.count("create"), 2)
+        XCTAssertEqual(renderer.count("submit"), 2)
+        window.close()
+        XCTAssertEqual(renderer.count("destroy"), 2)
+        XCTAssertEqual(mirrors, initial + 1)
+    }
+
+    func testARefusedFrameReplacesTheSurfaceAndWhatItHolds() throws {
+        let renderer = RecordingRenderer()
+        let before = (LoomGPUIRenderer.shared, LoomGPUIHost.enabled, LoomFrameClock.assumeVisible)
+        LoomGPUIRenderer.shared = renderer
+        LoomGPUIHost.enabled = true
+        LoomFrameClock.assumeVisible = true
+        defer { (LoomGPUIRenderer.shared, LoomGPUIHost.enabled, LoomFrameClock.assumeVisible) = before }
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+        content.wantsLayer = true
+        window.orderFrontRegardless()
+        LoomGPUIHost.attach(window)
+        let surface = try XCTUnwrap(LoomGPUIHost.surface(for: window))
+        surface.pass(at: 1)
+        content.superview?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        surface.pass(at: 2)
+        let box = CALayer()
+        box.frame = CGRect(x: 10, y: 10, width: 32, height: 32)
+        box.backgroundColor = NSColor.red.cgColor
+        content.layer?.addSublayer(box)
+        renderer.refuses = true
+        surface.pass(at: 3)
+        XCTAssertEqual(renderer.count("destroy"), 1)
+        renderer.refuses = false
+        surface.pass(at: 4)
+        XCTAssertEqual(renderer.count("create"), 2)
+        XCTAssertTrue(surface.showsFrames)
+        XCTAssertNotNil(content.layer?.mask)
+        let other = CALayer()
+        other.frame = CGRect(x: 60, y: 10, width: 32, height: 32)
+        other.backgroundColor = NSColor.blue.cgColor
+        content.layer?.addSublayer(other)
+        renderer.refuses = true
+        surface.pass(at: 5)
+        renderer.handle = 0
+        surface.pass(at: 6)
+        XCTAssertFalse(surface.showsFrames)
+        XCTAssertNil(content.layer?.mask)
+    }
+
+    func testAStillWindowSubmitsNothingAndStopsItsClock() throws {
+        let before = (LoomGPUIRenderer.shared, LoomGPUIHost.enabled, LoomFrameClock.assumeVisible)
+        LoomGPUIRenderer.shared = RecordingRenderer()
+        LoomGPUIHost.enabled = true
+        LoomFrameClock.assumeVisible = true
+        defer { (LoomGPUIRenderer.shared, LoomGPUIHost.enabled, LoomFrameClock.assumeVisible) = before }
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+        content.wantsLayer = true
+        let box = CALayer()
+        box.delegate = LoomActionlessDelegate.shared
+        box.frame = CGRect(x: 20, y: 10, width: 60, height: 40)
+        box.backgroundColor = CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
+        content.layer?.addSublayer(box)
+        window.orderFrontRegardless()
+        LoomGPUIHost.attach(window)
+        let surface = try XCTUnwrap(LoomGPUIHost.surface(for: window))
+        func settle() {
+            let deadline = Date().addingTimeInterval(5)
+            repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) } while surface.keepsClock && Date() < deadline
+        }
+        settle()
+        XCTAssertFalse(surface.keepsClock)
+        let still = surface.submissions
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(surface.submissions, still)
+        XCTAssertFalse(surface.keepsClock)
+        let slide = CABasicAnimation(keyPath: "position.x")
+        slide.fromValue = 90
+        slide.duration = 0.3
+        box.add(slide, forKey: "slide")
+        CATransaction.flush()
+        surface.pass()
+        XCTAssertTrue(surface.keepsClock)
+        settle()
+        XCTAssertFalse(surface.keepsClock)
+        XCTAssertGreaterThan(surface.submissions, still + 2)
+    }
+
+    func testAFrameWithPixelsIsReleasedOnceItIsSubmitted() throws {
+        let renderer = FrameWatcher()
+        let before = (LoomGPUIRenderer.shared, LoomGPUIHost.enabled, LoomFrameClock.assumeVisible)
+        LoomGPUIRenderer.shared = renderer
+        LoomGPUIHost.enabled = true
+        LoomFrameClock.assumeVisible = true
+        defer { (LoomGPUIRenderer.shared, LoomGPUIHost.enabled, LoomFrameClock.assumeVisible) = before }
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+        content.wantsLayer = true
+        let context = try XCTUnwrap(CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let layer = CALayer()
+        layer.frame = CGRect(x: 10, y: 10, width: 32, height: 32)
+        layer.contents = context.makeImage()
+        content.layer?.addSublayer(layer)
+        window.orderFrontRegardless()
+        LoomGPUIHost.attach(window)
+        let surface = try XCTUnwrap(LoomGPUIHost.surface(for: window))
+        surface.pass(at: 1)
+        content.superview?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        autoreleasepool {
+            surface.pass(at: 2)
+            XCTAssertEqual(renderer.sizes.count, 1)
+            XCTAssertNil(renderer.frame)
+            surface.pass(at: 3)
+            surface.pass(at: 4)
+            XCTAssertEqual(renderer.sizes.count, 1)
+            layer.frame.origin.x += 5
+            surface.pass(at: 5)
+        }
+        XCTAssertEqual(renderer.sizes.count, 2)
+        XCTAssertGreaterThan(try XCTUnwrap(renderer.sizes.first), 64 * 64 * 4)
+        XCTAssertLessThan(try XCTUnwrap(renderer.sizes.last), 64 * 64 * 4)
+    }
+
+    func testFramesWaitWhileTheRendererIsBehind() throws {
+        let renderer = FrameWatcher()
+        let before = (LoomGPUIRenderer.shared, LoomGPUIHost.enabled, LoomFrameClock.assumeVisible)
+        LoomGPUIRenderer.shared = renderer
+        LoomGPUIHost.enabled = true
+        LoomFrameClock.assumeVisible = true
+        defer { (LoomGPUIRenderer.shared, LoomGPUIHost.enabled, LoomFrameClock.assumeVisible) = before }
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+        content.wantsLayer = true
+        let layer = CALayer()
+        layer.backgroundColor = NSColor.red.cgColor
+        layer.frame = CGRect(x: 0, y: 0, width: 20, height: 20)
+        content.layer?.addSublayer(layer)
+        window.orderFrontRegardless()
+        LoomGPUIHost.attach(window)
+        let surface = try XCTUnwrap(LoomGPUIHost.surface(for: window))
+        surface.pass(at: 1)
+        content.superview?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        surface.pass(at: 2)
+        XCTAssertEqual(surface.submissions, 1)
+        renderer.ready = false
+        for step in 0 ..< 5 {
+            layer.frame.origin.x = CGFloat(10 + step)
+            surface.pass(at: Double(3 + step))
+        }
+        XCTAssertEqual(surface.submissions, 1)
+        renderer.ready = true
+        surface.pass(at: 8)
+        surface.pass(at: 9)
+        XCTAssertEqual(surface.submissions, 2)
+        XCTAssertEqual(renderer.sizes.count, 2)
+    }
+
+    func testDestroyedSurfacesReleaseTheirMetalLayersBeforeTheNextCreateReturns() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["LOOM_GPUI_BUNDLE"] == nil, "needs LOOM_GPUI_BUNDLE")
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "needs Metal")
+        let renderer = try XCTUnwrap(LoomGPUIRenderer.shared)
+        let retired = NSHashTable<CAMetalLayer>.weakObjects()
+        for _ in 0..<5 {
+            try autoreleasepool {
+                let layer = CAMetalLayer()
+                let handle = try XCTUnwrap(renderer.transformedValue(["create", layer, 64, 64, 1]) as? NSNumber)
+                XCTAssertNotEqual(handle.uint64Value, 0)
+                XCTAssertTrue(retired.allObjects.isEmpty)
+                retired.add(layer)
+                XCTAssertEqual(renderer.transformedValue(["destroy", handle]) as? Bool, true)
+                CATransaction.flush()
+            }
+        }
     }
 
     func testEmptyLayersShowTheWindowBackgroundOffscreen() throws {
@@ -112,6 +368,35 @@ final class GPUIHostTests: XCTestCase {
         let image = try XCTUnwrap(LoomHeadless.image(of: window))
         let bytes = try XCTUnwrap(image.dataProvider?.data) as Data
         XCTAssertEqual(Array(bytes.prefix(4)), [0, 255, 0, 255])
+    }
+
+    func testAClosedWindowReleasesItsSurfaceLayer() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["LOOM_GPUI_BUNDLE"] == nil, "needs LOOM_GPUI_BUNDLE")
+        let before = (LoomGPUIHost.enabled, LoomFrameClock.assumeVisible)
+        LoomGPUIHost.enabled = true
+        LoomFrameClock.assumeVisible = true
+        defer { (LoomGPUIHost.enabled, LoomFrameClock.assumeVisible) = before }
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        weak var layer: CALayer?
+        try autoreleasepool {
+            window.contentView?.wantsLayer = true
+            window.orderFrontRegardless()
+            window.displayIfNeeded()
+            LoomGPUIHost.attach(window)
+            let surface = try XCTUnwrap(LoomGPUIHost.surface(for: window))
+            surface.pass(at: 0)
+            layer = window.contentView?.layer?.superlayer?.sublayers?.first { $0 is LoomGPUISurfaceLayer }
+            XCTAssertNotNil(layer)
+            window.setContentSize(CGSize(width: 260, height: 160))
+            surface.pass(at: 1)
+            XCTAssertEqual(surface.submissions, 2)
+            window.close()
+        }
+        let barrier = try XCTUnwrap(LoomGPUIRenderer.call(["create", LoomGPUISurfaceLayer(), 1, 1, 1.0]) as? NSNumber)
+        CATransaction.flush()
+        XCTAssertNil(layer)
+        XCTAssertTrue(LoomGPUIRenderer.succeeds(["destroy", barrier]))
     }
 
     func testARealFrameMatchesCoreAnimationOffscreen() throws {

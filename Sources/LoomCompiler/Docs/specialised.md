@@ -2,6 +2,8 @@
 
 Views for particular products: radial and arc progress, voice and audio visualisation, story rings, countdown rings, pie charts and interactive charts. Read it only when a design needs one of them.
 
+These views are leaving the engine: the engine keeps generic drawing primitives, and product visuals are components in the host's prelude, built from `Path`, `Rect`, gradients and masks. A waveform, for example, is one `Path` of rounded bars filled in one colour, and a second copy of it clipped to the played width. New product views are not added here.
+
 [Progress and media indicators](#progress-and-media-indicators) · [Charts](#charts)
 
 ## Progress and media indicators
@@ -35,6 +37,7 @@ Also written `ArcProgress`.
 Speaking rings around an avatar: three shapes (`blobs:` lists the small, medium and big scale range; `[0, 0]` hides one) filled with `.color` at alphas 1, 0.3 and 0.15. A range whose first value is not 0 is a circle (the small blob), the others are random 8-point blobs that morph on Core Animation (one keyframe animation per cycle, ease-out, cycle length from the level).
 `level` (0…`max`) scales the blobs, smoothed by `0.9` per 60 Hz frame and played as one keyframe animation with fitted timing; `animated: true` starts the morph and springs the rings from 0.1 (mass 5, stiffness 900, damping 88), `false` freezes the shapes and springs them back to 0.1 (mass 3, stiffness 1000, damping 500, 0.5 s).
 Nothing runs on the main thread between cycles or at rest. 40x40 unless `.frame` sets the size.
+Changing `max` rescales the current reading even if `level` stays the same. In LoomDesktop, waves with a minimum scale of zero stop requesting frames once they shrink to zero. Waves with a positive minimum can still move in silence. A fixed-size center circle needs no animation frames. With reduced motion LoomDesktop shows still rings.
 
 ### GlassWave
 
@@ -50,14 +53,9 @@ The arguments other than `level` are stored as one record in the `glassWave` pro
 - With liquid glass (macOS 26 on Apple silicon, unless the host turns it off with `LoomGlassWaves.enabled`) the bar refracts what is behind it, with a tinted fill, a matte front crest and light rims. Elsewhere the crests are translucent colour. `flat: true` draws only the still bar, with no glass and no frames.
 - It draws on the GPU, once per display frame while it moves. There are no frames while the window is hidden, covered or minimised, the app is inactive, Reduce Motion is on, or `animated: false`; the last shape stays, and its surfaces are freed when the view leaves the window.
 - `seed: n` makes the shapes repeatable for tests: every draw comes from `LoomGlassWaveRandom(seed: n)`, crest by crest from the back, first all the current shape's points and then the next one's, two draws a point (position, height). Without it they are random.
+- `disc: 60` draws a round button instead of a bar: a circle of that diameter with two translucent rings around it that grow, wobble and speed up with the level (a voice recording button). It takes `level`, `max`, `colors`, `flat`, `animated` and `seed`; the bar's other metrics do nothing. Without a `.frame` it is large enough for the widest rings and the shadow.
+- A disc smooths the level by 0.9 per 60 Hz frame. `animated: false` draws the rings back to three quarters of their size in 0.15 s and stops, `true` lets them out in 0.35 s. `flat: true` leaves only the circle. It keeps moving while the app is inactive.
 - The wave is drawn by Metal, so it stays blank in `loom shot`.
-
-### Waveform
-
-`Waveform(peaks, from: lo, to: hi, progress: x, color: c, outside: c2, played: c3, bars: ["width": 2, "gap": 1, "min": 2, "max": 11, "radius": 1])`
-
-An audio waveform drawn in one layer with Core Graphics. `peaks` (stored as the `peaks` property) are 0...1 values, one bar each, left to right; a bar is `width` wide every `width + gap` points, `min`...`max` tall (peak x `max`), centred vertically, with `radius` corners. Bars whose centre lies in `from`..<`to` (points;
-without `from`/`to` every bar, and `to` <= `from` none) take `color` (default accent), the others `outside` (default `color`); the part of the in-range bars left of `progress` is redrawn in `played` (clipped, so the playhead can cut a bar). `bars` (the `bars` property) changes the metrics. Only a change of peaks, colours, range, progress or size redraws; give it a `.frame`.
 
 ### StoryRing
 

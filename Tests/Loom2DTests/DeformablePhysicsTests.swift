@@ -109,6 +109,22 @@ final class DeformablePhysicsTests: XCTestCase {
         XCTAssertEqual(view.runtime.value(of: "woke"), .bool(true))
     }
 
+    func testRegionQueryFindsTheDrawnSoftBodyInBothDirections() throws {
+        Loom2D.install()
+        let view = try makeView("""
+        Physics(gravity: [0, 0], bounds: false) {
+            Circle().frame(width: 50, height: 50).offset(x: 80, y: 30).body(.soft).id("soft")
+        }.frame(width: 180, height: 120)
+        """)
+        let plugin = try XCTUnwrap(view.plugin(LoomPhysicsPlugin.self))
+        plugin.tick(1 / 60)
+        let frame = try XCTUnwrap(plugin.deformables.first?.shape.drawing.path).boundingBox
+        let x = Double(frame.midX), y = Double(frame.midY)
+        XCTAssertEqual(plugin.query("p2d.regionQuery", [.double(x - 1), .double(y - 1), .double(x + 1), .double(y + 1)]), .list([.string("soft")]))
+        XCTAssertEqual(plugin.query("p2d.regionQuery", [.double(x + 1), .double(y + 1), .double(x - 1), .double(y - 1)]), .list([.string("soft")]))
+        XCTAssertEqual(plugin.query("p2d.regionQuery", [.int(-20), .int(-20), .int(-10), .int(-10)]), .list([]))
+    }
+
     func testGearAndPulleyRatiosAreConstrained() throws {
         Loom2D.install()
         let view = try makeView("""
@@ -159,8 +175,8 @@ final class DeformablePhysicsTests: XCTestCase {
             plugin.tick(1 / 60)
             let model = try XCTUnwrap(plugin.deformables.first)
             released = model
-            drawing = model.drawing
-            XCTAssertNotNil(model.clipping.path)
+            drawing = model.shape.drawing
+            XCTAssertNotNil(model.shape.clipping.path)
         }
         XCTAssertNil(released)
         CATransaction.flush()
@@ -238,6 +254,29 @@ extension DeformablePhysicsTests {
         p.perform("p2d.place", [.string("visitor"), .int(240), .int(101)])
         for _ in 0..<4 { p.tick(1 / 60) }
         XCTAssertEqual(view.runtime.value(of: "crossings"), .list([.string("gate:visitor"), .string("left:visitor")]))
+    }
+
+    func testDeformablesUseLayerNames() throws {
+        Loom2D.install()
+        let view = try makeView("""
+        import p2d
+        Physics(gravity: [0, 900], bounds: false, layers: ["jelly", "shelf", "floor"]) {
+            Circle().frame(width: 40, height: 40).offset(x: 80, y: 20).body(.soft, layer: "jelly", collidesWith: ["floor"], particles: 16).id("blob")
+            Rect().frame(width: 200, height: 20).offset(x: 0, y: 100).body(.static, layer: "shelf").id("shelf")
+            Rect().frame(width: 200, height: 20).offset(x: 0, y: 220).body(.static, layer: "floor").id("floor")
+        }.frame(width: 200, height: 300)
+        """)
+        let p = try XCTUnwrap(view.plugin(LoomPhysicsPlugin.self))
+        func hit(_ layer: String) -> Value? {
+            guard case let .record(hit) = p.query("p2d.raycast", [.int(103), .int(0), .int(103), .int(300), .string(layer)]) else { return nil }
+            return hit["id"]
+        }
+        XCTAssertEqual(hit("jelly"), .string("blob"))
+        XCTAssertEqual(hit("floor"), .string("floor"))
+        for _ in 0..<120 { p.tick(1 / 60) }
+        let blob = try XCTUnwrap(p.deformables.first)
+        XCTAssertGreaterThan(blob.body.center.y, 140)
+        XCTAssertLessThan(blob.body.center.y, 221)
     }
 
     func testFieldsRespectRegionsAndCategories() {

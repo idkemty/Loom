@@ -198,6 +198,23 @@ final class CharacterRigTests: XCTestCase {
         }
     }
 
+    func testResumingAStoppedClipContinuesWhereItPaused() throws {
+        let (v, p) = try view("""
+            Model("rig.glb").play("idle").stop(paused).id("hero")
+        """, states: "state paused = false")
+        for _ in 0 ..< 30 { p.tick(1 / 60) }
+        let player = try XCTUnwrap(p.scene.node("hero")?.animPlayer)
+        let played = player.time
+        XCTAssertGreaterThan(played, 0.2)
+        for paused in [true, false] {
+            v.runtime.set("paused", .bool(paused))
+            v.updateNow()
+            p.scene.update()
+            XCTAssertEqual(player.playing, !paused)
+            XCTAssertEqual(player.time, played, accuracy: 1e-5)
+        }
+    }
+
     func testLocomotionGoesIdleFacesMotionAndFiresFootsteps() throws {
         let (v, p) = try view("""
             Model("rig.glb").position([x, 0, 0]).play("idle").locomotion(walk: "walk", idle: "idle", face: true).footIK(["foot_L", "foot_R"]).id("hero")
@@ -221,6 +238,21 @@ final class CharacterRigTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Int(v.runtime.value(of: "steps")?.asDouble ?? 0), 3, "footsteps reach the document")
         for _ in 0 ..< 90 { p.tick(1 / 60) }
         XCTAssertEqual(n.animPlayer?.clipName, "idle", "standing still goes back to idle")
+    }
+
+    func testChangingThePlaySpeedKeepsTheClipRunning() throws {
+        let (v, p) = try view("""
+            Model("rig.glb").play("idle", speed: pace).id("hero")
+        """, states: "state pace = 1.0")
+        for _ in 0 ..< 30 { p.tick(1 / 60) }
+        let player = try XCTUnwrap(p.scene.node("hero")?.animPlayer)
+        let played = player.time
+        XCTAssertGreaterThan(played, 0.2)
+        v.runtime.set("pace", .double(2))
+        v.updateNow()
+        p.scene.update()
+        XCTAssertEqual(player.speed, 2)
+        XCTAssertEqual(player.time, played, accuracy: 1e-5, "a new speed does not rewind the clip")
     }
 
     func testAdditiveLayerAddsMotionOnTopOfAnyClip() throws {
@@ -338,6 +370,53 @@ final class CharacterRigTests: XCTestCase {
         }
     }
 
+
+    func testSpringChainsKeepTheirOwnSettingsAfterAChange() throws {
+        let (v, p) = try view("""
+            Model("rig.glb").play("idle").springBones(["missing_1", "missing_2"], stiffness: 0.9).springBones(["scarf_1", "scarf_2", "scarf_3"], stiffness: soft).id("hero")
+        """, states: "state soft = 0.2")
+        p.tick(1 / 60)
+        v.runtime.set("soft", .double(0.4))
+        v.updateNow()
+        p.scene.update()
+        p.tick(1 / 60)
+        let rig = try XCTUnwrap(p.scene.node("hero")?.rig)
+        XCTAssertEqual(rig.chains.count, 1)
+        XCTAssertEqual(rig.chains.first?.spec.stiffness ?? 0, 0.4, accuracy: 1e-6)
+    }
+
+    func testLeavingLocomotionForAnotherClipKeepsItsPlaySpeed() throws {
+        let (v, p) = try view("""
+            Model("rig.glb").play(gait, speed: 2).locomotion(walk: "walk").id("hero")
+        """, states: "state gait = \"walk\"")
+        p.tick(1 / 60)
+        p.tick(1 / 60)
+        let player = try XCTUnwrap(p.scene.node("hero")?.animPlayer)
+        XCTAssertEqual(player.speed, 0)
+        v.runtime.set("gait", .string("jog"))
+        v.updateNow()
+        p.scene.update()
+        p.tick(1 / 60)
+        XCTAssertEqual(player.clipName, "jog")
+        XCTAssertEqual(player.speed, 2)
+    }
+
+    func testRemovingLocomotionRestoresThePlaybackSpeed() throws {
+        for footIK in ["", ".footIK([\"foot_L\", \"foot_R\"])"] {
+            let (v, p) = try view("""
+                Model("rig.glb").locomotion(walk: gait)\(footIK).id("hero")
+            """, states: "state gait = \"walk\"")
+            p.tick(1 / 60)
+            p.tick(1 / 60)
+            let player = try XCTUnwrap(p.scene.node("hero")?.animPlayer)
+            XCTAssertEqual(player.speed, 0)
+            v.runtime.set("gait", .string(""))
+            v.updateNow()
+            p.scene.update()
+            p.tick(1 / 60)
+            XCTAssertEqual(player.speed, 1)
+        }
+    }
 }
 
 private typealias F2 = SIMD2<Float>

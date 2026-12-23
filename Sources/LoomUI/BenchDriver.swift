@@ -1,5 +1,5 @@
 #if (DEBUG || LOOM_BENCH) && os(macOS)
-import AppKit
+import Foundation
 
 @_spi(LoomBench) public struct LoomBenchMirrorPass {
     public let walk: Double
@@ -13,6 +13,7 @@ import AppKit
 @_spi(LoomBench) public final class LoomBenchDriver {
     private let view: LoomView
     private let clock: LoomFrameClock
+    public static var onPresent: ((CFTimeInterval) -> Void)?
 
     public init(view: LoomView, framesPerSecond: Int, from start: CFTimeInterval) {
         self.view = view
@@ -37,5 +38,7 @@ import AppKit
                                    submit: surface.submitSeconds * 1000, visited: statistics.visited, drawn: statistics.drawn,
                                    submissions: surface.submissions)
     }
+
+    public func takeEncodingTimes() -> [Double]? { view.window.flatMap(LoomGPUIHost.surface)?.takeEncodingTimes() }
 }
 #endif

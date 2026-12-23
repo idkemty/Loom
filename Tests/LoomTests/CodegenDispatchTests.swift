@@ -39,7 +39,7 @@ final class CodegenDispatchTests: XCTestCase {
         for alias in aliases.keys {
             XCTAssertFalse(caseNames.contains(alias), alias)
         }
-        for builtin in Builtin.allCases {
+        for builtin in Builtin.allCases where !builtin.isInternal {
             let name = String(describing: builtin)
             XCTAssertEqual(Builtin.named(name), builtin, name)
         }
@@ -49,7 +49,7 @@ final class CodegenDispatchTests: XCTestCase {
         for (name, expected) in Builtin.standardNames {
             XCTAssertEqual(Builtin.named(name), expected, name)
         }
-        for missing in ["", "unknown", "COUNT", "len ", "colorEffect", "text", "onChange", "fooBar"] {
+        for missing in ["", "entries", "unknown", "COUNT", "len ", "colorEffect", "text", "onChange", "fooBar"] {
             XCTAssertNil(Builtin.named(missing), missing)
         }
     }
@@ -191,6 +191,26 @@ final class CodegenDispatchTests: XCTestCase {
         XCTAssertEqual(compileErrorMessage("Rect().stroke(start: { })"), "stroke takes values, not actions")
     }
 
+    func testBoldFollowsItsCondition() throws {
+        let document = try LoomCompiler.compile("""
+        state tab = 0
+        VStack {
+            Text("Media").bold(tab == 0)
+            Text { Span("Files").bold(tab == 1) }
+            Text("Links").bold(false)
+            Text("Total").bold()
+        }
+        """)
+        let runtime = LoomRuntime(document: document)
+        let texts = runtime.root.children
+        XCTAssertEqual(texts.map(\.style.font.weight), ["bold", nil, nil, "bold"])
+        XCTAssertNil(LoomSpans.parse(texts[1].style.spans).runs.first?.weight)
+        runtime.set("tab", .int(1))
+        _ = runtime.flush()
+        XCTAssertEqual(texts.map(\.style.font.weight), [nil, nil, nil, "bold"])
+        XCTAssertEqual(LoomSpans.parse(texts[1].style.spans).runs.first?.weight, "bold")
+    }
+
     func testThreeDViewsInsideAndOutsideScene3D() throws {
         let standaloneSources = [
             "Mesh(.box)",
@@ -200,7 +220,8 @@ final class CodegenDispatchTests: XCTestCase {
             "Model(\"hero.usdz\")",
             "GlyphGrass(density: 10)",
             "NavGrid(\"nav\", size: [4, 4])",
-            "Particles3D(count: 10)"
+            "Particles3D(count: 10)",
+            "Emitter3D(image: \"spark\")"
         ]
         for snippet in standaloneSources {
             let outside = try LoomCompiler.compile(snippet)
@@ -222,7 +243,7 @@ final class CodegenDispatchTests: XCTestCase {
         XCTAssertEqual(compileErrorMessage("Panel3D(.texture) { Text(\"hi\") }"), "unknown view Panel3D")
         XCTAssertEqual(
             compileErrorMessage("Scene3D(camera: .perspective) { Text(\"hi\") }"),
-            "only Mesh, Light, Voxels, Terrain, Model, GlyphGrass, NavGrid, Particles3D, Group, Panel3D, for, if and components go inside Scene3D(camera:); Text is not a 3D node"
+            "only Mesh, Light, Voxels, Terrain, Model, GlyphGrass, NavGrid, Particles3D, Emitter3D, Group, Panel3D, for, if and components go inside Scene3D(camera:); Text is not a 3D node"
         )
         XCTAssertEqual(compileErrorMessage("NoSuchView()"), "unknown view NoSuchView")
     }

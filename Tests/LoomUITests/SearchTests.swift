@@ -21,6 +21,17 @@ final class SearchTests: XCTestCase {
         return (window, view)
     }
 
+    func testFieldCommandsAreNamed() {
+        let (window, field) = make()
+        defer { window.close() }
+        var commands: [LoomFieldCommand] = []
+        field.onEditCommand = { commands.append($0); return true }
+        for selector in [#selector(NSResponder.cancelOperation(_:)), #selector(NSResponder.deleteBackward(_:)), #selector(NSResponder.insertNewline(_:))] {
+            XCTAssertTrue(field.textView(field.textInput, doCommandBy: selector))
+        }
+        XCTAssertEqual(commands, [.cancel, .deleteBackward, .submit])
+    }
+
     func testVisualSearchSelectionAndComposedCharacters() throws {
         guard #available(macOS 27.0, *) else { throw XCTSkip() }
         let (window, field) = make()
@@ -149,6 +160,40 @@ final class SearchTests: XCTestCase {
         XCTAssertEqual(v.state, .none)
         XCTAssertEqual(texts.last, "")
         w.close()
+    }
+
+    func testComposedTextHidesThePlaceholderUntilItIsCancelled() {
+        let (w, v) = make()
+        defer { w.close() }
+        v.change(state: .focus, animated: false)
+        let input = v.textInput
+        let notFound = NSRange(location: NSNotFound, length: 0)
+        input.setMarkedText("n", selectedRange: NSRange(location: 1, length: 0), replacementRange: notFound)
+        XCTAssertTrue(v.placeholder.isHidden)
+        input.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: notFound)
+        XCTAssertFalse(v.placeholder.isHidden)
+    }
+
+    func testComposedTextReachesTheDocumentChrome() throws {
+        let document = try Document(data: LoomCompiler.compile("""
+        state facts = [:]
+        on searchChrome(value, animated) { facts = value }
+        Rect().frame(width: 80, height: 30)
+        """).encoded())
+        let (w, styled) = make()
+        defer { w.close() }
+        let field = LoomSearchField(frame: styled.frame, style: styled.style, editorOnly: true)
+        let presentation = field.makeLoomPresentation(document: document)
+        func hasText() -> Value? {
+            guard case let .record(facts)? = presentation.runtime.value(of: "facts") else { return nil }
+            return facts["hasText"]
+        }
+        let notFound = NSRange(location: NSNotFound, length: 0)
+        XCTAssertEqual(hasText(), .bool(false))
+        field.textInput.setMarkedText("n", selectedRange: NSRange(location: 1, length: 0), replacementRange: notFound)
+        XCTAssertEqual(hasText(), .bool(true))
+        field.textInput.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: notFound)
+        XCTAssertEqual(hasText(), .bool(false))
     }
 
     func testEscapeClearsAndCloses() {
@@ -356,6 +401,17 @@ final class SearchTests: XCTestCase {
         w.close()
     }
 
+    func testWindowsLineBreaksBecomeSpaces() {
+        let (w, v) = make()
+        var texts: [String] = []
+        v.onText = { texts.append($0) }
+        v.change(state: .focus, animated: false)
+        v.setString("one\r\ntwo")
+        XCTAssertEqual(v.query, "one two")
+        XCTAssertEqual(texts.last, "one two")
+        w.close()
+    }
+
     func testTokensShiftTheTextAndKeepAnEmptyFieldOpen() throws {
         let (w, v) = make()
         v.change(state: .focus, animated: false)
@@ -501,7 +557,7 @@ final class SearchTests: XCTestCase {
         XCTAssertTrue(native.documentView === field.input)
         XCTAssertTrue(native.superview === view)
         XCTAssertTrue(native.isHidden)
-        XCTAssertFalse(view.subviews.contains { ($0 as? LoomNativeContainerView)?.search != nil })
+        XCTAssertFalse(view.subviews.contains { ($0 as? LoomNativeContainerView)?.field != nil })
         field.change(state: .focus, animated: false)
         XCTAssertFalse(native.isHidden)
         XCTAssertEqual(native.frame, field.hostRect(field.inputFrame))
@@ -643,6 +699,36 @@ final class SearchTests: XCTestCase {
         XCTAssertNil(field.host)
         XCTAssertEqual(field.state, .none)
         XCTAssertFalse(window.firstResponder === field.input)
+    }
+
+    func testTabLeavesSearchAndTokenFieldsInDocumentOrder() throws {
+        let (window, view) = try document("""
+        VStack {
+            Button("Before") { }.id("before")
+            SearchField("Search", text: $q).id("search")
+            TokenField("Add", text: $names, tokens: []).id("tokens")
+            Button("After") { }.id("after")
+        }
+        """, decls: "state q = \"\"\nstate names = \"\"")
+        defer { window.close() }
+        func press(_ selector: Selector, typing text: String = "") throws {
+            let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+            if !text.isEmpty { editor.insertText(text, replacementRange: editor.selectedRange()) }
+            editor.doCommand(by: selector)
+            view.updateNow()
+        }
+        XCTAssertTrue(view.focusField(id: "search"))
+        try press(#selector(NSResponder.insertTab(_:)), typing: "a")
+        XCTAssertEqual(view.searchField(for: try XCTUnwrap(view.element(id: "search")))?.query, "a")
+        XCTAssertEqual(view.focusedInputElement?.style.id, "tokens")
+        try press(#selector(NSResponder.insertTab(_:)), typing: "b")
+        XCTAssertEqual(view.runtime.value(of: "names"), .string("b"))
+        XCTAssertEqual(view.focused?.style.id, "after")
+        XCTAssertTrue(view.focusField(id: "tokens"))
+        try press(#selector(NSResponder.insertBacktab(_:)))
+        XCTAssertEqual(view.focusedInputElement?.style.id, "search")
+        try press(#selector(NSResponder.insertBacktab(_:)))
+        XCTAssertEqual(view.focused?.style.id, "before")
     }
 }
 

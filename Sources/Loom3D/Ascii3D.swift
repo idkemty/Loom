@@ -1,8 +1,7 @@
-import AppKit
-import CoreText
+import Foundation
 import LoomCore
-import Metal
-import simd
+import LoomGeometry
+import LoomSIMD
 
 public struct Ascii3DConfig: Equatable {
     public static let defaultRamp = " .:-=+*#%@"
@@ -123,21 +122,6 @@ public struct Ascii3DConfig: Equatable {
     }
 }
 
-extension Float {
-    func clamped(_ r: ClosedRange<Float>) -> Float { Swift.min(Swift.max(self, r.lowerBound), r.upperBound) }
-}
-
-public enum AsciiNodeStyle: UInt8, CaseIterable {
-    case standard = 0, water = 1, grass = 2, glow = 3, plain = 4, hero = 5, heroDetail = 6, standardDetail = 7
-
-    public static let names: [String: AsciiNodeStyle] = ["standard": .standard, "none": .standard, "water": .water, "grass": .grass, "foliage": .grass, "glow": .glow, "plain": .plain, "hero": .hero]
-
-    static func parse(_ v: Value?) -> UInt8 {
-        guard let s = v?.asString else { return 0 }
-        return names[s]?.rawValue ?? 0
-    }
-}
-
 struct AsciiGlyphSet: Equatable {
     var ramp: [Character] = []
     var edges: [Character] = []
@@ -154,51 +138,114 @@ struct AsciiGlyphSet: Equatable {
     var quietStart: Int { starStart + stars.count }
 }
 
-final class AsciiGlyphAtlas {
-    let texture: MTLTexture
-    let glyphs: AsciiGlyphSet
-    let slot: SIMD2<Int>
-    let bytes: Int
+struct GlyphFace3D {
+    let font: LoomFont
 
+    init(size: CGFloat, weight: LoomFontWeight, legacyBold: Bool) {
+        if #available(macOS 10.15, *) {
+            font = LoomFont.monospacedSystemFont(ofSize: size, weight: weight)
+        } else {
+            font = LoomFont.loomMonospaced(ofSize: size, weight: legacyBold ? .bold : .regular)
+        }
+    }
+
+    private var lineHeight: CGFloat { font.lineAscent + font.lineDescent }
+
+    func size(fittingWidth width: CGFloat, height: CGFloat) -> CGFloat {
+        let size = font.pointSize
+        let advance = font.advance(of: font.glyph(for: Array("M".utf16)) ?? 0)
+        return max(1, min(width / max(0.4, advance / size), height / max(0.8, lineHeight / size)))
+    }
+
+    func baseline(height: CGFloat) -> CGFloat {
+        ((height - font.lineAscent - font.lineDescent) / 2 + font.lineDescent).rounded()
+    }
+
+    func contains(_ character: Character) -> Bool {
+        let units = Array(String(character).utf16)
+        guard units.count == 1 else { return false }
+        return character == " " || font.glyph(for: units) != nil
+    }
+
+    private func fallback(for text: String) -> LoomFont? {
+        let font = font.substitute(for: text)
+        if font.hasColorGlyphs { return nil }
+        let name = font.fontName
+        return name.contains("Emoji") || name == "LastResort" ? nil : font
+    }
+
+    func draw(_ character: Character, in slot: CGRect, baseline: CGFloat, maxWidth: CGFloat? = nil, fallback usesFallback: Bool = false, context: CGContext) {
+        let text = String(character), units = Array(text.utf16)
+        var face = font, found = font.glyph(for: units)
+        if found == nil, usesFallback, let other = fallback(for: text) {
+            face = other
+            found = other.glyph(for: units)
+        }
+        guard let glyph = found else { return }
+        var width = face.advance(of: glyph)
+        if let maxWidth, width > maxWidth, width > 0 {
+            face = face.scaled(by: maxWidth / width)
+            width = face.advance(of: glyph)
+        }
+        face.draw(glyph, at: CGPoint(x: slot.minX + (slot.width - width) / 2, y: baseline), in: context)
+    }
+}
+
+final class GlyphCanvas3D {
+    let width: Int
+    let height: Int
+    let context: CGContext
+
+    init?(width: Int, height: Int) {
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        context.setShouldAntialias(true)
+        context.setShouldSmoothFonts(false)
+        self.width = width
+        self.height = height
+        self.context = context
+    }
+
+    func clear() {
+        context.setFillColor(gray: 0, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(gray: 1, alpha: 1)
+    }
+
+    func pixels() -> [UInt8]? {
+        guard let image = context.makeImage(), let data = image.dataProvider?.data as Data?,
+              image.bytesPerRow >= width, data.count >= image.bytesPerRow * height else { return nil }
+        var pixels: [UInt8] = []
+        pixels.reserveCapacity(width * height)
+        for y in 0 ..< height {
+            let row = data.startIndex + y * image.bytesPerRow
+            pixels.append(contentsOf: data[row ..< row + width])
+        }
+        return pixels
+    }
+}
+
+extension AsciiGlyphAtlas {
     struct Key: Equatable {
         var slot: SIMD2<Int>
         var config: Ascii3DConfig
         var fontName: String
     }
 
-    static func font(size: CGFloat, bold: Bool) -> CTFont {
-        let weight: NSFont.Weight = bold ? .semibold : .medium
-        if #available(macOS 10.15, *) {
-            return NSFont.monospacedSystemFont(ofSize: size, weight: weight) as CTFont
-        }
-        let name = bold ? "Menlo-Bold" : "Menlo-Regular"
-        return CTFontCreateWithName(name as CFString, size, nil)
+    static func face(size: CGFloat, bold: Bool) -> GlyphFace3D {
+        GlyphFace3D(size: size, weight: bold ? .semibold : .medium, legacyBold: bold)
     }
 
-    static func available(_ characters: [Character], in font: CTFont) -> [Bool] {
-        characters.map { c in
-            let units = Array(String(c).utf16)
-            guard units.count == 1 else { return false }
-            if c == " " { return true }
-            var glyphs: [CGGlyph] = [0]
-            return CTFontGetGlyphsForCharacters(font, units, &glyphs, 1) && glyphs[0] != 0
-        }
-    }
-
-    static func glyphSet(_ config: Ascii3DConfig, font: CTFont) -> AsciiGlyphSet {
+    static func glyphSet(_ config: Ascii3DConfig, face: GlyphFace3D) -> AsciiGlyphSet {
         func filtered(_ s: String, keepSpace: Bool) -> [Character] {
-            let chars = Array(s)
-            let ok = available(chars, in: font)
             var out: [Character] = []
-            for (c, has) in zip(chars, ok) where has && !out.contains(c) { out.append(c) }
+            for c in s where face.contains(c) && !out.contains(c) { out.append(c) }
             if out.isEmpty && keepSpace { out = [" "] }
             return out
         }
         var set = AsciiGlyphSet()
         set.ramp = Array(filtered(config.ramp, keepSpace: true).prefix(Ascii3DConfig.maxRamp))
-        let edgeChars = Array(config.edgeGlyphs)
-        let edgeOk = available(edgeChars, in: font)
-        set.edges = zip(edgeChars, edgeOk).map { $1 ? $0 : " " }
+        set.edges = config.edgeGlyphs.map { face.contains($0) ? $0 : " " }
         if set.edges.count != 4 { set.edges = Array(Ascii3DConfig.defaultEdges) }
         set.water = Array(filtered(config.water, keepSpace: true).prefix(Ascii3DConfig.maxSet))
         set.grass = Array(filtered(config.grass, keepSpace: true).prefix(Ascii3DConfig.maxSet))
@@ -206,123 +253,73 @@ final class AsciiGlyphAtlas {
         return set
     }
 
-    init?(device: MTLDevice, slot: SIMD2<Int>, config: Ascii3DConfig) {
+    static func draw(slot: SIMD2<Int>, config: Ascii3DConfig) -> (glyphs: AsciiGlyphSet, pixels: [UInt8])? {
         guard slot.x >= 2, slot.y >= 2, slot.x <= 256, slot.y <= 256 else { return nil }
-        let probe = AsciiGlyphAtlas.font(size: 10, bold: config.bold)
-        let set = AsciiGlyphAtlas.glyphSet(config, font: probe)
+        let probe = AsciiGlyphAtlas.face(size: 10, bold: config.bold)
+        let set = AsciiGlyphAtlas.glyphSet(config, face: probe)
         let characters = set.all
         guard !characters.isEmpty, characters.count <= 64 else { return nil }
-        let width = slot.x * characters.count, height = slot.y
-        var advanceGlyph: [CGGlyph] = [0]
-        var advances: [CGSize] = [.zero]
-        _ = CTFontGetGlyphsForCharacters(probe, Array("M".utf16), &advanceGlyph, 1)
-        CTFontGetAdvancesForGlyphs(probe, .horizontal, advanceGlyph, &advances, 1)
-        let advanceEm = max(0.4, advances[0].width / 10)
-        let lineEm = max(0.8, (CTFontGetAscent(probe) + CTFontGetDescent(probe)) / 10)
-        let size = max(1, min(CGFloat(slot.x) / advanceEm, CGFloat(slot.y) / lineEm))
-        let font = AsciiGlyphAtlas.font(size: size, bold: config.bold)
-        let ascent = CTFontGetAscent(font), descent = CTFontGetDescent(font)
-        let baseline = ((CGFloat(slot.y) - ascent - descent) / 2 + descent).rounded()
-        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
-        context.setFillColor(gray: 0, alpha: 1)
-        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        context.setFillColor(gray: 1, alpha: 1)
-        context.setShouldAntialias(true)
-        context.setShouldSmoothFonts(false)
+        let face = AsciiGlyphAtlas.face(size: probe.size(fittingWidth: CGFloat(slot.x), height: CGFloat(slot.y)), bold: config.bold)
+        let baseline = face.baseline(height: CGFloat(slot.y))
+        guard let canvas = GlyphCanvas3D(width: slot.x * characters.count, height: slot.y) else { return nil }
+        canvas.clear()
+        let context = canvas.context
         context.setAllowsFontSubpixelPositioning(true)
         for (i, c) in characters.enumerated() where c != " " {
-            let units = Array(String(c).utf16)
-            var glyph: [CGGlyph] = [0]
-            guard units.count == 1, CTFontGetGlyphsForCharacters(font, units, &glyph, 1) else { continue }
-            var advance: [CGSize] = [.zero]
-            CTFontGetAdvancesForGlyphs(font, .horizontal, glyph, &advance, 1)
-            let x = CGFloat(i * slot.x) + (CGFloat(slot.x) - advance[0].width) / 2
+            let cell = CGRect(x: i * slot.x, y: 0, width: slot.x, height: slot.y)
             context.saveGState()
-            context.clip(to: CGRect(x: i * slot.x, y: 0, width: slot.x, height: slot.y))
-            CTFontDrawGlyphs(font, glyph, [CGPoint(x: x, y: baseline)], 1, context)
+            context.clip(to: cell)
+            face.draw(c, in: cell, baseline: baseline, context: context)
             context.restoreGState()
         }
-        guard let image = context.makeImage(), let data = image.dataProvider?.data as Data?,
-              image.bytesPerRow >= width, data.count >= image.bytesPerRow * height else { return nil }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: width, height: height, mipmapped: false)
-        descriptor.usage = .shaderRead
-        descriptor.storageMode = .managed
-        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
-        texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: [UInt8](data), bytesPerRow: image.bytesPerRow)
-        self.texture = texture
-        self.glyphs = set
-        self.slot = slot
-        self.bytes = width * height
+        return canvas.pixels().map { (glyphs: set, pixels: $0) }
     }
 }
 
-final class AsciiPipelines {
-    let dog: MTLRenderPipelineState
-    let edge: MTLRenderPipelineState
-    let cell: MTLRenderPipelineState
-    let fine: MTLRenderPipelineState
-    let compose: MTLRenderPipelineState
-    let sampler: MTLSamplerState
+extension GlyphAtlas3D {
+    static let slot = SIMD2<Int>(40, 64)
+    static let first: UInt8 = 33
+    static let count = 94
+    static let weights = 3
+    static let ascii: [UInt32] = (0..<UInt32(count)).map { UInt32(first) + $0 }
 
-    static func compile(_ device: MTLDevice) -> Result<MTLLibrary, Error> {
-        Result { try device.makeLibrary(source: AsciiPipelines.source, options: nil) }
+    static func bytes(glyphs: Int) -> Int {
+        let w = slot.x, h = slot.y
+        var total = 0, lw = w, lh = h
+        while true {
+            total += lw * lh
+            if lw == 1 && lh == 1 { break }
+            lw = max(1, lw / 2)
+            lh = max(1, lh / 2)
+        }
+        return total * glyphs * weights
     }
 
-    init?(device: MTLDevice) {
-        let compiled = AsciiPipelines.compile(device)
-        if case let .failure(error) = compiled { NSLog("Loom3D: the ASCII shaders don't compile, so ASCII scenes draw normally: %@", "\(error)") }
-        guard case let .success(library) = compiled,
-              let vertex = library.makeFunction(name: "loomAsciiVertex"),
-              let dogFragment = library.makeFunction(name: "loomAsciiDog"),
-              let edgeFragment = library.makeFunction(name: "loomAsciiEdge"),
-              let cellFragment = library.makeFunction(name: "loomAsciiCell"),
-              let fineFragment = library.makeFunction(name: "loomAsciiFine"),
-              let composeFragment = library.makeFunction(name: "loomAsciiCompose") else { return nil }
-        let dog = MTLRenderPipelineDescriptor()
-        dog.vertexFunction = vertex
-        dog.fragmentFunction = dogFragment
-        dog.colorAttachments[0].pixelFormat = .r8Unorm
-        let edge = MTLRenderPipelineDescriptor()
-        edge.vertexFunction = vertex
-        edge.fragmentFunction = edgeFragment
-        edge.colorAttachments[0].pixelFormat = .r8Unorm
-        let cell = MTLRenderPipelineDescriptor()
-        cell.vertexFunction = vertex
-        cell.fragmentFunction = cellFragment
-        cell.colorAttachments[0].pixelFormat = .rgba8Unorm
-        cell.colorAttachments[1].pixelFormat = .rgba8Unorm
-        let fine = MTLRenderPipelineDescriptor()
-        fine.vertexFunction = vertex
-        fine.fragmentFunction = fineFragment
-        fine.colorAttachments[0].pixelFormat = .rgba8Unorm
-        fine.colorAttachments[1].pixelFormat = .rgba8Unorm
-        let compose = MTLRenderPipelineDescriptor()
-        compose.vertexFunction = vertex
-        compose.fragmentFunction = composeFragment
-        compose.colorAttachments[0].pixelFormat = .bgra8Unorm
-        let s = MTLSamplerDescriptor()
-        s.minFilter = .linear
-        s.magFilter = .linear
-        s.sAddressMode = .clampToEdge
-        s.tAddressMode = .clampToEdge
-        guard let d = try? device.makeRenderPipelineState(descriptor: dog),
-              let e = try? device.makeRenderPipelineState(descriptor: edge),
-              let c = try? device.makeRenderPipelineState(descriptor: cell),
-              let f = try? device.makeRenderPipelineState(descriptor: fine),
-              let p = try? device.makeRenderPipelineState(descriptor: compose),
-              let sampler = device.makeSamplerState(descriptor: s) else { return nil }
-        self.dog = d
-        self.edge = e
-        self.cell = c
-        self.fine = f
-        self.compose = p
-        self.sampler = sampler
+    static func face(size: CGFloat, weight: Int) -> GlyphFace3D {
+        GlyphFace3D(size: size, weight: weight == 0 ? .medium : (weight == 1 ? .bold : .heavy), legacyBold: weight != 0)
     }
 
-    static let samplesX = 6
-    static let samplesY = 8
+    static func draw(_ scalars: [UInt32]) -> [[UInt8]]? {
+        guard let canvas = GlyphCanvas3D(width: slot.x, height: slot.y) else { return nil }
+        let cell = CGRect(x: 0, y: 0, width: slot.x, height: slot.y)
+        let size = Self.face(size: 10, weight: 0).size(fittingWidth: cell.width * 0.86, height: cell.height * 0.94)
+        var slices: [[UInt8]] = []
+        for weight in 0 ..< weights {
+            let face = Self.face(size: size, weight: weight), baseline = face.baseline(height: cell.height)
+            for scalar in scalars {
+                canvas.clear()
+                if let scalar = UnicodeScalar(scalar) {
+                    face.draw(Character(scalar), in: cell, baseline: baseline, maxWidth: cell.width * 0.96, fallback: true, context: canvas.context)
+                }
+                guard let pixels = canvas.pixels() else { return nil }
+                slices.append(pixels)
+            }
+        }
+        return slices
+    }
+}
 
+extension AsciiPipelines {
     static let source = """
     #include <metal_stdlib>
     using namespace metal;
@@ -755,309 +752,6 @@ final class AsciiPipelines {
     """
 }
 
-final class AsciiRenderer {
-    let device: MTLDevice
-    let pipelines: AsciiPipelines
-    let memoryless: Bool
-    private(set) var sceneColor: MTLTexture?
-    private(set) var sceneG: MTLTexture?
-    private(set) var sceneDepth: MTLTexture?
-    private var dogTexture: MTLTexture?
-    private var edgeTexture: MTLTexture?
-    private var cellA: MTLTexture?
-    private var cellB: MTLTexture?
-    private var fineA: MTLTexture?
-    private var fineB: MTLTexture?
-    private var fineAtlas: AsciiGlyphAtlas?
-    private var fineAtlasKey: (slot: SIMD2<Int>, config: Ascii3DConfig)?
-    private(set) var fineCells = 0
-    static let maxFineCells = 4096
-    static let maxFineHeight: Float = 28
-    private var atlas: AsciiGlyphAtlas?
-    private var atlasKey: (slot: SIMD2<Int>, config: Ascii3DConfig)?
-    let scenePass = MTLRenderPassDescriptor()
-    let dogPass = MTLRenderPassDescriptor()
-    let edgePass = MTLRenderPassDescriptor()
-    let cellPass = MTLRenderPassDescriptor()
-    let finePass = MTLRenderPassDescriptor()
-    let composePass = MTLRenderPassDescriptor()
-    private(set) var grid = SIMD2<Int>(0, 0)
-    private(set) var cellPixels = SIMD2<Int>(0, 0)
-    private(set) var sceneSize = SIMD2<Int>(0, 0)
-    private(set) var textureBytes = 0
-    var glyphs: AsciiGlyphSet? { atlas?.glyphs }
-
-    static var pipelineCache: [ObjectIdentifier: AsciiPipelines] = [:]
-
-    init?(metal: Metal3D) {
-        let id = ObjectIdentifier(metal.device)
-        if let cached = AsciiRenderer.pipelineCache[id] {
-            pipelines = cached
-        } else {
-            guard let made = AsciiPipelines(device: metal.device) else { return nil }
-            AsciiRenderer.pipelineCache[id] = made
-            pipelines = made
-        }
-        device = metal.device
-        memoryless = metal.memoryless
-        scenePass.colorAttachments[0].loadAction = .clear
-        scenePass.colorAttachments[0].storeAction = .store
-        scenePass.colorAttachments[1].loadAction = .clear
-        scenePass.colorAttachments[1].storeAction = .store
-        scenePass.colorAttachments[1].clearColor = MTLClearColor(red: 1, green: 0, blue: 0, alpha: 0.5)
-        scenePass.depthAttachment.loadAction = .clear
-        scenePass.depthAttachment.storeAction = .store
-        scenePass.depthAttachment.clearDepth = 1
-        for p in [dogPass, edgePass, cellPass, composePass] {
-            p.colorAttachments[0].loadAction = .dontCare
-            p.colorAttachments[0].storeAction = .store
-        }
-        cellPass.colorAttachments[1].loadAction = .dontCare
-        cellPass.colorAttachments[1].storeAction = .store
-        for k in 0 ..< 2 {
-            finePass.colorAttachments[k].loadAction = .clear
-            finePass.colorAttachments[k].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-            finePass.colorAttachments[k].storeAction = .store
-        }
-    }
-
-    static func cellPixels(_ config: Ascii3DConfig, scale: Float) -> SIMD2<Int> {
-        SIMD2(max(2, Int((config.cell.x * scale).rounded())), max(2, Int((config.cell.y * scale).rounded())))
-    }
-
-    static let sceneBytesPerPixel = 14
-
-    func prepare(drawable: SIMD2<Int>, scale: Float, config: Ascii3DConfig, budget: Int) -> Bool {
-        guard drawable.x > 0, drawable.y > 0 else { return false }
-        let cellPx = AsciiRenderer.cellPixels(config, scale: scale)
-        let cols = (drawable.x + cellPx.x - 1) / cellPx.x, rows = (drawable.y + cellPx.y - 1) / cellPx.y
-        var sw = cols * AsciiPipelines.samplesX, sh = rows * AsciiPipelines.samplesY
-        let gridPixels = SIMD2(cols * cellPx.x, rows * cellPx.y)
-        sw = min(sw, gridPixels.x)
-        sh = min(sh, gridPixels.y)
-        let perPixel = AsciiRenderer.sceneBytesPerPixel
-        let cellBytes = cols * rows * 8
-        let available = max(1 << 18, budget - cellBytes - 64 * cellPx.x * cellPx.y)
-        if sw * sh * perPixel > available {
-            let k = (Double(available) / Double(sw * sh * perPixel)).squareRoot()
-            sw = max(cols, Int(Double(sw) * k))
-            sh = max(rows, Int(Double(sh) * k))
-        }
-        sw = min(sw, 16_384)
-        sh = min(sh, 16_384)
-        if grid != SIMD2(cols, rows) {
-            grid = SIMD2(cols, rows)
-            cellA = makeTexture(.rgba8Unorm, cols, rows, usage: [.renderTarget, .shaderRead])
-            cellB = makeTexture(.rgba8Unorm, cols, rows, usage: [.renderTarget, .shaderRead])
-            fineA = nil
-            fineB = nil
-        }
-        if sceneSize != SIMD2(sw, sh) || sceneColor == nil {
-            sceneSize = SIMD2(sw, sh)
-            sceneColor = makeTexture(.bgra8Unorm, sw, sh, usage: [.renderTarget, .shaderRead])
-            sceneG = makeTexture(.rgba8Unorm, sw, sh, usage: [.renderTarget, .shaderRead])
-            sceneDepth = makeTexture(.depth32Float, sw, sh, usage: [.renderTarget, .shaderRead])
-            dogTexture = makeTexture(.r8Unorm, sw, sh, usage: [.renderTarget, .shaderRead])
-            edgeTexture = makeTexture(.r8Unorm, sw, sh, usage: [.renderTarget, .shaderRead])
-        }
-        cellPixels = cellPx
-        if atlas == nil || atlasKey?.slot != cellPx || atlasKey?.config.glyphKey != config.glyphKey {
-            atlas = AsciiGlyphAtlas(device: device, slot: cellPx, config: config)
-            atlasKey = (cellPx, config)
-        }
-        textureBytes = sw * sh * perPixel + cellBytes + (atlas?.bytes ?? 0) + (fineA != nil ? cellBytes * 4 + (fineAtlas?.bytes ?? 0) : 0)
-        return sceneColor != nil && sceneG != nil && sceneDepth != nil && dogTexture != nil && edgeTexture != nil && cellA != nil && cellB != nil && atlas != nil
-    }
-
-    private func makeTexture(_ format: MTLPixelFormat, _ w: Int, _ h: Int, usage: MTLTextureUsage, storage: MTLStorageMode = .private) -> MTLTexture? {
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: max(1, w), height: max(1, h), mipmapped: false)
-        d.usage = usage
-        d.storageMode = storage
-        return device.makeTexture(descriptor: d)
-    }
-
-    var gridPixels: SIMD2<Int> { grid &* cellPixels }
-
-    func projection(view: SIMD2<Int>) -> M4 {
-        let sx = Float(view.x) / Float(max(1, gridPixels.x)), sy = Float(view.y) / Float(max(1, gridPixels.y))
-        var m = M4(diagonal: F4(sx, sy, 1, 1))
-        m.columns.3 = F4(sx - 1, 1 - sy, 0, 1)
-        return m
-    }
-
-    func configureScenePass(clear: MTLClearColor) -> MTLRenderPassDescriptor {
-        scenePass.colorAttachments[0].texture = sceneColor
-        scenePass.colorAttachments[0].clearColor = MTLClearColor(red: clear.red, green: clear.green, blue: clear.blue, alpha: 1)
-        scenePass.colorAttachments[1].texture = sceneG
-        scenePass.depthAttachment.texture = sceneDepth
-        return scenePass
-    }
-
-    static let maxFineRects = 8
-
-    func fineCellRects(_ rects: [SIMD4<Float>], target: SIMD2<Int>) -> [SIMD4<Float>] {
-        guard !rects.isEmpty, cellPixels.x >= 4, cellPixels.y >= 4, grid.x > 0, grid.y > 0 else { return [] }
-        let cols = Float(grid.x), rows = Float(grid.y)
-        let scale = SIMD2<Float>(Float(target.x) / Float(cellPixels.x), Float(target.y) / Float(cellPixels.y))
-        var out: [SIMD4<Float>] = []
-        var area: Float = 0
-        for r in rects.prefix(32) {
-            guard r.x.isFinite, r.y.isFinite, r.z.isFinite, r.w.isFinite, r.z > r.x, r.w > r.y else { continue }
-            let height = (r.w - r.y) * scale.y
-            guard height > 0, height <= Self.maxFineHeight else { continue }
-            let lo = SIMD2(r.x, r.y) * scale - 1, hi = SIMD2(r.z, r.w) * scale + 1
-            let x0 = max(0, lo.x.rounded(.down)), y0 = max(0, lo.y.rounded(.down))
-            let x1 = min(cols, hi.x.rounded(.up)), y1 = min(rows, hi.y.rounded(.up))
-            guard x1 > x0, y1 > y0 else { continue }
-            let next = (x1 - x0) * (y1 - y0)
-            guard area + next <= Float(Self.maxFineCells), out.count < Self.maxFineRects else { continue }
-            area += next
-            out.append(SIMD4(x0, y0, x1, y1))
-        }
-        return out
-    }
-
-    func uniforms(_ config: Ascii3DConfig, background: UInt32, fogColor: UInt32, time: Float, target: SIMD2<Int>, fine: [SIMD4<Float>] = [], fineLevel: Int = 1, nodeSets: [F4] = [], nodeTints: [F4] = []) -> [F4] {
-        guard let set = atlas?.glyphs else { return [] }
-        let samples = Float(AsciiPipelines.samplesX * AsciiPipelines.samplesY)
-        let bg = Scene3DModel.rgb(config.background ?? background)
-        let fog = Scene3DModel.rgb(config.fogColor ?? fogColor)
-        var u: [F4] = [
-            F4(Float(grid.x), Float(grid.y), Float(cellPixels.x), Float(cellPixels.y)),
-            F4(Float(gridPixels.x), Float(gridPixels.y), config.animate ? time : 0, config.animate ? 1 : 0),
-            F4(Float(set.ramp.count), Float(set.edgeStart), config.edges ? 1 : 0, ceil(config.edgeThreshold * samples) / samples),
-            F4(Float(set.waterStart), Float(set.water.count), Float(set.grassStart), Float(set.grass.count)),
-            F4(Float(set.starStart), Float(set.stars.count), config.stars, Float(min(config.palette.count, Ascii3DConfig.maxPalette))),
-            F4(config.exposure, config.shade, config.hueShift, config.glow),
-            F4(config.fog?.x ?? 0, config.fog?.y ?? 0, config.fog == nil ? 0 : 1, config.vignette),
-            F4(fog, 0),
-            F4(bg, 0),
-            F4(Float(target.x), Float(target.y), 0, 0),
-            F4(Scene3DModel.rgb(config.horizon ?? background), config.horizon == nil ? 0 : 1),
-            F4(config.quiet, config.focus, config.groundDim, config.aerial),
-            F4(config.outline, config.asciiAerialRange.x, config.asciiAerialRange.y, config.outlineColor == nil ? 0 : 1),
-            F4(config.outlineColor.map { AsciiColor.oklab(Scene3DModel.rgb($0)) } ?? .zero, Float(set.quietStart)),
-            F4(Float(fine.isEmpty ? 1 : fineLevel), Float(min(fine.count, Self.maxFineRects)), config.crisp ? 1 : 0, Float(config.levels)),
-        ]
-        let rects = fine.prefix(Self.maxFineRects)
-        u.append(contentsOf: rects)
-        u.append(contentsOf: Array(repeating: F4.zero, count: Self.maxFineRects - rects.count))
-        let sets = nodeSets.prefix(AsciiNodeSets.capacity)
-        u.append(contentsOf: sets)
-        u.append(contentsOf: Array(repeating: AsciiNodeSets.defaults, count: AsciiNodeSets.capacity - sets.count))
-        let tints = nodeTints.prefix(AsciiNodeSets.capacity)
-        u.append(contentsOf: tints)
-        u.append(contentsOf: Array(repeating: F4.zero, count: AsciiNodeSets.capacity - tints.count))
-        for c in config.palette.prefix(Ascii3DConfig.maxPalette) { u.append(F4(AsciiColor.oklab(Scene3DModel.rgb(c)), 0)) }
-        while u.count < AsciiRenderer.uniformCount { u.append(.zero) }
-        return u
-    }
-
-    static let uniformCount = 15 + AsciiRenderer.maxFineRects + AsciiNodeSets.capacity * 2 + Ascii3DConfig.maxPalette
-
-    func encode(_ commands: MTLCommandBuffer, target: MTLTexture, config: Ascii3DConfig, background: UInt32, fogColor: UInt32, time: Float, fineRects: [SIMD4<Float>] = [], fineLevel: Int = 2, nodeSets: [F4] = [], nodeTints: [F4] = []) -> Int {
-        guard let sceneColor, let sceneG, let sceneDepth, let dogTexture, let edgeTexture, let cellA, let cellB, let atlas else { return 0 }
-        let level = max(2, min(4, fineLevel))
-        var fine = fineCellRects(fineRects, target: SIMD2(target.width, target.height))
-        if !fine.isEmpty {
-            if fineA == nil || fineB == nil || fineA?.width != grid.x * level || fineA?.height != grid.y * level {
-                fineA = makeTexture(.rgba8Unorm, grid.x * level, grid.y * level, usage: [.renderTarget, .shaderRead])
-                fineB = makeTexture(.rgba8Unorm, grid.x * level, grid.y * level, usage: [.renderTarget, .shaderRead])
-            }
-            let slot = SIMD2(max(2, cellPixels.x / level), max(2, cellPixels.y / level))
-            if fineAtlas == nil || fineAtlasKey?.slot != slot || fineAtlasKey?.config.glyphKey != config.glyphKey {
-                fineAtlas = AsciiGlyphAtlas(device: device, slot: slot, config: config)
-                fineAtlasKey = (slot, config)
-            }
-            if fineA == nil || fineB == nil || fineAtlas == nil { fine = [] }
-        }
-        fineCells = fine.reduce(0) { $0 + Int(($1.z - $1.x) * ($1.w - $1.y)) }
-        let u = uniforms(config, background: background, fogColor: fogColor, time: time, target: SIMD2(target.width, target.height), fine: fine, fineLevel: level, nodeSets: nodeSets, nodeTints: nodeTints)
-        guard u.count == AsciiRenderer.uniformCount else { return 0 }
-        let length = u.count * MemoryLayout<F4>.stride
-        var calls = 0
-        let findsEdges = config.edges || config.outline > 0
-        if findsEdges {
-            dogPass.colorAttachments[0].texture = dogTexture
-            if let enc = commands.makeRenderCommandEncoder(descriptor: dogPass) {
-                enc.setRenderPipelineState(pipelines.dog)
-                enc.setFragmentTexture(sceneColor, index: 0)
-                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-                enc.endEncoding()
-                calls += 1
-            }
-        }
-        edgePass.colorAttachments[0].texture = edgeTexture
-        edgePass.colorAttachments[0].loadAction = findsEdges ? .dontCare : .clear
-        edgePass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        if let enc = commands.makeRenderCommandEncoder(descriptor: edgePass) {
-            if findsEdges {
-                enc.setRenderPipelineState(pipelines.edge)
-                enc.setFragmentTexture(dogTexture, index: 0)
-                enc.setFragmentTexture(sceneDepth, index: 1)
-                enc.setFragmentTexture(sceneG, index: 2)
-                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-                calls += 1
-            }
-            enc.endEncoding()
-        }
-        cellPass.colorAttachments[0].texture = cellA
-        cellPass.colorAttachments[1].texture = cellB
-        if let enc = commands.makeRenderCommandEncoder(descriptor: cellPass) {
-            enc.setRenderPipelineState(pipelines.cell)
-            enc.setFragmentBytes(u, length: length, index: 0)
-            enc.setFragmentTexture(sceneColor, index: 0)
-            enc.setFragmentTexture(sceneG, index: 1)
-            enc.setFragmentTexture(edgeTexture, index: 2)
-            enc.setFragmentSamplerState(pipelines.sampler, index: 0)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            enc.endEncoding()
-            calls += 1
-        }
-        if !fine.isEmpty, let fineA, let fineB {
-            finePass.colorAttachments[0].texture = fineA
-            finePass.colorAttachments[1].texture = fineB
-            if let enc = commands.makeRenderCommandEncoder(descriptor: finePass) {
-                let lo = fine.reduce(SIMD2<Float>(repeating: .greatestFiniteMagnitude)) { simd_min($0, SIMD2($1.x, $1.y)) }
-                let hi = fine.reduce(SIMD2<Float>(repeating: 0)) { simd_max($0, SIMD2($1.z, $1.w)) }
-                let x = Int(lo.x) * level, y = Int(lo.y) * level
-                let w = min(Int(hi.x) * level, fineA.width) - x, h = min(Int(hi.y) * level, fineA.height) - y
-                if w > 0, h > 0 {
-                    enc.setScissorRect(MTLScissorRect(x: x, y: y, width: w, height: h))
-                    enc.setRenderPipelineState(pipelines.fine)
-                    enc.setFragmentBytes(u, length: length, index: 0)
-                    enc.setFragmentTexture(sceneColor, index: 0)
-                    enc.setFragmentTexture(sceneG, index: 1)
-                    enc.setFragmentTexture(edgeTexture, index: 2)
-                    enc.setFragmentTexture(cellB, index: 3)
-                    enc.setFragmentSamplerState(pipelines.sampler, index: 0)
-                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-                    calls += 1
-                }
-                enc.endEncoding()
-            }
-        }
-        composePass.colorAttachments[0].texture = target
-        if let enc = commands.makeRenderCommandEncoder(descriptor: composePass) {
-            enc.setRenderPipelineState(pipelines.compose)
-            enc.setFragmentBytes(u, length: length, index: 0)
-            enc.setFragmentTexture(cellA, index: 0)
-            enc.setFragmentTexture(cellB, index: 1)
-            enc.setFragmentTexture(atlas.texture, index: 2)
-            enc.setFragmentTexture(sceneColor, index: 3)
-            enc.setFragmentTexture(fineA ?? cellA, index: 4)
-            enc.setFragmentTexture(fineB ?? cellB, index: 5)
-            enc.setFragmentTexture(fineAtlas?.texture ?? atlas.texture, index: 6)
-            enc.setFragmentTexture(sceneG, index: 7)
-            enc.setFragmentSamplerState(pipelines.sampler, index: 0)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            enc.endEncoding()
-            calls += 1
-        }
-        return calls
-    }
-}
-
 extension Ascii3DConfig {
     struct GlyphKey: Equatable {
         var ramp: String
@@ -1070,18 +764,4 @@ extension Ascii3DConfig {
     var glyphKey: GlyphKey { GlyphKey(ramp: ramp, edgeGlyphs: edgeGlyphs, water: water, grass: grass, bold: bold) }
 
     var animatesWithoutNodes: Bool { animate && stars > 0 }
-}
-
-enum AsciiColor {
-    static func linear(_ c: Float) -> Float { pow(max(c, 0), 2.2) }
-
-    static func oklab(_ rgb: F3) -> F3 {
-        let r = linear(rgb.x), g = linear(rgb.y), b = linear(rgb.z)
-        let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
-        let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
-        let s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
-        return F3(0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-                  1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-                  0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
-    }
 }

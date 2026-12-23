@@ -111,11 +111,63 @@ struct LoomNavHeapEntry {
     }
 }
 
-struct LoomNavSegment {
-    var a: SIMD2<Float>
-    var b: SIMD2<Float>
-    var fa: Float
-    var fb: Float
+private extension LoomNavShape {
+    func interval(from a: SIMD2<Double>, delta: SIMD2<Double>, radius: Double, opening: Bool) -> Range<Double>? {
+        let c = Double(cosine), s = Double(sine)
+        let x = a.x - Double(self.x), z = a.y - Double(self.z)
+        let px = x * c - z * s, pz = x * s + z * c
+        let dx = delta.x * c - delta.y * s, dz = delta.x * s + delta.y * c
+        let w = Double(halfWidth), h = Double(halfDepth)
+
+        func disk(_ x: Double, _ z: Double, _ r: Double) -> Range<Double>? {
+            let lengthSquared = dx * dx + dz * dz
+            let cross = x * dz - z * dx
+            let discriminant = r * r * lengthSquared - cross * cross
+            guard discriminant > 0 else { return nil }
+            let projection = -(x * dx + z * dz), span = discriminant.squareRoot()
+            let low = max(0, (projection - span) / lengthSquared)
+            let high = min(1, (projection + span) / lengthSquared)
+            return low < high ? low..<high : nil
+        }
+
+        func box(_ width: Double, _ depth: Double) -> Range<Double>? {
+            var low = 0.0, high = 1.0
+            func clip(_ p: Double, _ d: Double, _ extent: Double) -> Bool {
+                if d == 0 { return opening ? abs(p) <= extent : abs(p) < extent }
+                let a = (-extent - p) / d, b = (extent - p) / d
+                low = max(low, min(a, b))
+                high = min(high, max(a, b))
+                return low < high
+            }
+            guard clip(px, dx, width), clip(pz, dz, depth) else { return nil }
+            return low..<high
+        }
+
+        if kind == .circle {
+            let r = opening ? w - radius : w + radius
+            return r > 0 ? disk(px, pz, r) : nil
+        }
+        if opening {
+            guard w >= radius, h >= radius else { return nil }
+            return box(w - radius, h - radius)
+        }
+        if radius == 0 { return box(w, h) }
+        guard let bounds = box(w + radius, h + radius) else { return nil }
+        var low = 1.0, high = 0.0
+        func include(_ part: Range<Double>?) {
+            guard let part else { return }
+            low = min(low, part.lowerBound)
+            high = max(high, part.upperBound)
+        }
+        include(box(w + radius, h))
+        include(box(w, h + radius))
+        if low == bounds.lowerBound && high == bounds.upperBound { return bounds }
+        include(disk(px - w, pz - h, radius))
+        include(disk(px - w, pz + h, radius))
+        include(disk(px + w, pz - h, radius))
+        include(disk(px + w, pz + h, radius))
+        return low < high ? low..<high : nil
+    }
 }
 
 public final class LoomNavGrid {
@@ -134,7 +186,8 @@ public final class LoomNavGrid {
     public let maxRadius: Float
     public let shapeCellBudget: Int
     let cap: Float
-    let tolerance: Float
+    private let sampleWidthX: Float
+    private let sampleWidthZ: Float
 
     public private(set) var blocked: [LoomNavShape] = []
     public private(set) var open: [LoomNavShape] = []
@@ -159,7 +212,8 @@ public final class LoomNavGrid {
     private var closedStamps: [UInt32] = []
     private var searchGeneration: UInt32 = 0
     private var heap: [LoomNavHeapEntry] = []
-    private var segments: [LoomNavSegment] = []
+    private var obstacles: [Range<Double>] = []
+    private var openings: [Range<Double>] = []
     private var components: [Int32] = []
     private var componentVersion = -1
     private var componentRadius: Float = -1
@@ -171,20 +225,22 @@ public final class LoomNavGrid {
     public init?(originX: Float, originZ: Float, sizeX: Float, sizeZ: Float, cell: Float, maxCells: Int = 1 << 20, shapeCellBudget: Int? = nil) {
         guard LoomNavShape.valid(originX, originZ), cell.isFinite, cell >= 0.01, cell <= 100,
               sizeX.isFinite, sizeZ.isFinite, sizeX > 0, sizeZ > 0, sizeX <= LoomNavShape.sizeLimit, sizeZ <= LoomNavShape.sizeLimit, maxCells > 0 else { return nil }
-        let columns = max(1, Int((sizeX / cell - 0.001).rounded(.up)))
-        let rows = max(1, Int((sizeZ / cell - 0.001).rounded(.up)))
+        let columns = max(1, Int((sizeX / cell - 0.5).rounded(.up)))
+        let rows = max(1, Int((sizeZ / cell - 0.5).rounded(.up)))
         guard columns <= maxCells, rows <= maxCells, columns * rows <= maxCells else { return nil }
         self.originX = originX
         self.originZ = originZ
         self.sizeX = sizeX
         self.sizeZ = sizeZ
         self.cell = cell
+        let halfCell = cell * 0.5
+        sampleWidthX = sizeX < halfCell ? sizeX : cell
+        sampleWidthZ = sizeZ < halfCell ? sizeZ : cell
         self.columns = columns
         self.rows = rows
         maxRadius = cell * Self.radiusCells
         cap = maxRadius + cell
-        tolerance = cell / 16
-        self.shapeCellBudget = max(0, shapeCellBudget ?? columns * rows * 16)
+        self.shapeCellBudget = max(0, shapeCellBudget ?? min(maxCells, .max / 16) * 16)
         clearance = [Float](repeating: maxRadius + cell, count: columns * rows)
         bucketColumns = (columns + Self.bucketSpan - 1) / Self.bucketSpan
         bucketRows = (rows + Self.bucketSpan - 1) / Self.bucketSpan
@@ -192,10 +248,10 @@ public final class LoomNavGrid {
     }
 
     @inline(__always)
-    func centerX(_ i: Int) -> Float { originX + (Float(i) + 0.5) * cell }
+    func centerX(_ i: Int) -> Float { originX + (Float(i) + 0.5) * sampleWidthX }
 
     @inline(__always)
-    func centerZ(_ j: Int) -> Float { originZ + (Float(j) + 0.5) * cell }
+    func centerZ(_ j: Int) -> Float { originZ + (Float(j) + 0.5) * sampleWidthZ }
 
     @inline(__always)
     func center(_ c: Int) -> SIMD2<Float> {
@@ -218,13 +274,18 @@ public final class LoomNavGrid {
     }
 
     func cells(minX: Float, maxX: Float, minZ: Float, maxZ: Float) -> LoomNavCellRect {
-        func first(_ v: Float, _ origin: Float, _ count: Int) -> Int {
-            Int(min(max(((v - origin) / cell - 0.5).rounded(.up), 0), Float(count)))
+        func bounds(_ low: Float, _ high: Float, _ origin: Float, _ sampleWidth: Float, _ count: Int) -> (Int, Int) {
+            if sampleWidth < cell {
+                let center = origin + 0.5 * sampleWidth
+                return low <= center && center <= high ? (0, 0) : (1, -1)
+            }
+            let first = Int(min(max(((low - origin) / cell - 0.5).rounded(.up), 0), Float(count)))
+            let last = Int(min(max(((high - origin) / cell - 0.5).rounded(.down), -1), Float(count - 1)))
+            return (first, last)
         }
-        func last(_ v: Float, _ origin: Float, _ count: Int) -> Int {
-            Int(min(max(((v - origin) / cell - 0.5).rounded(.down), -1), Float(count - 1)))
-        }
-        return LoomNavCellRect(i0: first(minX, originX, columns), j0: first(minZ, originZ, rows), i1: last(maxX, originX, columns), j1: last(maxZ, originZ, rows))
+        let (i0, i1) = bounds(minX, maxX, originX, sampleWidthX, columns)
+        let (j0, j1) = bounds(minZ, maxZ, originZ, sampleWidthZ, rows)
+        return LoomNavCellRect(i0: i0, j0: j0, i1: i1, j1: j1)
     }
 
     func cells(_ s: LoomNavShape, pad: Float) -> LoomNavCellRect {
@@ -332,31 +393,38 @@ public final class LoomNavGrid {
         }
     }
 
-    private func recompute(_ rect: LoomNavCellRect) {
-        for j in rect.j0...rect.j1 {
-            let base = j * columns
-            for i in rect.i0...rect.i1 { clearance[base + i] = cap }
-        }
+    private func beginCandidates() {
         if shapeGeneration == UInt32.max {
             for i in shapeStamps.indices { shapeStamps[i] = 0 }
             shapeGeneration = 0
         }
         shapeGeneration += 1
-        let stamp = shapeGeneration
         candidates.removeAll(keepingCapacity: true)
+    }
+
+    private func collectCandidates(in rect: LoomNavCellRect) {
         let span = Self.bucketSpan
         for bj in (rect.j0 / span)...(rect.j1 / span) {
             for bi in (rect.i0 / span)...(rect.i1 / span) {
                 let b = bj * bucketColumns + bi
                 for k in Int(bucketFirst[b])..<Int(bucketFirst[b + 1]) {
                     let item = bucketItems[k]
-                    if shapeStamps[Int(item)] != stamp {
-                        shapeStamps[Int(item)] = stamp
+                    if shapeStamps[Int(item)] != shapeGeneration {
+                        shapeStamps[Int(item)] = shapeGeneration
                         candidates.append(item)
                     }
                 }
             }
         }
+    }
+
+    private func recompute(_ rect: LoomNavCellRect) {
+        for j in rect.j0...rect.j1 {
+            let base = j * columns
+            for i in rect.i0...rect.i1 { clearance[base + i] = cap }
+        }
+        beginCandidates()
+        collectCandidates(in: rect)
         candidates.sort()
         for item in candidates {
             let k = Int(item)
@@ -411,28 +479,57 @@ public final class LoomNavGrid {
 
     func segmentClear(_ a: SIMD2<Float>, _ b: SIMD2<Float>, _ r: Float, _ fa: Float, _ fb: Float, limit: Int = .max) -> Bool {
         if fa < r || fb < r { return false }
-        segments.removeAll(keepingCapacity: true)
-        segments.append(LoomNavSegment(a: a, b: b, fa: fa, fb: fb))
-        while let s = segments.popLast() {
-            let dx = s.b.x - s.a.x, dz = s.b.y - s.a.y
-            let half = (dx * dx + dz * dz).squareRoot() * 0.5
-            if min(s.fa, s.fb) - r >= half || half <= tolerance { continue }
-            if work >= limit { return false }
-            let m = (s.a + s.b) * 0.5
-            let fm = evaluate(m)
-            if fm < r { return false }
-            segments.append(LoomNavSegment(a: m, b: s.b, fa: fm, fb: s.fb))
-            segments.append(LoomNavSegment(a: s.a, b: m, fa: s.fa, fb: fm))
+        if a == b || blocked.isEmpty { return true }
+        let forward = a.x != b.x ? a.x < b.x : a.y < b.y
+        let (first, last) = forward ? (a, b) : (b, a)
+        let start = SIMD2<Double>(first), delta = SIMD2<Double>(last) - start
+        let margin = Double(min(fa, fb)) - Double(r)
+        if 4 * margin * margin >= (delta * delta).sum() { return true }
+        let span = Double(cell) * Double(Self.bucketSpan)
+        let count = max(1, Int((max(abs(delta.x), abs(delta.y)) / span).rounded(.up)))
+        guard count <= limit - work else { return false }
+        work += count
+        beginCandidates()
+        var i = column(first.x), j = row(first.y)
+        for step in 1...count {
+            let p = step == count ? last : SIMD2<Float>(start + delta * (Double(step) / Double(count)))
+            let ni = column(p.x), nj = row(p.y)
+            collectCandidates(in: LoomNavCellRect(i0: min(i, ni), j0: min(j, nj), i1: max(i, ni), j1: max(j, nj)))
+            i = ni
+            j = nj
+        }
+        obstacles.removeAll(keepingCapacity: true)
+        openings.removeAll(keepingCapacity: true)
+        for item in candidates {
+            let k = Int(item)
+            let opening = k >= blocked.count
+            let shape = opening ? open[k - blocked.count] : blocked[k]
+            guard let interval = shape.interval(from: start, delta: delta, radius: Double(r), opening: opening) else { continue }
+            if opening {
+                openings.append(interval)
+            } else {
+                if open.isEmpty { return false }
+                obstacles.append(interval)
+            }
+        }
+        if obstacles.isEmpty { return true }
+        obstacles.sort { $0.lowerBound < $1.lowerBound }
+        openings.sort { $0.lowerBound < $1.lowerBound }
+        var covered = 0.0, next = 0
+        for interval in obstacles {
+            covered = max(covered, interval.lowerBound)
+            while covered < interval.upperBound {
+                guard next < openings.count, openings[next].lowerBound <= covered else { return false }
+                covered = max(covered, openings[next].upperBound)
+                next += 1
+            }
         }
         return true
     }
 
     @inline(__always)
-    func edgeClear(_ c: Int, _ n: Int, _ r: Float, _ step: Float) -> Bool {
-        let fc = clearance[c], fn = clearance[n]
-        if fc < r || fn < r { return false }
-        if min(fc, fn) - r >= step * 0.5 { return true }
-        return segmentClear(center(c), center(n), r, fc, fn)
+    func edgeClear(_ c: Int, _ n: Int, _ r: Float) -> Bool {
+        segmentClear(center(c), center(n), r, clearance[c], clearance[n])
     }
 
     func radius(_ r: Float) -> Float {
@@ -477,8 +574,13 @@ public final class LoomNavGrid {
         return best >= 0 ? best : nil
     }
 
-    func visibleCells(_ p: SIMD2<Float>, _ r: Float) -> [Int] {
+    private func startCell(_ p: SIMD2<Float>, _ r: Float) -> Int? {
         let fp = evaluate(p)
+        if fp < r { return nearestWalkable(p, r) }
+        return visibleCells(p, r, fp).first
+    }
+
+    private func visibleCells(_ p: SIMD2<Float>, _ r: Float, _ fp: Float) -> [Int] {
         guard fp >= r else { return [] }
         let ci = column(p.x), cj = row(p.y)
         var found: [(Float, Int)] = []
@@ -594,7 +696,7 @@ public final class LoomNavGrid {
                 let step = direction < 4 ? cell : diagonal
                 let cost = top.cost + step
                 if openStamps[n] == stamp && cost >= gScore[n] { continue }
-                guard edgeClear(c, n, r, step) else { continue }
+                guard edgeClear(c, n, r) else { continue }
                 openStamps[n] = stamp
                 gScore[n] = cost
                 parent[n] = Int32(c)
@@ -611,8 +713,9 @@ public final class LoomNavGrid {
         lastExpanded = 0
         let r = self.radius(radius)
         let a = clamp(from), b = clamp(to)
-        guard let start = visibleCells(a, r).first ?? nearestWalkable(a, r) else { return nil }
-        let exits = visibleCells(b, r)
+        if segmentClear(a, b, r, evaluate(a), evaluate(b)) { return LoomNavPath(points: a == b ? [a] : [a, b], reached: b == to) }
+        guard let start = startCell(a, r) else { return nil }
+        let exits = visibleCells(b, r, evaluate(b))
         let goals: [Int]
         let aim: Int
         let slack: Float
@@ -675,7 +778,6 @@ public final class LoomNavGrid {
         componentRadius = r
         if components.count != cellCount { components = [Int32](repeating: -1, count: cellCount) }
         for c in 0..<cellCount { components[c] = -1 }
-        let diagonal = cell * Self.diagonalStep
         var queue: [Int32] = []
         var label: Int32 = 0
         let neighbours = Self.neighbours
@@ -692,7 +794,7 @@ public final class LoomNavGrid {
                     let ni = i + neighbours[direction].0, nj = j + neighbours[direction].1
                     guard ni >= 0, ni < columns, nj >= 0, nj < rows else { continue }
                     let n = nj * columns + ni
-                    guard components[n] < 0, edgeClear(c, n, r, direction < 4 ? cell : diagonal) else { continue }
+                    guard components[n] < 0, edgeClear(c, n, r) else { continue }
                     components[n] = label
                     queue.append(Int32(n))
                 }
@@ -707,8 +809,10 @@ public final class LoomNavGrid {
         guard from.x.isFinite, from.y.isFinite, to.x.isFinite, to.y.isFinite else { return false }
         let r = self.radius(radius)
         let a = clamp(from), b = clamp(to)
-        guard let start = visibleCells(a, r).first ?? nearestWalkable(a, r) else { return false }
-        let exits = visibleCells(b, r)
+        guard b == to else { return false }
+        if segmentClear(a, b, r, evaluate(a), evaluate(b)) { return true }
+        guard let start = startCell(a, r) else { return false }
+        let exits = visibleCells(b, r, evaluate(b))
         guard !exits.isEmpty else { return false }
         ensureComponents(r)
         return exits.contains { components[$0] == components[start] }

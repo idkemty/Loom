@@ -93,7 +93,7 @@ public struct LoomFixtureExpression {
     }
 
     public func constant() throws -> Value {
-        try evaluate { name, _ in
+        try Self.evaluate(expression, functions: [], constant: true) { name, _ in
             throw CompileError(message: "expected a constant, got \(name)", line: 0, column: 0)
         }
     }
@@ -112,13 +112,13 @@ public struct LoomFixtureExpression {
         VM.eval(Expr(code: instructions), slots: [], locals: [], env: nil)
     }
 
-    private static func evaluate(_ expression: ExprAST, functions: Set<String>, resolve: (String, [Value]) throws -> Value) throws -> Value {
+    private static func evaluate(_ expression: ExprAST, functions: Set<String>, constant: Bool = false, resolve: (String, [Value]) throws -> Value) throws -> Value {
         func evaluate(_ expression: ExprAST) throws -> Value {
-            try Self.evaluate(expression, functions: functions, resolve: resolve)
+            try Self.evaluate(expression, functions: functions, constant: constant, resolve: resolve)
         }
         switch expression {
         case let .literal(value): return value
-        case let .enumCase(name): return .string(name)
+        case let .enumCase(name, _): return .string(name)
         case let .interpolation(parts): return .string(try parts.map { try evaluate($0).text }.joined())
         case let .list(values): return .list(try values.map(evaluate))
         case let .record(fields):
@@ -141,20 +141,32 @@ public struct LoomFixtureExpression {
             return compute([.push(try evaluate(value)), .unary(op)])
         case let .binary(op, lhs, rhs):
             let left = try evaluate(lhs)
-            if op == .and && !left.isTruthy { return .bool(false) }
-            if op == .or && left.isTruthy { return .bool(true) }
+            if op == .and && !left.isTruthy { return left }
+            if op == .or && left.isTruthy { return left }
             if op == .coalesce && left != .null { return left }
             return compute([.push(left), .push(try evaluate(rhs)), .binary(op)])
         case let .ternary(condition, yes, no):
             return try evaluate(condition).isTruthy ? evaluate(yes) : evaluate(no)
-        case let .ident(name, _), let .binding(name, _):
-            return try resolve("state", [.string(name)])
+        case let .ident(name, l), let .binding(name, l):
+            if constant {
+                throw CompileError(message: "expected a constant, got \(name)", line: l.line, column: l.column)
+            }
+            do {
+                return try resolve("state", [.string(name)])
+            } catch let error as CompileError where error.line == 0 {
+                throw CompileError(message: error.message, line: l.line, column: l.column)
+            }
         case let .call(name, args, l):
-            if !functions.contains(name), Builtin.named(name) == nil, EachOp.named(name) != nil {
+            var readsField = false
+            if args.count == 2, case .literal(.string) = args[1] { readsField = true }
+            if !functions.contains(name), let op = EachOp.named(name), Builtin.named(name) == nil || (readsField && (op == .count || op == .find)) {
                 throw CompileError(message: "\(name) takes a lambda (x => …), which a test expression cannot hold; count matching records with count(where(list, \"field\", value)). \(allowed)", line: l.line, column: l.column)
             }
             let values = try args.map(evaluate)
             if !functions.contains(name), let builtin = Builtin.named(name), values.count <= 255, builtin != .random, builtin != .imageSize {
+                if let message = Codegen.builtinArityProblem(builtin, name: name, count: values.count) {
+                    throw CompileError(message: message, line: l.line, column: l.column)
+                }
                 return compute(values.map(Instr.push) + [.call(builtin, UInt8(values.count))])
             }
             do {
@@ -212,7 +224,8 @@ public struct LoomFixtureExpression {
         case .null: return "nil"
         case let .string(text): return "\"\(text)\""
         case let .list(items): return "[" + items.prefix(8).map(describe).joined(separator: ", ") + (items.count > 8 ? ", … \(items.count) items" : "") + "]"
-        case let .record(fields): return "[" + fields.sorted(by: { $0.key < $1.key }).prefix(8).map { "\($0.key): \(describe($0.value))" }.joined(separator: ", ") + "]"
+        case let .record(fields) where fields.isEmpty: return "[:]"
+        case let .record(fields): return "[" + fields.sorted(by: { $0.key < $1.key }).prefix(8).map { "\($0.key): \(describe($0.value))" }.joined(separator: ", ") + (fields.count > 8 ? ", … \(fields.count) fields" : "") + "]"
         default: return value.text
         }
     }
@@ -245,12 +258,13 @@ public struct LoomFixtureExpression {
         }
         switch expression {
         case let .literal(value): return describe(value)
-        case let .enumCase(name): return "." + name
+        case let .enumCase(name, _): return "." + name
         case let .interpolation(parts): return "\"" + parts.map { part -> String in
             if case let .literal(.string(text)) = part { return text }
             return "\\(" + source(part) + ")"
         }.joined() + "\""
         case let .list(values): return "[" + values.map(source).joined(separator: ", ") + "]"
+        case let .record(fields) where fields.isEmpty: return "[:]"
         case let .record(fields): return "[" + fields.map { "\"\($0.0)\": " + source($0.1) }.joined(separator: ", ") + "]"
         case let .unary(op, value): return (op == .not ? "!" : "-") + nested(value)
         case let .binary(op, lhs, rhs): return nested(lhs) + " " + symbol(op) + " " + nested(rhs)
@@ -259,7 +273,7 @@ public struct LoomFixtureExpression {
         case let .index(base, index): return nested(base) + "[" + source(index) + "]"
         case let .ident(name, _): return name
         case let .binding(name, _): return "$" + name
-        case let .call(name, args, _): return name + "(" + args.map(source).joined(separator: ", ") + ")"
+        case let .call(name, args, _): return String(name.drop { $0 == "$" }) + "(" + args.map(source).joined(separator: ", ") + ")"
         default: return "…"
         }
     }
@@ -272,9 +286,15 @@ public enum LoomSourceIndex {
     }
 
     static func scan(_ tokens: [Token]) -> (strings: [(key: String, line: Int)], imports: [String]) {
-        var strings: [(String, Int)] = []
+        var strings: [(key: String, line: Int)] = []
         var imports: [String] = []
         for i in tokens.indices {
+            if case let .string(value) = tokens[i].kind {
+                for (part, start) in zip(value.split(separator: "\u{1}", omittingEmptySubsequences: false).dropFirst(), tokens[i].interpolations) {
+                    var lexer = Lexer(part.prefix { $0 != "\u{2}" }, line: start.line)
+                    if let inner = try? lexer.tokens() { strings += scan(inner).strings }
+                }
+            }
             guard case let .ident(name) = tokens[i].kind else { continue }
             switch name {
             case "import":

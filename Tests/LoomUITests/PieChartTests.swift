@@ -68,12 +68,12 @@ final class PieChartTests: XCTestCase {
         let chart = try XCTUnwrap(l.sublayers?.first)
         let sections = try XCTUnwrap(chart.sublayers as? [PieChartLayer.Section])
         let now = l.convertTime(CACurrentMediaTime(), from: nil)
-        XCTAssertEqual(sections[1].key?.radius, 91)
+        XCTAssertEqual(sections[1].state.outline?.sector.radius, 91)
         l.tick(at: now + 8.0 / 120)
-        XCTAssertEqual(sections[0].key?.radius, 91)
-        XCTAssertEqual(sections[1].key?.radius ?? 0, 91 - 5 * 0.064 * 8, accuracy: 0.0001)
+        XCTAssertEqual(sections[0].state.outline?.sector.radius, 91)
+        XCTAssertEqual(sections[1].state.outline?.sector.radius ?? 0, 91 - 5 * 0.064 * 8, accuracy: 0.0001)
         l.tick(at: now + 1)
-        XCTAssertEqual(sections[1].key?.radius ?? 0, 86, accuracy: 0.0001)
+        XCTAssertEqual(sections[1].state.outline?.sector.radius ?? 0, 86, accuracy: 0.0001)
         XCTAssertFalse(l.isTicking)
         XCTAssertTrue((sections[1].shape.animationKeys() ?? []).isEmpty)
         let rest = PieChartLayer.HoverState(selection: ["1": 1], radius: ["2": 1, "3": 1, "4": 1])
@@ -81,6 +81,43 @@ final class PieChartTests: XCTestCase {
         l.hover(nil)
         XCTAssertNil(l.hovered)
         XCTAssertEqual(l.simulateHover(from: rest).count, 32)
+    }
+
+    func testLabelsShowExactWholePercentages() throws {
+        let v = try view()
+        let l = try layer(v)
+        v.runtime.set("items", .list([.record(["id": .int(1), "count": .int(29), "color": .string("#3478F6")]), .record(["id": .int(2), "count": .int(71), "color": .string("#FF9500")])]))
+        v.updateNow()
+        let chart = try XCTUnwrap(l.sublayers?.first)
+        let sections = try XCTUnwrap(chart.sublayers as? [PieChartLayer.Section])
+        XCTAssertEqual(sections.compactMap { $0.state.label?.text }, ["29%", "71%"])
+    }
+
+    func testHugeCountsDoNotOverflowTheTotal() throws {
+        let v = try view()
+        let l = try layer(v)
+        v.runtime.set("items", .list([.record(["id": .int(1), "count": .double(1e19), "color": .string("#3478F6")]), .record(["id": .int(2), "count": .double(1e19), "color": .string("#FF9500")])]))
+        v.updateNow()
+        let chart = try XCTUnwrap(l.sublayers?.first)
+        let sections = try XCTUnwrap(chart.sublayers as? [PieChartLayer.Section])
+        XCTAssertEqual(sections.compactMap { $0.state.label?.text }, ["50%", "50%"])
+        XCTAssertEqual(l.item(at: CGPoint(x: 80, y: 100))?.id, "1")
+        l.hover(CGPoint(x: 220, y: 100))
+        XCTAssertEqual(l.hovered, "2")
+    }
+
+    func testCountUpSurvivesHugeAndNegativeCounts() throws {
+        PieChartLayer.reduceMotion = { false }
+        let v = try view("""
+        state items = [["id": 1, "count": -10000000000000000000.0, "color": "#3478F6"], ["id": 2, "count": 10000000000000000000.0, "color": "#FF9500"], ["id": 3, "count": 10000000000000000000.0, "color": "#34C759"]]
+        ZStack { PieChart(items, text: "1 KB").frame(width: 300, height: 200).id("c") }
+        """)
+        let l = try layer(v)
+        v.runtime.set("items", .list([.record(["id": .int(1), "count": .double(1e19), "color": .string("#3478F6")])]))
+        v.updateNow()
+        l.tick(at: l.convertTime(CACurrentMediaTime(), from: nil) + 10)
+        XCTAssertFalse(l.isCounting)
+        XCTAssertEqual(l.model.items.map { $0.count }, [9_200_000_000_000_000_000])
     }
 
     func testClickReportsTheItemUnderThePointer() throws {
@@ -114,10 +151,38 @@ final class PieChartTests: XCTestCase {
         l.tick(at: now + 10)
         XCTAssertFalse(l.isCounting)
         XCTAssertFalse(l.isTicking)
-        v.runtime.set("items", .list([.record(["id": .int(1), "count": .int(10), "color": .string("#3478F6")]), .record(["id": .int(2), "count": .int(30), "color": .string("#FF9500")])]))
+        v.runtime.set("items", .list([
+            .record(["id": .int(1), "count": .int(10), "color": .string("#3478F6"), "badge": .list([.record(["text": .string("First")])])]),
+            .record(["id": .int(2), "count": .int(30), "color": .string("#FF9500"), "badge": .list([.record(["text": .string("Second")])])])
+        ]))
         v.updateNow()
         XCTAssertEqual(l.counting["1"]?.value, 59)
         XCTAssertNil(l.counting["2"])
+        let left = CGPoint(x: 80, y: 100)
+        XCTAssertEqual(l.click(at: left), "1")
+        let start = try XCTUnwrap(l.tooltipOrigin("1"))
+        XCTAssertLessThan(start.x, 100)
+        l.hover(left)
+        XCTAssertEqual(l.hovered, "1")
+        XCTAssertEqual(l.tooltip?.position, start)
+        l.tick(at: now + 20)
+        XCTAssertEqual(l.hovered, "2")
+        XCTAssertEqual(l.tooltip?.position, try XCTUnwrap(l.tooltipOrigin("2")))
+        XCTAssertEqual(l.click(at: left), "2")
+        XCTAssertGreaterThan(try XCTUnwrap(l.tooltipOrigin("1")).x, start.x)
+    }
+
+    func testStationaryPointerFollowsTheVisibleSliceWithReducedMotion() throws {
+        let v = try view()
+        let l = try layer(v)
+        l.hover(CGPoint(x: 80, y: 100))
+        XCTAssertEqual(l.hovered, "1")
+        v.runtime.set("items", .list([
+            .record(["id": .int(1), "count": .int(10), "color": .string("#3478F6")]),
+            .record(["id": .int(2), "count": .int(30), "color": .string("#FF9500")])
+        ]))
+        v.updateNow()
+        XCTAssertEqual(l.hovered, "2")
     }
 
     func testTooltipShowsTheHoveredBadgeAndFades() throws {

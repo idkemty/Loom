@@ -44,6 +44,81 @@ final class LanguageFeaturesTests: XCTestCase {
         }
     }
 
+    func testLogicalOperatorsKeepTheTypeOfTheirOperands() throws {
+        let document = try compile("""
+        type User { nick: string?, name: string }
+        state user: User = ["nick": "", "name": "Ada"]
+        state retries: int = 0
+        func label(user: User) -> string = user.nick || user.name || "Anonymous"
+        func shown(user: User) -> string = user.name && "Hi, " + user.name
+        func attempts(n: int) -> int = n || 3
+        func ready(n: int, user: User) -> bool = n > 1 && user.name != "" || n == 0
+        VStack {
+            Text(label(user))
+            Text(shown(user))
+            Text(str(attempts(retries)))
+            Text(str(ready(retries, user)))
+        }
+        """)
+        XCTAssertEqual(text(LoomRuntime(document: document)), ["Ada", "Hi, Ada", "3", "true"])
+        for source in [
+            "func size(a: string, b: string) -> int = a || b\nText(str(size(\"a\", \"b\")))",
+            "func size(a: bool, b: bool) -> int = a && b\nText(str(size(true, false)))",
+            "func flag(a: int, b: int) -> bool = a || b\nText(str(flag(1, 2)))"
+        ] {
+            XCTAssertThrowsError(try LoomCompiler.compile(source), source)
+        }
+    }
+
+    func testGenericFunctionsAcceptListLiteralsOfMixedTypes() throws {
+        let document = try compile("""
+        func ends<T>(items: [T]) -> [T] = [items[0], last(items)]
+        func total<T>(groups: [[T]]) -> int = sum(groups, group => count(group))
+        func names<T>(values: [string: T]) -> [string] = keys(values)
+        VStack {
+            Text(join(ends([1, 2, 2.5]), " to "))
+            Text(join(ends(["none", 3]), " to "))
+            Text(str(total([[1, 2.5], ["a"]])))
+            Text(join(names(["a": 1, "b": "two"]), " "))
+        }
+        """)
+        XCTAssertEqual(text(LoomRuntime(document: document)), ["1 to 2.5", "none to 3", "3", "a b"])
+        XCTAssertThrowsError(try LoomCompiler.compile("""
+        func add<T>(items: [T], item: T) -> [T] = items + [item]
+        Text(join(add([1, "two"], 3), " "))
+        """))
+    }
+
+    func testDocumentFunctionsDoNotTakeTheTypeOfTheBuiltinTheyReplace() throws {
+        let document = try compile("""
+        func format(n) = n * 2
+        func parseInt(text) = text + "!"
+        func unique(list) = count(list)
+        func twice(n: int) -> int = format(n)
+        func loud(text: string) -> string = parseInt(text)
+        func size(list: [string]) -> int = unique(list)
+        VStack {
+            Text(str(twice(2)))
+            Text(loud("hey"))
+            Text(str(size(["a", "a"])))
+        }
+        """)
+        XCTAssertEqual(text(LoomRuntime(document: document)), ["4", "hey!", "2"])
+        XCTAssertThrowsError(try LoomCompiler.compile("func twice(n: string) -> int = format(n)\nText(str(twice(\"a\")))"))
+    }
+
+    func testAnOwnMergeRecordFunctionIsNotCheckedAsASpread() throws {
+        let runtime = LoomRuntime(document: try compile("""
+        type User { name: string }
+        state user: User = ["name": "Ann"]
+        func mergeRecord(users, options) = users[options.index]
+        on pick() { user = mergeRecord([["name": "Bo"], ["name": "Cy"]], ["index": 1]) }
+        Text("")
+        """))
+        XCTAssertTrue(runtime.handle("pick"))
+        XCTAssertEqual(runtime.value(of: "user"), .record(["name": .string("Cy")]))
+    }
+
     func testNamedSlotsUseTheirLexicalScopeAndDefaults() throws {
         let document = try compile("""
         state number = 4
@@ -93,6 +168,18 @@ final class LanguageFeaturesTests: XCTestCase {
         }
     }
 
+    func testCountAndFirstReadTheFieldNamedByAString() throws {
+        let document = try compile(#"""
+        state rows = [["done": false, "name": "Ada"], ["done": true, "name": "Bo"]]
+        VStack {
+            Text(str(count(rows, "done")))
+            Text(first(rows, "done").name)
+            Text(str(rows.count("done")))
+        }
+        """#)
+        XCTAssertEqual(text(LoomRuntime(document: document)), ["1", "Bo", "1"])
+    }
+
     func testSortByFieldKeepsTiesStableAndUsesTheRequestedField() throws {
         let document = try compile("""
         state result = []
@@ -117,6 +204,31 @@ final class LanguageFeaturesTests: XCTestCase {
         for field in ["upper", "lower"] {
             XCTAssertTrue(runtime.handle("sortRows", [.list(names), .string(field)]))
             XCTAssertEqual(runtime.value(of: "result"), .list([names[1], names[2], names[3], names[0], names[4]]))
+        }
+    }
+
+    func testSortPlacesNilKeysLastInSourceOrder() throws {
+        let runtime = LoomRuntime(document: try compile("""
+        state result = []
+        on sortValues(values) { result = sort(values) }
+        on sortField(rows) { result = sort(rows, "rank") }
+        on sortLambda(rows) { result = sortBy(rows, r => r.rank) }
+        Text("")
+        """))
+        XCTAssertTrue(runtime.handle("sortValues", [.list([3, .null, 1])]))
+        XCTAssertEqual(runtime.value(of: "result"), .list([1, 3, .null]))
+
+        let rows: [Value] = [
+            .record(["rank": 30]),
+            .record(["rank": 10]),
+            .record(["name": "A"]),
+            .record(["rank": 20]),
+            .record(["name": "B"]),
+            .record(["rank": 5])
+        ]
+        for action in ["sortField", "sortLambda"] {
+            XCTAssertTrue(runtime.handle(action, [.list(rows)]))
+            XCTAssertEqual(runtime.value(of: "result"), .list([rows[5], rows[1], rows[3], rows[0], rows[2], rows[4]]), action)
         }
     }
 
@@ -169,6 +281,40 @@ final class LanguageFeaturesTests: XCTestCase {
         }
     }
 
+    func testComponentDefaultLambdasKeepTheLocalsOfTheLoopAroundTheCall() throws {
+        let document = try compile("""
+        enum Badge { number(int), none }
+        state rows = [["id": "a", "max": 3], ["id": "b", "max": 1]]
+        component Row(row, badge: Badge = Badge.none,
+                      below = filter([0, 1, 2, 3], x => x < row.max),
+                      label = match(badge, Badge.number, n => "\\(row.id)\\(n)", row.id)) {
+            Text(join(below, ","))
+            Text(label)
+        }
+        VStack {
+            for row, index in rows key row.id { Row(row: row, badge: Badge.number(index)) }
+        }
+        """)
+        let runtime = LoomRuntime(document: document)
+        _ = runtime.flush()
+        XCTAssertEqual(text(runtime), ["0,1,2", "a0", "0", "b1"])
+        runtime.set("rows", .list([.record(["id": .string("c"), "max": .int(2)])]))
+        _ = runtime.flush()
+        XCTAssertEqual(text(runtime), ["0,1", "c0"])
+    }
+
+    func testALetClosurePassedThroughAComponentParameterCanBeCalled() throws {
+        let document = try compile(#"""
+        state total = 2
+        component Tag(value, caption) { Text(caption(value)) }
+        VStack {
+            let label = n => "#" + str(n)
+            Tag(value: total, caption: label)
+        }
+        """#)
+        XCTAssertEqual(text(LoomRuntime(document: document)), ["#2"])
+    }
+
     func testTypedRecordsAndEnumCases() throws {
         let document = try compile("""
         type Message { id: string, text: string, date: int? }
@@ -196,11 +342,63 @@ final class LanguageFeaturesTests: XCTestCase {
         VStack { Text(tab == .unread ? "yes" : "no"); Text(.all != tab ? "yes" : "no") }
         """)
         XCTAssertEqual(text(LoomRuntime(document: document)), ["yes", "yes"])
-        for comparison in ["tab == .missing", ".missing != tab"] {
+        for (comparison, line, column) in [
+            ("tab == .missing", 3, 13),
+            (".missing != tab", 3, 6),
+            ("tab ==\n  .missing", 4, 3),
+            (".missing !=\n  tab", 3, 6),
+        ] {
             XCTAssertThrowsError(try compile("\(declarations)\nText(\(comparison))")) { error in
-                XCTAssertTrue(String(describing: error).contains("unknown case missing on Tab"))
+                let diagnostic = error as? CompileError
+                XCTAssertEqual(diagnostic?.message, "unknown case missing on Tab", comparison)
+                XCTAssertEqual(diagnostic?.line, line, comparison)
+                XCTAssertEqual(diagnostic?.column, column, comparison)
             }
         }
+    }
+
+    func testFunctionsThatTakeAClosureKeepTheirParameterTypes() throws {
+        let document = try compile("""
+        type User { name: string, age: int? }
+        enum Tab { all, unread }
+        func title(user: User) = user.name
+        func label(tab: Tab) = tab == .unread ? "Unread" : "All"
+        func badge(user: User, tab: Tab, format: fn) = format(title(user) + ": " + label(tab))
+        func apply(value: any, format: fn) = format(value)
+        state owner: User = ["name": "Bo"]
+        func pick<T>(items: [T], tab: Tab, format: fn) = format(items[0]) + label(tab)
+        VStack {
+            Text(badge(["name": "Ann"], .unread, x => "[" + x + "]"))
+            Text(pick(["a"], .all, x => x + " "))
+            Text(apply(owner, u => title(u)))
+        }
+        """)
+        XCTAssertEqual(text(LoomRuntime(document: document)), ["[Ann: Unread]", "a All", "Bo"])
+        XCTAssertThrowsError(try compile("""
+        enum Tab { all, unread }
+        func badge(tab: Tab, format: fn) = format(tab == .missing)
+        Text(badge(.all, x => str(x)))
+        """)) { XCTAssertEqual(($0 as? CompileError)?.message, "unknown case missing on Tab") }
+    }
+
+    func testFunctionsThatTakeAClosureKeepTheirLetBindings() throws {
+        let document = try compile("""
+        state name = "Hi"
+        state shown = "state"
+        func decorate(label: string, format: fn) {
+            let shown: string = label + "!"
+            return format(shown)
+        }
+        VStack {
+            Text(decorate(name, x => "[" + x + "]"))
+            Text(decorate("Bye", x => x + x))
+        }
+        """)
+        let runtime = LoomRuntime(document: document)
+        XCTAssertEqual(text(runtime), ["[Hi!]", "Bye!Bye!"])
+        runtime.set("name", .string("Hello"))
+        _ = runtime.flush()
+        XCTAssertEqual(text(runtime), ["[Hello!]", "Bye!Bye!"])
     }
 
     func testStandardLibraryValuesAndRegexBounds() throws {
@@ -222,6 +420,40 @@ final class LanguageFeaturesTests: XCTestCase {
         XCTAssertEqual(runtime.value(of: "regex"), .bool(true))
         XCTAssertEqual(runtime.value(of: "bounded"), .bool(false))
         XCTAssertEqual(runtime.value(of: "rejected"), .null)
+    }
+
+    func testGroupByFailureStaysAValueForFallbacks() throws {
+        let document = try compile("""
+        state rows = [["section": "a"], ["title": "y"]]
+        state groups = nil
+        state text = ""
+        on run {
+            groups = groupBy(rows, r => r.section) ?? ["other": rows]
+            text = "Sections: " + count(groupBy(rows, r => r.section))
+        }
+        Text("")
+        """)
+        let runtime = LoomRuntime(document: document)
+        _ = runtime.handle("run")
+        XCTAssertEqual(VM.field(runtime.value(of: "groups") ?? .null, "other"), .list(runtime.value(of: "rows")?.asList ?? []))
+        XCTAssertEqual(runtime.value(of: "text"), .string("Sections: 0"))
+    }
+
+    func testSumWithAFieldNameReadsTheEntriesOfARecord() throws {
+        let document = try compile("""
+        state votes = ["yes": 3, "no": 5, "blank": 0.5]
+        state empty = [:]
+        VStack {
+            Text(str(sum(votes, "value")))
+            Text(str(votes.sum("value") - sum(votes, e => e.value)))
+            Text(str(sum(empty, "value")) + str(sum(nil, "value")) + str(sum([["value": 2], ["value": 3]], "value")))
+        }
+        """)
+        let runtime = LoomRuntime(document: document)
+        XCTAssertEqual(text(runtime), ["8.5", "0", "005"])
+        runtime.set("votes", ["yes": 4])
+        _ = runtime.flush()
+        XCTAssertEqual(text(runtime), ["4", "0", "005"])
     }
 
     func testRecordLambdasKeepKeyOrderAndEntryValues() throws {
@@ -348,6 +580,144 @@ final class LanguageFeaturesTests: XCTestCase {
         XCTAssertEqual(text(LoomRuntime(document: try Document(data: document.encoded()))), ["Module: Shared", "Shared", "Module: Screen"])
     }
 
+    func testModuleFuncsMadeOfOnePureCallAreLinked() throws {
+        let modules = [
+            "./base.loom": "func shout(value) { upper(value) }",
+            "./size.loom": """
+            import format
+            func size(value) { format.bytes(value) }
+            """,
+            "./parts.loom": """
+            import "./base.loom"
+            func heading(value) { shout(value) }
+            component Tile { Text(heading("component")) }
+            """,
+        ]
+        let document = try LoomCompiler.compile("""
+        import parts from "./parts.loom"
+        import "./size.loom"
+        func total(value) { size(value) }
+        VStack { parts.Tile(); Text(parts.heading("direct")); Text(total(1536)) }
+        """, modules: { path, _ in
+            LoomModuleSource(id: path, text: try XCTUnwrap(modules[path]))
+        })
+        XCTAssertEqual(text(LoomRuntime(document: document, libraries: .standard)), ["COMPONENT", "DIRECT", "1.5 KB"])
+        XCTAssertThrowsError(try LoomCompiler.compile("""
+        import actions from "./actions.loom"
+        Text(actions.save("entry"))
+        """, modules: { path, _ in
+            LoomModuleSource(id: path, text: "func save(value) { store(value) }")
+        })) { error in
+            XCTAssertTrue(String(describing: error).contains("actions.save is not a function actions exports"), "\(error)")
+        }
+    }
+
+    func testLetsBeforeOneActionCallMakeAnActionFunction() throws {
+        let document = try compile(#"""
+        import format
+        import scroll
+        enum Edit { none, append(string) }
+        state items = ["a", "b"]
+        state open = false
+        state job = "4"
+        state sizes = []
+        func add(title) {
+            let item = trim(title)
+            items.append(item)
+        }
+        func addTwice(title) {
+            let doubled = title + title
+            add(doubled)
+        }
+        func addOnce(title) { addTwice(title) }
+        func drop(title) {
+            let index = indexOf(items, title)
+            items.remove(at: index)
+        }
+        func flip(count) {
+            let times = count
+            open.toggle()
+        }
+        func stop(id) {
+            let row = "row-\(id)"
+            job.cancel()
+        }
+        func jump(id) {
+            let row = "row-\(id)"
+            scroll.to(row)
+        }
+        func report(kilobytes) {
+            let bytes = kilobytes * 1024
+            emit("measured", bytes)
+        }
+        on measured(bytes) { sizes = [shown(bytes)] }
+        func shown(bytes) {
+            let whole = round(bytes)
+            format.bytes(whole)
+        }
+        func caption(bytes) {
+            let size = shown(bytes)
+            bracketed(size)
+        }
+        func bracketed(text) = "[" + text + "]"
+        func edit(title) {
+            let item = trim(title)
+            Edit.append(item)
+        }
+        on go() { add(" c "); addOnce("d"); drop("a"); flip(1); stop(1); jump(1); report(2) }
+        VStack { Text(caption(1536)); Text(match(edit(" x "), Edit.append, title => title, "none")) }
+        """#)
+        let runtime = LoomRuntime(document: document, libraries: .standard)
+        XCTAssertEqual(text(runtime), ["[1.5 KB]", "x"])
+        XCTAssertTrue(runtime.handle("go"))
+        XCTAssertEqual(runtime.value(of: "items"), .list(["b", "c", "dd"]))
+        XCTAssertEqual(runtime.value(of: "open"), .bool(true))
+        XCTAssertEqual(runtime.value(of: "sizes"), .list(["2 KB"]))
+    }
+
+    func testActionFunctionArgumentsAreTypeChecked() throws {
+        func source(body: String = "title = item.title", argument: String = #"["title": "Two"]"#) -> String {
+            """
+            type Item { title: string }
+            state title = ""
+            func open(item: Item) { \(body) }
+            async func load(item: Item) { \(body) }
+            on go() { open(["title": "One"]); await load(\(argument)) }
+            Text(title)
+            """
+        }
+        let runtime = LoomRuntime(document: try compile(source()))
+        XCTAssertTrue(runtime.handle("go"))
+        XCTAssertEqual(runtime.value(of: "title"), .string("Two"))
+        for (invalid, message) in [
+            (source(argument: #"["name": "Two"]"#), "unknown field name on Item"),
+            (source(argument: "2"), "expected Item, got int"),
+            (source(body: "title = item.name"), "unknown field name on Item"),
+            (source().replacingOccurrences(of: "open(item: Item)", with: "open(item: Itme)"), "unknown type Itme"),
+        ] {
+            XCTAssertThrowsError(try compile(invalid), invalid) { error in
+                XCTAssertEqual((error as? CompileError)?.message, message)
+            }
+        }
+    }
+
+    func testTypedModuleConstantsAreTypeChecked() throws {
+        for (module, message) in [
+            ("let limit: int = \"ten\"", "expected int, got string"),
+            ("type Item { title: string }\nlet limit: Item = [\"name\": \"One\"]", "unknown field name on"),
+            ("let limit: Itme = 1", "unknown type Itme"),
+        ] {
+            XCTAssertThrowsError(try LoomCompiler.compile("""
+            import parts from "./parts.loom"
+            Text(str(parts.limit))
+            """, modules: { path, _ in
+                LoomModuleSource(id: path, text: module)
+            }), module) { error in
+                XCTAssertTrue(String(describing: error).contains(message), "\(error)")
+            }
+        }
+    }
+
     func testModuleCyclesAndConflictingExportsAreDiagnosed() throws {
         XCTAssertThrowsError(try LoomCompiler.compile("""
         import "./a.loom"
@@ -365,6 +735,22 @@ final class LanguageFeaturesTests: XCTestCase {
             LoomModuleSource(id: path, text: "let same = 1")
         })) { error in
             XCTAssertTrue(String(describing: error).contains("duplicate imported declaration same"), String(describing: error))
+        }
+    }
+
+    func testARepeatedImportNameIsReportedWhereItIsWritten() {
+        XCTAssertThrowsError(try LoomCompiler.compile("""
+        import kit from "./a.loom"
+        import kit
+
+        Text("entry")
+        """, modules: { path, _ in
+            LoomModuleSource(id: path, text: "let size = 1")
+        })) { error in
+            let failure = error as? CompileError
+            XCTAssertEqual(failure?.message, "duplicate import name kit")
+            XCTAssertEqual(failure?.line, 2)
+            XCTAssertEqual(failure?.column, 8)
         }
     }
 
@@ -428,6 +814,18 @@ final class LanguageFeaturesTests: XCTestCase {
         }
     }
 
+    func testRecordSpreadInBracesIsAnArgument() throws {
+        let declarations = """
+        state base = ["title": "Old", "note": "kept"]
+        component Row(item) { Text(item.title + " " + item.note) }
+
+        """
+        for call in ["Row(item: { ...base, title: \"New\" })", "Row({ ...base, title: \"New\" })", "Row(item: [...base, \"title\": \"New\"])"] {
+            let runtime = LoomRuntime(document: try compile(declarations + call))
+            XCTAssertEqual(runtime.root.style.text, "New kept", call)
+        }
+    }
+
     func testRecordSpreadReplacesExistingFieldsAndPreservesShapeRules() throws {
         let document = try compile("""
         state output = ["done": false]
@@ -453,6 +851,37 @@ final class LanguageFeaturesTests: XCTestCase {
         XCTAssertEqual(runtime.value(of: "output"), .null)
     }
 
+    func testListsAndDictionariesOfValuesPassAsOptionalOnes() throws {
+        let document = try compile("""
+        type Row { name: string, note: string? }
+        state tags: [string] = ["a", "b"]
+        state sizes: [string: int] = ["x": 1]
+        state rows: [Row] = [["name": "Ann"]]
+        func shown(notes: [string?]) -> string = join(map(notes, n => n ?? "-"), ",")
+        func total(sizes: [string: int?]) -> number = sum(sizes, e => e.value ?? 0)
+        func names(rows: [Row]) -> [string?] = map(rows, r => r.name)
+        VStack {
+            let blanks = [nil, nil]
+            Text(shown(tags))
+            Text(shown(splitWhitespace("c d")))
+            Text(shown(blanks))
+            Text(shown(names(rows)))
+            Text(str(total(sizes)))
+        }
+        """)
+        XCTAssertEqual(text(LoomRuntime(document: document)), ["a,b", "c,d", "-,-", "Ann", "1"])
+        XCTAssertThrowsError(try compile("""
+        state notes: [string?] = ["a", nil]
+        func shown(notes: [string]) = join(notes, ",")
+        Text(shown(notes))
+        """)) { XCTAssertEqual(($0 as? CompileError)?.message, "expected [string], got [string?]") }
+        XCTAssertThrowsError(try compile("""
+        state sizes: [int] = [1]
+        func shown(notes: [string?]) = join(notes, ",")
+        Text(shown(sizes))
+        """)) { XCTAssertEqual(($0 as? CompileError)?.message, "expected [string?], got [int]") }
+    }
+
     func testTypedAssignmentsAndLambdaFields() throws {
         let header = """
         type Message { text: string, date: int? }
@@ -472,6 +901,124 @@ final class LanguageFeaturesTests: XCTestCase {
             XCTAssertThrowsError(try compile(header + "\n" + source)) { error in
                 XCTAssertTrue(String(describing: error).contains(diagnostic), String(describing: error))
             }
+        }
+    }
+
+    func testRecordsInUnannotatedLocalsFitDeclaredTypes() throws {
+        let runtime = LoomRuntime(document: try compile("""
+        type Message { id: string, text: string, date: int? }
+        state messages: [Message] = [["id": "1", "text": "Hello"]]
+        state drafts: [string: Message] = [:]
+        component Row(message: Message) { Text(message.text) }
+        component Card(item) { Row(message: item) }
+        func sample(text) -> Message {
+            let message = ["id": "0", "text": text]
+            return message
+        }
+        func store(message: Message) { messages.append(message) }
+        on add(text) {
+            let message = ["id": "2", "text": text]
+            messages.append(message)
+        }
+        on addAll(texts) {
+            for text in texts {
+                let message = ["id": str(count(messages) + 1), "text": text]
+                store(message)
+            }
+        }
+        on replace(text) {
+            let edited = [["id": "1", "text": text]]
+            messages = edited
+        }
+        on save(text) {
+            var draft = ["id": "9"]
+            draft = [...draft, "text": text]
+            let entry = ["reply": draft]
+            drafts = entry
+        }
+        VStack {
+            let total = ["id": "0", "text": "\\(count(messages)) in total"]
+            Row(message: total)
+            Card(item: ["id": "0", "text": "Forwarded"])
+            for item in [["id": "0", "text": "Listed"]] key item.id { Row(message: item) }
+            Text(sample("Sample").text)
+            for message in messages key message.id { Row(message: message) }
+        }
+        """))
+        let fixed = ["Forwarded", "Listed", "Sample"]
+        XCTAssertEqual(text(runtime), ["1 in total"] + fixed + ["Hello"])
+        for (event, argument, expected) in [
+            ("add", "New", ["2 in total"] + fixed + ["Hello", "New"]),
+            ("addAll", ["Third", "Fourth"], ["4 in total"] + fixed + ["Hello", "New", "Third", "Fourth"]),
+            ("replace", "Edited", ["1 in total"] + fixed + ["Edited"]),
+        ] as [(String, Value, [String])] {
+            XCTAssertTrue(runtime.handle(event, [argument]))
+            _ = runtime.flush()
+            XCTAssertEqual(text(runtime), expected, event)
+        }
+        XCTAssertTrue(runtime.handle("save", ["Later"]))
+        XCTAssertEqual(runtime.value(of: "drafts"), ["reply": ["id": "9", "text": "Later"]])
+    }
+
+    func testRecordAndDeclaredRecordTypesFitEachOther() throws {
+        let header = """
+        type Message { id: string, text: string }
+        type Day { year: int, month: int, day: int }
+        enum Tab { all, unread }
+        state message: Message = ["id": "1", "text": "Hello"]
+        state latest: Message? = nil
+        state votes: [string: int] = ["up": 3, "down": 1]
+        state names: [int: string] = [:]
+        state tab: Tab = .all
+        state details: record = [:]
+        func fields(item: record) -> string = join(keys(item), ",")
+        func framed(message: Message, format: fn) = format(message.typo)
+
+        """
+        let runtime = LoomRuntime(document: try compile(header + """
+        on inspect() { details = message }
+        VStack {
+            let day: Day? = dateParts(0, "UTC")
+            Text(str(day?.year))
+            Text(fields(votes))
+            Text(fields(details))
+        }
+        """))
+        XCTAssertEqual(text(runtime), ["1970", "down,up", ""])
+        XCTAssertTrue(runtime.handle("inspect"))
+        _ = runtime.flush()
+        XCTAssertEqual(text(runtime), ["1970", "down,up", "id,text"])
+        for (statement, diagnostic) in [
+            ("message = [\"id\": \"2\"]", "missing field text on Message"),
+            ("message = [\"id\": \"2\", \"typo\": text]", "unknown field typo on Message"),
+            ("message.text = edited", "expected string, got record"),
+            ("names = edited", "expected [int: string], got record"),
+            ("tab = edited", "expected Tab, got record"),
+            ("details = tab", "expected record, got Tab"),
+            ("details = latest", "expected record, got Message?"),
+            ("message.text = framed(edited, title => title)", "unknown field typo on Message"),
+        ] {
+            let source = header + "on edit(text) {\n    let edited = [\"id\": \"2\", \"text\": text]\n    \(statement)\n}\nText(\"\")"
+            XCTAssertThrowsError(try compile(source), statement) { error in
+                XCTAssertEqual((error as? CompileError)?.message, diagnostic, statement)
+            }
+        }
+    }
+
+    func testAnUnannotatedLocalFitsATypeImportedFromAModule() throws {
+        let module = """
+        type Note { text: string }
+        component NoteRow(note: Note) { Text(note.text) }
+        """
+        for (declaration, row) in [("import ui from \"./ui.loom\"", "ui.NoteRow"), ("import \"./ui.loom\"", "NoteRow")] {
+            let document = try LoomCompiler.compile("""
+            \(declaration)
+            VStack {
+                let draft = ["text": "Draft"]
+                \(row)(note: draft)
+            }
+            """, modules: { path, _ in LoomModuleSource(id: path, text: module) })
+            XCTAssertEqual(text(LoomRuntime(document: document)), ["Draft"], declaration)
         }
     }
 
@@ -524,6 +1071,20 @@ final class LanguageFeaturesTests: XCTestCase {
         XCTAssertEqual(module?.items.last?.insertTemplate, "parts.title")
     }
 
+    func testCompletionOffersEnumCasesAfterAnAssignment() {
+        let source = "enum Mode { idle, busy }\nstate mode: Mode = .idle\nButton(\"Go\") { mode = . }"
+        let cursor = (source as NSString).range(of: ". }").location + 1
+        let items = LoomCompletion.complete(source, cursor: cursor, data: LoomCompletionData()).items
+        XCTAssertEqual(items.map(\.label), ["idle", "busy"])
+    }
+
+    func testCompletionOffersRecordFieldsAfterOptionalChaining() {
+        let source = "type Item { title: string }\nstate item: Item = [\"title\": \"a\"]\nText(item?.)"
+        let cursor = (source as NSString).range(of: "?.").location + 2
+        let items = LoomCompletion.complete(source, cursor: cursor, data: LoomCompletionData()).items
+        XCTAssertEqual(items.map(\.label), ["title"])
+    }
+
     func testFormattingEncodingAndExtremeInputsAreBounded() throws {
         let document = try compile("""
         state words = split("a,,b", ",")
@@ -562,7 +1123,7 @@ final class LanguageFeaturesTests: XCTestCase {
             XCTAssertEqual(runtime.value(of: "result"), .string(String(decoding: bytes, as: UTF8.self)))
         }
         let prefix = Data(repeating: 65, count: 3072).base64EncodedString()
-        for suffix in ["A", "A===", "AA=A", "AA!A"] {
+        for suffix in ["A", "A===", "AA=A", "AA!A", "AB==", "AAB="] {
             XCTAssertTrue(runtime.handle("decode", [.string(prefix + suffix)]))
             XCTAssertEqual(runtime.value(of: "result"), .null)
         }
@@ -768,6 +1329,24 @@ final class LanguageFeaturesTests: XCTestCase {
         XCTAssertEqual(text(LoomRuntime(document: document)), ["Generic", "List", "Record"])
     }
 
+    func testAGenericParameterAcceptsAnImportedTypeUnderBothOfItsNames() throws {
+        let module = """
+        type Note { text: string }
+        func draft() -> Note = ["text": "Draft"]
+        """
+        let resolver: LoomModuleResolver = { path, _ in LoomModuleSource(id: path, text: module) }
+        let document = try LoomCompiler.compile("""
+        import "./notes.loom"
+        state saved: Note = ["text": "Saved"]
+        func pick<T>(first: T, second: T) -> T = second
+        VStack {
+            Text(pick(saved, draft()).text)
+            Text(pick(draft(), saved).text)
+        }
+        """, modules: resolver)
+        XCTAssertEqual(text(LoomRuntime(document: document)), ["Draft", "Saved"])
+    }
+
     func testImportedFunctionKeepsGenericKeysAndValuesDistinctFromQualifiedTypes() throws {
         let helpers = """
         import schema from "./schema.loom"
@@ -790,6 +1369,75 @@ final class LanguageFeaturesTests: XCTestCase {
         let invalid = source.replacingOccurrences(of: #"["active": true]"#, with: #"["label": "Wrong"]"#)
         XCTAssertThrowsError(try LoomCompiler.compile(invalid, modules: resolver)) { error in
             XCTAssertTrue(String(describing: error).contains("unknown field label"))
+        }
+    }
+
+    func testATypeParameterTakesTheWiderTypeOfItsArguments() throws {
+        let declarations = """
+        state progress: double = 1.5
+        state limit: int = 1
+        state sizes: [int] = [4, 8]
+        state reply: any = nil
+        func bounded<T>(value: T, low: T, high: T) -> T = value < low ? low : (value > high ? high : value)
+        func orElse<T>(value: T?, fallback: T) -> T = value ?? fallback
+        func at<T>(rows: [T], index: int, fallback: T) -> T = rows[index] ?? fallback
+        func shown<T>(low: T, value: T, format: fn) {
+            let kept: T = value < low ? low : value
+            return format(kept)
+        }
+        func half(n: int) -> double = n / 2
+        """
+        let document = try compile("""
+        \(declarations)
+        VStack {
+            Text(str(bounded(progress, 0, limit)))
+            Text(str(bounded(limit, 0, progress)))
+            Text(str(orElse(parseDouble("2.5"), 0)))
+            Text(str(at(sizes, 2, 0.5)))
+            Text(str(orElse(reply, 0)))
+            Text(shown(0, progress, x => "\\(x) pt"))
+        }
+        """)
+        let runtime = LoomRuntime(document: document)
+        XCTAssertEqual(text(runtime), ["1", "1", "2.5", "0.5", "0", "1.5 pt"])
+        runtime.set("progress", .double(0.25))
+        _ = runtime.flush()
+        XCTAssertEqual(text(runtime), ["0.25", "0.25", "2.5", "0.5", "0", "0.25 pt"])
+        for (expression, message) in [
+            ("half(orElse(limit, progress))", "expected int, got double"),
+            ("half(orElse(progress, limit))", "expected int, got double"),
+            ("orElse(limit, \"one\")", "type parameter T is both int and string"),
+        ] {
+            XCTAssertThrowsError(try compile("\(declarations)\nText(str(\(expression)))"), expression) { error in
+                XCTAssertEqual((error as? CompileError)?.message, message, expression)
+            }
+        }
+    }
+
+    func testATypeParameterTakesTheElementTypeBesideAnEmptyList() throws {
+        let source = #"""
+        type Note { text: string }
+        func orElse<T>(value: T?, fallback: T) -> T = value ?? fallback
+        func second<T>(a: T, b: T) -> T = b
+        state names: [string]? = nil
+        state groups: [string: [int]] = ["a": [1]]
+        state notes: [Note] = [["text": "One"]]
+        VStack {
+            Text("\(orElse(names, []))")
+            Text("\(orElse([], ["b"]))")
+            Text("\(orElse(groups.a, []))")
+            Text(second([], notes)[0].text)
+        }
+        """#
+        XCTAssertEqual(text(LoomRuntime(document: try compile(source))), ["[]", "[]", "[1]", "One"])
+        for (view, message) in [
+            ("Text(str(second([1], [\"b\"])))", "type parameter T is both [int] and [string]"),
+            ("Text(str(second([1], [1, \"b\"])))", "expected int, got string"),
+            ("Text(second([], notes)[0].title)", "unknown field title on Note"),
+        ] {
+            XCTAssertThrowsError(try compile(source + "\n" + view), view) { error in
+                XCTAssertEqual((error as? CompileError)?.message, message)
+            }
         }
     }
 }

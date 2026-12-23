@@ -30,7 +30,7 @@ The built-in functions every document can call without an import: collections, n
   `hash32(a, salt)` is a deterministic 32-bit mix (`a &* 73856093 ^ salt &* 19349663`, then `x ^= x >> 13`, `x &*= 0x5bd1e995`, `x ^= x >> 15` in `UInt32`), so `hash32(i, 52) % 10000 / 10000.0` is per-item noise and `bitAnd(bitXor(bitXor(wrapMul(i, 2654435761), wrapMul(tick, 40503)), wrapMul(salt, 97)), 2147483647) % 62` picks a glyph. They return `nil` unless both arguments are integers.
 - Strings: `str` (`string`), `upper`, `lower`, `trim`, `isEmpty`, `count(text)` (characters as the user sees them: `count("😀a")` is 2), `substring(s, from, to)` in the same characters (`to` optional), `padStart(s, width, pad)` and `padEnd` (`pad` defaults to a space), `parseInt(value)`, `parseDouble(value)`.
 - `capitalize(text)` is Foundation's `String.capitalized`: every word starts with its titlecase letter and goes on in lower case (`"snake_case_key"` → `"Snake_Case_Key"`, `"2nd place"` → `"2Nd Place"`, `"ß"` → `"Ss"`); a word starts after anything that is not a cased letter or a case-ignorable mark, so `'` stays inside (`"don't"` → `"Don't"`).
-- `symbolAvailable(name)` is true when the SF Symbol exists on this Mac (always false before macOS 11), so a document can show other content where it is missing: `if symbolAvailable("lock.shield.fill") { Image("lock.shield.fill").symbol(size: 15) } else { Text("On") }`.
+- `symbolAvailable(name)` is true when the SF Symbol exists on this Mac (always false before macOS 11; in LoomDesktop, when `--icons` or `--media` has a picture of that name), so a document can show other content where it is missing: `if symbolAvailable("lock.shield.fill") { Image("lock.shield.fill").symbol(size: 15) } else { Text("On") }`.
 - `imageSize(name)` is `[width, height]` in points of the image the host draws for a theme or host image name at its natural size (what an unframed `Image(name)` measures), or `nil` when the host does not know it; `loom shot` and `loom test` answer from the exported theme images.
 - `utf16(text)` (`length`) is the length in UTF-16 units (`utf16("😀a")` is 3), as a host counts a length limit; it is not an index for `substring`.
 - Whitespace and Unicode scalars: `splitWhitespace(text)` splits at runs of Unicode whitespace (tabs, newlines, no-break and ideographic spaces, as Swift `Character.isWhitespace`) and drops empty pieces, so `lower(join(splitWhitespace(query), " "))` collapses a typed search query. `trim` strips the same characters only at the ends.
@@ -67,10 +67,22 @@ A regex searches for a substring unless anchored. Extraction includes empty matc
 For example, `regexFindAll("receipt", "$")` returns `[""]` with one match at the end.
 It supports literals, dot,
 character classes and ranges, grouping, alternation, `^$`, `?*+`, and escapes such as `\\d`.
+`\\b` matches a position between a word and a non-word scalar; `\\B` matches
+any other position. Word scalars are the same ASCII letters, digits and underscore
+as `\\w`. Outside the input counts as non-word, so `\\B` matches an empty input.
+For example, `regexFindAll("cat_1 cat bobcat", "\\bcat\\b")` returns `["cat"]`.
+Assertions consume no scalars. A subsequent search still sees the preceding
+scalar in the original input. Neither escape is supported inside a class.
+Greedy counts apply to a scalar, class or group: `{n}` means exactly n, `{n,m}`
+means n through m, and `{n,}` means at least n. For example,
+`regexExtract("code 0042", "[0-9]{4}")` returns `"0042"`. A repeated group keeps
+its last capture. Escape literal braces with `\\{` and `\\}`.
 It runs without backtracking. The pattern limit is 128 UTF-8 bytes and the
 input limit is 4,096 UTF-8 bytes. The product of their lengths plus one per
-operand is limited to 65,536. Groups can nest up to 16 levels. Backreferences,
-lookaround and counted repetition are not supported. Collection functions share the normal expression
+operand is limited to 65,536. Counted patterns also pay for expansion under both
+limits: charge each repetition at least its written size, counting each optional
+copy with a `?` and an open tail with `*` or `+`. Groups can nest up to 16 levels.
+Backreferences and lookaround are not supported. Collection functions share the normal expression
 budget, and string results are limited to 1 MiB.
 
 ## Locale and localization
@@ -126,7 +138,7 @@ The system clock functions `format.time` and `format.dateTime` use the machine�
 - `formatCompactNumber(value, locale?)` abbreviates a count as Telegram counters do: `999`, `1.2K`, `15.3K`, `1M`, with the locale's decimal separator, and nil from 10^15.
 - `formatUnits(value, decimals, maxDigits?, minDigits?, decimalSeparator?, groupingSeparator?)` writes an integer, or a string of up to 80 digits, as a decimal number by moving the point `decimals` places, without going through a `double`:
   `formatUnits(amount, 9, 2)` shows 1234567890123456789 as `1,234,567,890.12`. Extra fraction digits are cut, not rounded; trailing zeros are dropped down to `minDigits`; the integer part is grouped in threes; the separators default to the locale's.
-  Runtime integers are exact in 64 bits (`+`, `-`, `*` and `%` stay integer until they overflow, `parseInt` reads a digit string and a host passes an `int`), but `/` is a real division and a literal above 9e15 in the source is a `double`, so show a
+  Runtime integers are exact in 64 bits (`+`, `-`, `*` and `%` stay integer until they overflow, integer literals in range keep every digit, `parseInt` reads a digit string and a host passes an `int`), but `/` is a real division, so show a
   nanogram amount with `formatUnits`, not with a division.
 
 `join`, `plural` and formatted `l10n` accept output up to 1 MiB in UTF-8.

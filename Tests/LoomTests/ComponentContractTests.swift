@@ -156,4 +156,52 @@ final class ComponentContractTests: XCTestCase {
         let twin = try compiled(#"Twin(text: $q).id("pair").onChange { seen = newValue }"#)
         XCTAssertEqual(node(twin, .vstack)?.prop(.id), .constant("pair"), "two fields keep the modifiers on the root")
     }
+
+    func testOnChangeOfAtACallStaysOnTheRootAroundAField() throws {
+        let runtime = LoomRuntime(document: try LoomCompiler.compile("""
+        state query = ""
+        state page = 0
+        state open = false
+        state seen = []
+        component Finder(text) { VStack { if open { TextField("Find", text: text).id("input") }; Text("Results") } }
+        Finder(text: $query).id("finder").onChange(of: page) { seen.append(newValue) }
+        """))
+        XCTAssertEqual(runtime.root.style.id, "finder")
+        runtime.set("page", .int(1))
+        _ = runtime.flush()
+        runtime.set("open", .bool(true))
+        _ = runtime.flush()
+        var ids: [String] = []
+        runtime.root.forEachDescendant { if $0.kind == .textField { ids.append($0.style.id) } }
+        XCTAssertEqual(ids, ["input"])
+        runtime.set("page", .int(2))
+        _ = runtime.flush()
+        XCTAssertEqual(runtime.value(of: "seen"), .list([.int(1), .int(2)]))
+    }
+
+    func testBuiltInIgnoresBracesInCommentsAroundBaseComponent() throws {
+        let baseSource = """
+        // header { "ignored"
+        /* block { */
+        component Pill(
+            // (unmatched in comment
+            title,
+            tint = "accent"
+        ) {
+            Button { Text(title).color(tint) }.onTap { emit("pick", title) }.id("pill").accessibility(title, role: "button")
+        } // trailer }
+        """
+        let base = LoomSkinLayer(id: "base", official: false, components: ["Pill": baseSource], versions: ["Pill": 1])
+        let child = layer("child", "BuiltIn().opacity(0.5)")
+        let result = compose([base, child])
+        XCTAssertEqual(result.failures, [:])
+        XCTAssertEqual(result.implementations, ["Pill": "child"])
+        let document = try LoomCompiler.compile(#"Pill(title: "Go")"#, prelude: LoomCompiler.PreparedPrelude(result.prelude), libraries: LoomLibraries(), trust: .user)
+        let root = document.nodes[Int(document.root)]
+        XCTAssertEqual(root.kind, .button)
+        XCTAssertEqual(root.props.first { $0.key == .opacity }?.value, .constant(.double(0.5)))
+        let extracted = try XCTUnwrap(LoomComponentContracts.body(of: baseSource))
+        XCTAssertFalse(extracted.contains("header"))
+        XCTAssertFalse(extracted.contains("trailer"))
+    }
 }

@@ -47,6 +47,7 @@ Model3DAsset (shared, cached in ModelLibrary) ──▶ AnimationPlayer3D (per n
 ```
 
 - For models, `Loom3D` depends only on the `LoomModelPayload` module, which decodes payloads through the bounds-checked byte readers of the dependency-free `LoomWireBytes` module. It never links SceneKit, ModelIO or `LoomGLTF`, so untrusted model files never reach a parser in the process that renders them.
+- `Sources/Loom3D/Portable` holds the model asset, clip playback, character rigs and mesh builders. It imports no Apple framework and also builds on Linux and Windows. The Metal renderer keeps its buffers and textures in the `upload` of a submesh or a texture, which releases the CPU copy.
 - Payloads contain only flat numeric geometry buffers, RGBA8 pixel arrays, joint matrices, TRS keyframe arrays and UTF-8 names. There is no executable content.
 - `LoomGLTF` is pure Swift and runs wherever the host puts it; a host should run it, and any USD/OBJ extraction, in a sandboxed process with no network or file access and send back only the payload.
 
@@ -110,19 +111,25 @@ Every decode rejects:
 
 ## glTF 2.0 (`LoomGLTF`)
 
-`GLTFImporter.payload(from:options:)` turns a `.glb` or `.gltf` into a `ModelPreviewPayload`, so everything after import (validation, `Model3DAsset`, GPU skinning, instancing, culling, attachments, events) is the same as for other formats. It depends only on `LoomModelPayload`, `LoomWireBytes` and ImageIO.
+`GLTFImporter.payload(from:options:)` turns a `.glb` or `.gltf` into a `ModelPreviewPayload`, so everything after import (validation, `Model3DAsset`, GPU skinning, instancing, culling, attachments, events) is the same as for other formats. It depends only on `LoomModelPayload` and `LoomWireBytes`. PNG, JPEG and WebP textures are decoded in Swift on every platform; embedded colour profiles are ignored.
 
 | glTF | Payload and engine |
 |---|---|
-| Meshes: `TRIANGLES`, `TRIANGLE_STRIP`, `TRIANGLE_FAN` (points and lines are skipped), indexed or not, `POSITION`, `NORMAL`, `TEXCOORD_0`, sparse accessors, `KHR_mesh_quantization` | One payload mesh per primitive instance. Static meshes are baked to world space (normals by the inverse transpose, winding flipped under mirroring); missing normals are generated. |
+| Meshes: `TRIANGLES`, `TRIANGLE_STRIP`, `TRIANGLE_FAN` (points and lines are skipped), indexed or not, `POSITION`, `NORMAL`, `TEXCOORD_n`, sparse accessors, `KHR_mesh_quantization` | One payload mesh per primitive instance. Static meshes are baked to world space (normals by the inverse transpose, winding flipped under mirroring); missing normals are generated. |
 | Materials: `pbrMetallicRoughness` base colour factor (linear, converted to sRGB), metallic and roughness factors, `doubleSided`, `KHR_materials_unlit` | PBR or constant material. A `metallicRoughnessTexture` is averaged into the two factors. |
-| `baseColorTexture` (PNG, JPEG, or WebP via `EXT_texture_webp`) from a buffer view or data URI | RGBA8 texture, downscaled to `maxTextureDimension`; dropped (the material keeps its colour) past `maxTextures` / `maxTextureBytes`. |
+| `baseColorTexture` (PNG, JPEG, or still WebP via `EXT_texture_webp`) from a buffer view or data URI | RGBA8 texture, downscaled to `maxTextureDimension`; dropped (the material keeps its colour) past `maxTextures` / `maxTextureBytes`. |
+| Base colour UVs: `baseColorTexture.texCoord` and `KHR_texture_transform` (required or optional) | Each primitive keeps one UV set. The extension’s `texCoord` overrides the texture’s set (default `0`). Scale, rotation in radians about the origin and offset are applied in that order, **before** converting V to `1 − V`. UVs are not clamped. |
 | Node hierarchy: TRS or `matrix`, default scene or all roots | Skeleton joints: every skin joint and every animated node with a mesh below it, plus their ancestors, so joint names are node names (`.attach("head")`). Meshes on non-skinned nodes under an animated node are bound rigidly to it (a spinning propeller). |
 | Skins: `joints`, `inverseBindMatrices`, `JOINTS_0/1`, `WEIGHTS_0/1` | All skins share one skeleton; a node bound by two skins with different inverse bind matrices is duplicated (`name~skin`). The 4 largest influences are kept and normalised. |
 | Animations: `translation`, `rotation`, `scale`; `LINEAR`, `STEP`, `CUBICSPLINE` | One clip per animation, one track per joint on the union of its channels' key times. `STEP` adds a hold key before each step; `CUBICSPLINE` is evaluated as a Hermite spline; rotations are normalised. Tracks longer than `maxKeyframesPerTrack` are resampled uniformly. |
+| `EXT_mesh_gpu_instancing` (required or optional) | Each instance of a triangle primitive becomes a payload mesh. Its local translation, quaternion rotation and scale are applied before the node’s world transform. Children are not duplicated; animated nodes retain rigid binding. |
 | Morph targets | Baked at the default weights; `weights` channels are ignored. |
 
-Not supported: `KHR_draco_mesh_compression`, `EXT_meshopt_compression`, `KHR_texture_basisu` and `EXT_mesh_gpu_instancing` when required (rejected as unsupported; ignored when optional), cameras, lights, vertex colours, `TEXCOORD_1`, normal, occlusion and emissive maps, texture transforms and samplers (textures repeat), alpha blending, animated morph weights. A `.gltf` that refers to external `.bin` or image files loads only when the caller passes `GLTFImportOptions.resolveURI`; ship `.glb`, or embed buffers as `data:` URIs.
+Not supported: `KHR_draco_mesh_compression`, `EXT_meshopt_compression` and `KHR_texture_basisu` when required (rejected as unsupported; ignored when optional), cameras, lights, vertex colours, normal, occlusion and emissive maps, texture samplers (textures repeat), alpha blending, animated morph weights. A `.gltf` that refers to external `.bin` or image files loads only when the caller passes `GLTFImportOptions.resolveURI`; ship `.glb`, or embed buffers as `data:` URIs.
+
+Only the selected UV accessor is decoded for base colour, using the same read budget and sparse, strided and normalised decoding as other attributes. An explicit selection or transform requires a matching `VEC2` per position. Without either, the importer keeps `TEXCOORD_0` when present. Transforms belong to materials, not images; two materials can share an atlas and use different regions. The metallic/roughness average still uses the entire image.
+
+Instance attributes must have the same count. `TRANSLATION` and `SCALE` use float `VEC3`; `ROTATION` uses float or normalised signed byte/short `VEC4`. Missing components default to identity. Custom `_` attributes supply a count but their values are ignored. Nodes combining instancing with a skin are rejected as unsupported. This expands geometry at import, not an instruction to the renderer to issue a GPU instanced draw: **each copy counts against the mesh, vertex and triangle limits**. Use separate `Model` nodes for large crowds that should share a single asset.
 
 ### Defensive parsing
 
@@ -131,7 +138,7 @@ Not supported: `KHR_draco_mesh_compression`, `EXT_meshopt_compression`, `KHR_tex
 - File size (`maxFileSize`), JSON size (at most 16 MiB) and JSON nesting (48, checked by a byte scan before parsing); GLB magic, version 2, total length equal to the file, chunk lengths inside the file, the JSON chunk first.
 - Counts of nodes, accessors, buffer views, buffers (64), images, animations, channels and morph targets; node depth (256); total buffer bytes (twice the file size); a read budget on accessor components so an accessor without a buffer view cannot expand into gigabytes.
 - Every index is range-checked; each node has at most one parent and the hierarchy may not cycle; accessor ranges must fit their views with overflow-checked arithmetic; `byteStride` is 4…252 and a multiple of 4; sparse indices strictly increase; vertex and joint indices are in range; key times are non-negative and non-decreasing; every float is finite.
-- External URIs go only through the caller's resolver, only as plain relative paths (no scheme, absolute path or `.`/`..` segment, also after percent-decoding). Images are sniffed (PNG/JPEG/WebP magic), checked again by ImageIO, refused above 16384 px a side or 64 Mpx before decoding, and decoded as thumbnails.
+- External URIs go only through the caller's resolver, only as plain relative paths (no scheme, absolute path or `.`/`..` segment, also after percent-decoding). Images are sniffed (PNG/JPEG/WebP magic), refused above 16384 px a side or 64 Mpx before decoding, and downscaled. An image that cannot be decoded (animated WebP, CMYK JPEG) is dropped and the material keeps its colour.
 - Names are sanitised (`/`, `\` and control characters replaced, length capped, duplicate clip names suffixed).
 - Errors are `GLTFError.notGLTF`, `.malformed`, `.limitExceeded` and `.unsupported`.
 
@@ -167,7 +174,7 @@ Plugins ship model files (`.glb`, `.gltf`, `.usdz`, `.obj`) under `assets/`, and
 - Demo gallery ([tools/demo.md](tools/demo.md)): **Animated 3D models** (`g3d-models`: a solo, 12 or 50 character crowd, clip buttons, speed and cross-fade sliders, attachments) and **glTF characters** (`g3d-gltf`: `robot.glb` with a 17-joint skin, a textured face, a rigid animated antenna, a baked morph target and LINEAR, CUBICSPLINE and STEP clips; a run mix slider, a wave layer on the chest, a lantern on `leftHand`, an instanced crowd and an inspector using `g3d.clips`, `g3d.joints` and `g3d.jointPosition`).
 - `loomc fuzz --targets modelPayload` mutates valid v1 and v2 payloads and random blobs (bit and byte flips, extreme integer and NaN/Inf patches, header fuzzing, truncation, trailing bytes, splices) under all three limit sets, re-encodes valid outputs, builds a `Model3DAsset` and evaluates an `AnimationPlayer3D` with CPU skinning.
 - `loomc fuzz --targets gltf` mutates the demo robot and a textured two-node quad (`.glb` and embedded `.gltf`) with byte-level edits and structural JSON edits re-packed into valid GLB containers, imports them under `.untrusted` and `.plugin` limits, and requires every accepted model to re-encode, decode, build an asset and evaluate clips with a `.mix` layer.
-- `swift test --filter GLTFImportTests` (importer), `swift test --filter 'Model3DTests|AnimationLayers3DTests'` (assets, playback, layers, attachments).
+- `swift test --filter 'GLTFImportTests|GLTFInstancingTests|GLTFTextureTransformTests'` (importer), `swift test --filter 'Model3DTests|AnimationLayers3DTests'` (assets, playback, layers, attachments).
 
 ## Rules and pitfalls
 

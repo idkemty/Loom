@@ -4,11 +4,23 @@ import LoomCore
 struct Prelude {
     let text: String
     let libraries: LoomLibraries
+    let nativeControls: Set<NodeKind>
+
+    private static var known: [URL: Prelude] = [:]
+
+    static func cached(_ file: URL?) throws -> Prelude {
+        guard let file else { return try Prelude(nil) }
+        if let made = known[file] { return made }
+        let made = try Prelude(file)
+        known[file] = made
+        return made
+    }
 
     init(_ file: URL?) throws {
         guard let file else {
             text = ""
             libraries = .standard
+            nativeControls = []
             return
         }
         let folder = file.deletingLastPathComponent()
@@ -26,7 +38,9 @@ struct Prelude {
         let whole = families.isEmpty || LoomPreludeBundle(core) != nil ? core
             : LoomPreludeBundle(core: core + "\n" + (try Self.forwarding(folder.appendingPathComponent("contracts.json"))), families: families).text
         text = Self.expand(whole)
-        libraries = try Self.registry(folder.appendingPathComponent("TelegramLibraries.json"))
+        let telegram = folder.appendingPathComponent("TelegramLibraries.json")
+        libraries = try Self.registry(telegram)
+        nativeControls = FileManager.default.fileExists(atPath: telegram.path) ? [.textField] : []
     }
 
     private struct Contracts: Decodable {
@@ -93,28 +107,63 @@ struct Prelude {
                                     optional: f.optional ?? 0, kind: kind, access: access, returnType: f.returnType, summary: f.summary)
             }))
         }
-        return LoomLibraries.standard.merged(with: declared)
+        let registry = LoomLibraries.standard.merged(with: declared)
+        if registry.function("ui.pass", kind: .action) != nil {
+            registry.implementAction("ui.pass") { _, call in (call.origin as? Screen)?.passEvent() }
+        }
+        Screen.implementMenu(in: registry)
+        Screen.implementConfirm(in: registry)
+        if registry.function("ui.focus", kind: .action) != nil {
+            registry.implementAction("ui.focus") { arguments, call in
+                guard let id = arguments.first?.asString else { return }
+                (call.origin as? Screen)?.wantFocus(id, selectAll: arguments.count > 1 && arguments[1].isTruthy)
+            }
+        }
+        if registry.function("ui.unfocus", kind: .action) != nil {
+            registry.implementAction("ui.unfocus") { _, call in (call.origin as? Screen)?.endEditing() }
+        }
+        return registry
     }
 }
 
 final class Environment: LoomEnvironment {
     var strings: [String: String] = [:]
+    weak var type: Typesetter?
     var sizes: (String) -> CGSize? = { _ in nil }
+    var symbols: (String) -> Bool = { _ in false }
 
     init(_ file: URL?) throws {
+        _ = TextQueries.install
         guard let file else { return }
         strings = try Self.parse(String(contentsOf: file, encoding: .utf8))
     }
 
     static func parse(_ text: String) throws -> [String: String] {
         var result: [String: String] = [:]
-        for line in text.split(separator: "\n") where line.hasPrefix("\"") {
+        for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }) {
             let body = line.trimmingCharacters(in: .whitespaces)
-            guard body.hasSuffix(";"), let pair = body.range(of: "\" = \"") else { throw Failure("bad string line: \(line)") }
+            guard body.hasPrefix("\"") else { continue }
+            let record = body.dropFirst().dropLast(2)
+            guard body.hasSuffix("\";"), let pair = record.range(of: "\" = \"") else { throw Failure("bad string line: \(line)") }
             func clean(_ s: Substring) -> String {
-                s.replacingOccurrences(of: "\\n", with: "\n").replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\\\", with: "\\")
+                var scalars = s.unicodeScalars.makeIterator()
+                var decoded = String.UnicodeScalarView()
+                while let scalar = scalars.next() {
+                    guard scalar == "\\", let following = scalars.next() else {
+                        decoded.append(scalar)
+                        continue
+                    }
+                    switch following {
+                    case "n": decoded.append("\n")
+                    case "\\", "\"": decoded.append(following)
+                    default:
+                        decoded.append(scalar)
+                        decoded.append(following)
+                    }
+                }
+                return String(decoded)
             }
-            result[clean(body[body.index(after: body.startIndex)..<pair.lowerBound])] = clean(body[pair.upperBound...].dropLast(2))
+            result[clean(record[..<pair.lowerBound])] = clean(record[pair.upperBound...])
         }
         return result
     }
@@ -127,30 +176,17 @@ final class Environment: LoomEnvironment {
 
     func formatted(_ key: String, _ args: [Value]) -> String? {
         let count = args.first?.asInt
-        guard let format = count.flatMap({ strings[key + ($0 == 1 ? "_one" : "_other")] ?? strings[key + "_countable"] }) ?? strings[key] else { return nil }
-        var out = "", next = 0
-        var rest = format[...]
-        while let mark = rest.firstIndex(of: "%") {
-            out += rest[..<mark]
-            rest = rest[rest.index(after: mark)...]
-            if rest.first == "%" {
-                out += "%"
-                rest.removeFirst()
-                continue
-            }
-            var index = next
-            if let dollar = rest.firstIndex(of: "$"), let at = Int(rest[..<dollar]) {
-                index = at - 1
-                rest = rest[rest.index(after: dollar)...]
-            } else {
-                next += 1
-            }
-            while rest.first == "l" { rest.removeFirst() }
-            if rest.first == "@" || rest.first == "d" { rest.removeFirst() }
-            if args.indices.contains(index) { out += args[index].text }
+        let template: String?
+        if let count, key.hasSuffix("_other") {
+            let base = String(key.dropLast("_other".count))
+            template = strings[base + (count.magnitude == 1 ? "_one" : "_other")] ?? strings[key] ?? strings[base + "_countable"]
+        } else {
+            template = count.flatMap({ strings[key + ($0 == 1 ? "_one" : "_other")] ?? strings[key + "_countable"] }) ?? strings[key]
         }
-        return out + rest
+        return template.flatMap { VM.fill($0, args.map(\.text)) }
     }
 
     func imageSize(_ name: String) -> CGSize? { sizes(name) }
+
+    func drawsSymbol(_ name: String) -> Bool? { symbols(name) }
 }

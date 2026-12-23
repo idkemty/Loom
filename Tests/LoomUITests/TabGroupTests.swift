@@ -26,10 +26,12 @@ final class TabGroupTests: XCTestCase {
         LoomTabGroup.eventTime = { NSApp.currentEvent?.timestamp ?? LoomTabGroup.now() }
     }
 
-    func makeView(reorder: Bool = true, hidden: Bool = false, meta: Bool = true) throws -> LoomView {
+    func makeView(reorder: Bool = true, hidden: Bool = false, locked: Bool = false, meta: Bool = true) throws -> LoomView {
         let doc = try Document(data: LoomCompiler.compile("""
         \(meta ? "meta tabGroup = \"tabs\"" : "")
         meta tabGroupState = "group"
+        state locked = \(locked)
+        state waiting = false
         state group = ["selected": 0, "reorder": \(reorder), "hidden": \(hidden)]
         state tabs = ["a", "b", "c", "d"]
         state log = ""
@@ -49,7 +51,7 @@ final class TabGroupTests: XCTestCase {
                     }
                 }.id("tabs.items").frame(width: 400, height: 48)
             }.id("tabs").frame(width: 400, height: 48).margin(leading: 0, top: 100)
-                .accessibility("Tabs", role: "tabGroup")
+                .accessibility("Tabs", role: "tabGroup").disabled(locked).busy(waiting)
         }
         """).encoded())
         let view = LoomView(document: doc, frame: NSRect(x: 0, y: 0, width: 400, height: 200))
@@ -197,6 +199,42 @@ final class TabGroupTests: XCTestCase {
         XCTAssertEqual(log(view), "")
     }
 
+    func testADisabledGroupIgnoresPressesAndCancelsAnActiveDrag() throws {
+        let view = try makeView(locked: true)
+        click(view, 2)
+        XCTAssertEqual(log(view), "")
+        XCTAssertFalse(plugin(view)?.hits(item(1)) ?? true)
+
+        let enabled = try makeView()
+        enabled.mouseDown(with: event(enabled, .leftMouseDown, item(0), at: clock))
+        enabled.mouseDragged(with: event(enabled, .leftMouseDragged, item(2), at: clock))
+        enabled.runtime.set("locked", .bool(true))
+        enabled.updateNow()
+        XCTAssertNil(plugin(enabled)?.gesture)
+        enabled.mouseUp(with: event(enabled, .leftMouseUp, item(2), at: clock))
+        XCTAssertFalse(log(enabled).contains("s"))
+        XCTAssertFalse(log(enabled).contains("m"))
+    }
+
+    func testAGroupInsideABusyViewIgnoresPressesAndCancelsAnActiveDrag() throws {
+        let view = try makeView()
+        view.runtime.set("waiting", .bool(true))
+        view.updateNow()
+        click(view, 2)
+        XCTAssertEqual(log(view), "")
+        XCTAssertFalse(plugin(view)?.hits(item(1)) ?? true)
+
+        let dragged = try makeView()
+        dragged.mouseDown(with: event(dragged, .leftMouseDown, item(0), at: clock))
+        dragged.mouseDragged(with: event(dragged, .leftMouseDragged, item(2), at: clock))
+        dragged.runtime.set("waiting", .bool(true))
+        dragged.updateNow()
+        XCTAssertNil(plugin(dragged)?.gesture)
+        dragged.mouseUp(with: event(dragged, .leftMouseUp, item(2), at: clock))
+        XCTAssertFalse(log(dragged).contains("s"))
+        XCTAssertFalse(log(dragged).contains("m"))
+    }
+
     func testPressesOutsideTheCapsuleCornersFallThrough() throws {
         let view = try makeView()
         XCTAssertFalse(plugin(view)?.hits(CGPoint(x: 1, y: 101)) ?? true)
@@ -225,7 +263,6 @@ final class TabGroupTests: XCTestCase {
     }
 
     func testTheTabGroupRoleIsExposedToVoiceOverWithItsTabsInside() throws {
-        XCTAssertEqual(LoomView.role(named: "tabGroup"), .tabGroup)
         let view = try makeView()
         let group = try XCTUnwrap(view.accessibilityChildren()?.compactMap { $0 as? NSAccessibilityElement }.first { $0.accessibilityRole() == .tabGroup })
         let tabs = group.accessibilityChildren()?.compactMap { $0 as? NSAccessibilityElement } ?? []

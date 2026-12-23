@@ -111,7 +111,7 @@ The shared container stacks members in document order, in Liquid Glass and in th
 ### Several ScrollViews in one view
 
 `firstScroll()`, `scrollPosition()`, `setScrollPosition(_:)` and `setScrollInsets(top:bottom:)` act on the first vertical ScrollView in document order. A document with several (the tabs of a `Pager`, a list and a side panel) gives each an `.id` and reaches it by that id.
-- `scrollElement(id:)` finds the vertical ScrollView with that id (nil when there is none); the answer is cached until the document adds or removes a ScrollView. `scroll(id:toOffset:animated:)` moves it; `scroll(_:toOffset:animated:)` takes the element.
+- `scrollElement(id:)` finds the vertical ScrollView with that id (or nil); the answer is cached until the document adds or removes a ScrollView or changes its id. `scroll(id:toOffset:animated:)` moves it; `scroll(_:toOffset:animated:)` takes the element.
 - `scrollPosition(of:)` and `scrollPosition(id:)` read the first visible row key and its offset; `setScrollPosition(_:in:)` and `setScrollPosition(_:inScrollWithID:)` hold it for that ScrollView only, so rows merged above one list keep its place while another list holds its own. The hold ends when that ScrollView is scrolled by the user or by `scroll(…)`.
 - `.contentInsets(top:bottom:)` and `.scrollerInsets(top:bottom:)` on a ScrollView inset it from the document (the `lists` topic); a ScrollView with its own `.contentInsets` ignores `setScrollInsets`, which still applies to the first ScrollView without them.
 - `addScrollObserver` and `addLiveScrollObserver` report every ScrollView; compare `element.style.id` to pick yours.
@@ -185,7 +185,8 @@ The view keeps the function, so capture the host weakly. Scrolls inside the docu
 - `Image` from theme images or SF Symbols in every content mode but slicing, with `tint` and `cornerRadius`; a name only a `LoomImageSource` handles draws nothing.
 - `geometry(of:)` on prepared context ink returns a named element’s layout frame in document coordinates, before transforms, and its four corner radii. Use a named spacer for the stretch region of an image.
 - `rotation(degrees)` and `scale(x:y:)` transform an element about its `anchor` (the centre by default), as the layer renderer does. The document runs with the standard libraries, so `text.measure` and `text.size` work.
-- `draw` returns false, and the host draws nothing for the document, when it holds anything else: opacity, 3D and matrix transforms, shadows, shaders, conic, shimmer, wallpaper or `space` gradients, shimmer and row masks, sliced images or checkmarks.
+- `shadow` draws as in layers, except with `clip`, `mask` or unequal corners, or on a transparent container.
+- `draw` returns false and draws nothing for anything else: other shadows, opacity, 3D and matrix transforms, shaders, conic, shimmer, wallpaper or `space` gradients, row masks, sliced images or checkmarks.
 - `draw(in:dirtyRect:)` draws only into the current `NSGraphicsContext`'s `CGContext` and returns false for any other context.
   For a bare context (a layer's `draw(in:)`, a bitmap context, a host text decoration) call `draw(in: context, dirtyRect: rect, flipped: isFlipped)` on `LoomContextInk` or `LoomContextPaint`: it installs an `NSGraphicsContext` for the duration of the draw, so AppKit fills and text land in that context.
   Pass `flipped: true` when the context's CTM already runs top-down (as in a flipped view or a layer with `isGeometryFlipped`); the CTM itself is left to the caller.

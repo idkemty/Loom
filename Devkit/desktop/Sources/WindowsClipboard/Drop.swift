@@ -10,11 +10,17 @@ extension WindowsFormat {
         return value
     }
 
+    static func inferredURL(_ text: String) -> String? {
+        if hasDriveRoot(text[...]), !text.dropFirst(2).hasPrefix("//") { return nil }
+        return url(text)
+    }
+
     static func validPath(_ path: String) -> Bool {
         guard path.utf16.count < 32768, !path.utf8.contains(where: { $0 < 32 || $0 == 47 }) else { return false }
-        if path.hasPrefix("\\\\") {
-            let parts = path.dropFirst(2).split(separator: "\\", maxSplits: 2, omittingEmptySubsequences: false)
-            return parts.count >= 2 && !parts[0].isEmpty && !parts[1].isEmpty && parts[0] != "." && parts[0] != "?"
+        if path.utf8.starts(with: "\\\\".utf8) {
+            let parts = path.utf8.dropFirst(2).split(separator: UInt8(ascii: "\\"), maxSplits: 2, omittingEmptySubsequences: false)
+            return parts.count >= 2 && !parts[0].isEmpty && !parts[1].isEmpty
+                && !parts[0].elementsEqual(".".utf8) && !parts[0].elementsEqual("?".utf8)
         }
         let prefix = Array(path.utf8.prefix(3))
         return prefix.count == 3 && (65...90).contains(prefix[0] & 0xdf) && prefix[1] == 58 && prefix[2] == 92
@@ -65,8 +71,9 @@ extension Clipboard {
     var url: String? {
         snapshot { read in
             for kind: Format in [.url, .text] {
+                let parse = kind == .url ? WindowsFormat.url : WindowsFormat.inferredURL
                 if let bytes = read(kind), bytes.count <= Format.url.limit,
-                   let string = WindowsFormat.string(bytes), let url = WindowsFormat.url(string) { return url }
+                   let string = WindowsFormat.string(bytes), let url = parse(string) { return url }
             }
             return nil
         }
@@ -74,18 +81,24 @@ extension Clipboard {
 }
 
 extension WindowsFormat {
+    private static func hasDriveRoot(_ path: Substring) -> Bool {
+        let prefix = Array(path.utf8.prefix(3))
+        return prefix.count == 3 && (65...90).contains(prefix[0] & 0xdf) && prefix[1] == 58 && (prefix[2] == 47 || prefix[2] == 92)
+    }
+
     static func path(_ url: URL) -> String? {
         guard url.isFileURL, url.query == nil, url.fragment == nil,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
               !parts.percentEncodedPath.lowercased().contains("%2f"),
               !parts.percentEncodedPath.lowercased().contains("%5c") else { return nil }
         var path = parts.path
-        if let host = parts.host, !host.isEmpty {
+        if let host = parts.host, !host.isEmpty,
+           !(host.lowercased() == "localhost" && hasDriveRoot(path.dropFirst())) {
             path = "//" + host + path
         } else if path.hasPrefix("/"), !path.hasPrefix("//") {
             path.removeFirst()
         }
-        path = path.replacingOccurrences(of: "/", with: "\\")
+        path = path.replacingOccurrences(of: "/", with: "\\", options: .literal)
         return validPath(path) ? path : nil
     }
 
@@ -93,12 +106,12 @@ extension WindowsFormat {
         guard validPath(path) else { return nil }
         var parts = URLComponents()
         parts.scheme = "file"
-        let normalized = path.replacingOccurrences(of: "\\", with: "/")
-        if normalized.hasPrefix("//") {
-            let unc = normalized.dropFirst(2).split(separator: "/", maxSplits: 1)
+        let normalized = path.replacingOccurrences(of: "\\", with: "/", options: .literal)
+        if normalized.utf8.starts(with: "//".utf8) {
+            let unc = normalized.utf8.dropFirst(2).split(separator: UInt8(ascii: "/"), maxSplits: 1)
             guard unc.count == 2 else { return nil }
-            parts.host = String(unc[0])
-            parts.path = "/" + unc[1]
+            parts.host = String(decoding: unc[0], as: UTF8.self)
+            parts.path = "/" + String(decoding: unc[1], as: UTF8.self)
         } else {
             parts.host = ""
             parts.path = "/" + normalized

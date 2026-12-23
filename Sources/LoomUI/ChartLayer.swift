@@ -1,6 +1,6 @@
-import AppKit
-import CoreText
+import Foundation
 import LoomCore
+import LoomCoreAnimationCA
 
 final class ChartLayer: LoomLayer {
     private final class HeaderLayer: CALayer {
@@ -14,56 +14,28 @@ final class ChartLayer: LoomLayer {
         }
     }
 
-    private static let topInset: CGFloat = 40
-    private static let bottomInset: CGFloat = 35
-    private static let sideInset: CGFloat = 16
-    private static let zoomOutRectHeight: CGFloat = 26
-    private static let plotQueue = DispatchQueue(label: "loom.chart-plot", qos: .userInteractive)
+    private static let plotQueue = DispatchQueue(label: "loom.chart-plot", qos: .userInteractive, autoreleaseFrequency: .workItem)
 
     private let dataCache = ChartDataCache()
     weak var chartRenderer: Renderer?
-    private(set) var data: ChartData = .empty
-    private(set) var chartType: ChartType = .line
-    private(set) var options = ChartOptions()
+    private var state = ChartInteractionState()
+    var data: ChartData { state.data }
+    var options: ChartOptions { state.options }
     private(set) var palette = ChartPalette(theme: .light)
     private var theme: LoomTheme = .light
     weak var frameDriver: LoomFrameDriver?
-    private var selection = ChartRangeSelection()
-    private var configuredRange: Value = .null
-    private var animatedRange: ClosedRange<Double>?
-    private var visibleMask: [Bool] = []
-    private var interactiveVisibleOverride: [String]?
-
-    private struct PieZoomState {
-        let data: ChartData
-        var range: ClosedRange<Double>
-
-        var selectedIndex: Int { ChartMath.pagedIndex(center: (range.lowerBound + range.upperBound) / 2, count: data.count) }
-    }
-    private var pieZoom: PieZoomState?
-
-    private(set) var hoveredIndex: Int?
-    private(set) var hoveredPieSlice: Int?
-    private var cachedPieSlices: [ChartPieSlice] = []
+    private var visibleMask: [Bool] { state.visibleMask }
+    private var pieZoom: ChartPieZoom? { state.pieZoom }
+    var hoveredIndex: Int? { state.pointer.index }
+    var hoveredPieSlice: Int? { state.pointer.pieSlice }
+    private var cachedPieSlices: [ChartPieSlice] { state.pieSlices }
     private var zoomOutButtonFrame: CGRect = .zero
 
-    private var currentWeights: [Double] = []
-    private var targetWeights: [Double] = []
-    private var leftScale = ChartMath.verticalScale(range: 0...0, plotHeight: 0)
-    private var rightScale: ChartVerticalScale?
-    private var axisScaleHeight: CGFloat = 0
-    private var leftTicks: [ChartYTick] = []
-    private var rightTicks: [ChartYTick] = []
-    private var tickCurrency = ""
-    private var tickRate = 0.0
-    private var currentLeftRange: ClosedRange<Double> = 0...1
-    private var targetLeftRange: ClosedRange<Double> = 0...1
-    private var currentRightRange: ClosedRange<Double>?
-    private var targetRightRange: ClosedRange<Double>?
-    private var currentPiePop: [Double] = []
-    private var hasRenderedOnce = false
-    private var lastFrameTime: CFTimeInterval = 0
-    private var stopFrames: (() -> Void)?
+    private var motion: ChartMotion {
+        get { state.motion }
+        _modify { yield &state.motion }
+    }
+    private let clock = ChartMotionClock()
 
     private let headerLayer = HeaderLayer()
     private var titleLayer: CALayer?
@@ -75,10 +47,7 @@ final class ChartLayer: LoomLayer {
     private var leftTickLayers: [CALayer] = []
     private var rightTickLayers: [CALayer] = []
     private var xTickLayers: [CALayer] = []
-    private var xTickIndices: [Int] = []
-    private var xTickImages: [Int: (image: CGImage, size: CGSize)] = [:]
-    private var xTickStyle: XTickStyle?
-    private var lastYAxisKey: YAxisKey?
+    private var axes = ChartAxesState<CGColorSpace, (image: CGImage, size: CGSize)>()
     private let plotLayer = CALayer()
     private var seriesShapes: [CAShapeLayer] = []
     private var areaGradients: [CAGradientLayer] = []
@@ -92,95 +61,15 @@ final class ChartLayer: LoomLayer {
     private var skeletonLayer: ChartSkeletonLayer?
     private var errorLayer: CALayer?
 
-    private var plotGeometry = ChartPlotGeometry()
-    private var pendingPlot: PlotRequest?
-    private var renderingPlotEpoch: UInt64?
-    private var plotEpoch: UInt64 = 0
+    private lazy var plot = ChartPlotRenderer<CoreGraphicsChartPaths>(queue: ChartLayer.plotQueue) { [weak self] paths, request in
+        self?.presentLatePlot(paths, request: request)
+    }
     private var seriesColors: [CGColor] = []
 
-    private struct PlotViewport {
-        let range: ClosedRange<Double>
-        let left: ClosedRange<Double>
-        let right: ClosedRange<Double>?
-        let leftTicks: [ChartYTick]
-        let rightTicks: [ChartYTick]
-    }
-
-    private struct PlotRequest {
-        let drawing: ChartPlotInput
-        let rect: CGRect
-        let viewport: PlotViewport
-    }
-
-    private var viewport: PlotViewport {
-        PlotViewport(range: effectiveRange, left: currentLeftRange, right: currentRightRange, leftTicks: leftTicks, rightTicks: rightTicks)
-    }
-    private var lastPlotKey: PlotKey?
-    private var lastAxesKey: AxesKey?
+    private var viewport: ChartPlotViewport { state.viewport }
     private var lastTooltipKey: TooltipKey?
     private(set) var plotRedraws = 0
-    private(set) var axesRedraws = 0
-
-    private struct PlotKey: Equatable {
-        let size: CGSize
-        let scale: CGFloat
-        let type: ChartType
-        let dualAxis: Bool
-        let style: ChartVisualStyle
-        let rangeLo: Double
-        let rangeHi: Double
-        let yLeftLo: Double
-        let yLeftHi: Double
-        let yRightLo: Double
-        let yRightHi: Double
-        let weightsStamp: Int
-        let piePopStamp: Int
-        let hoveredBarIndex: Int
-        let themeIdentity: Int
-        let dataCount: Int
-        let seriesCount: Int
-    }
-
-    private struct AxesKey: Equatable {
-        let plotRect: CGRect
-        let range: ClosedRange<Double>
-        let style: XTickStyle
-    }
-
-    private struct XTickStyle: Equatable {
-        let format: ChartXFormat
-        let themeIdentity: Int
-        let space: CGColorSpace
-        let scale: CGFloat
-    }
-
-    private struct YAxisKey: Equatable {
-        let plotRect: CGRect
-        let left: ClosedRange<Double>
-        let right: ClosedRange<Double>?
-        let leftTicks: [ChartYTick]
-        let rightTicks: [ChartYTick]
-        let type: ChartType
-        let dualAxis: Bool
-        let leftVisible: Bool
-        let themeIdentity: Int
-        let space: CGColorSpace
-        let scale: CGFloat
-        let currency: String
-    }
-
-    private struct TooltipKey: Equatable {
-        let index: Int
-        let pieSum: Double
-        let type: ChartType
-        let zoomable: Bool
-        let zoomed: Bool
-        let currency: String
-        let rate: Double
-        let visibleMask: [Bool]
-        let themeIdentity: Int
-        let scale: CGFloat
-    }
+    var axesRedraws: Int { axes.redraws }
 
     override func commonInit() {
         super.commonInit()
@@ -195,60 +84,29 @@ final class ChartLayer: LoomLayer {
         addSublayer(headerLayer)
     }
 
-    deinit {
-        stopFrames?()
-    }
+    var isAnimating: Bool { clock.isRunning }
 
-    var isAnimating: Bool { stopFrames != nil }
+    var isEffectivelyZoomed: Bool { state.isZoomed }
 
-    var isEffectivelyZoomed: Bool { options.zoomed || pieZoom != nil }
+    var effectiveType: ChartType { state.type }
 
-    var effectiveType: ChartType {
-        if pieZoom != nil { return .pie }
-        if options.style == .glassFill && chartType == .line { return .area }
-        return chartType
-    }
+    var effectiveRange: ClosedRange<Double> { state.range }
 
-    var effectiveRange: ClosedRange<Double> {
-        animatedRange ?? targetRange
-    }
-
-    private var targetRange: ClosedRange<Double> { pieZoom?.range ?? selection.range }
-    private var leadingInterval: Double { effectiveType.usesTrailingBuckets ? data.stepInterval : 0 }
+    private var targetRange: ClosedRange<Double> { state.targetRange }
+    private var pieHover: ChartMotion.PieHover? { state.pieHover }
+    private var leadingInterval: Double { LoomChartLayerPlan.leadingInterval(usesTrailingBuckets: effectiveType.usesTrailingBuckets, stepInterval: data.stepInterval) }
     private var plotXMin: Double { data.xMin - leadingInterval }
 
     func reset() {
         stopTicking()
         dataCache.clear()
-        data = .empty
-        chartType = .line
-        options = ChartOptions()
-        selection = ChartRangeSelection()
-        configuredRange = .null
-        animatedRange = nil
+        state = ChartInteractionState()
         frameDriver = nil
         removeAnimation(forKey: "chartTransition")
-        visibleMask = []
-        interactiveVisibleOverride = nil
-        pieZoom = nil
-        hoveredIndex = nil
-        hoveredPieSlice = nil
-        cachedPieSlices = []
-        currentWeights = []
-        targetWeights = []
-        currentLeftRange = 0...1
-        targetLeftRange = 0...1
-        currentRightRange = nil
-        targetRightRange = nil
-        currentPiePop = []
-        hasRenderedOnce = false
-        invalidatePlot()
-        plotGeometry = ChartPlotGeometry()
-        lastPlotKey = nil
-        invalidateAxes()
+        plot.reset()
+        axes = ChartAxesState()
         lastTooltipKey = nil
         plotRedraws = 0
-        axesRedraws = 0
         for s in seriesShapes { s.removeFromSuperlayer() }
         seriesShapes.removeAll()
         for gradient in areaGradients { gradient.removeFromSuperlayer() }
@@ -292,76 +150,35 @@ final class ChartLayer: LoomLayer {
         let s = e.style
         self.theme = theme
         self.palette = ChartPalette(theme: theme)
-        let prevData = data
         let nextData = chartRenderer?.resolveChartData(dataCache, x: s.axisX, series: s.series)
             ?? dataCache.resolve(x: s.axisX, series: s.series)
         let nextType = ChartType.parse(s.chartType)
         let nextOpts = ChartOptions.parse(s.chartOptions)
-        configuredRange = s.chartRange
-        let nextRange = ChartRange.parse(configuredRange, minRange: nextOpts.minRange)
-
-        let changedData = nextData != prevData || nextType != chartType
-        let previousRange = effectiveRange
-        let reveal = options.loading && !nextOpts.loading && nextOpts.error.isEmpty
-        let animate = hasRenderedOnce && nextOpts.animated && !ChartLayer.reduceMotion()
-        if changedData {
-            pieZoom = nil
+        let change = state.prepare(data: nextData, type: nextType, options: nextOpts, reduceMotion: ChartLayer.reduceMotion())
+        if change.changedData {
             clearHover()
-            invalidateAxes()
-            lastPlotKey = nil
-            invalidatePlot()
-            plotGeometry = ChartPlotGeometry()
-            if nextData.series.map(\.id) != prevData.series.map(\.id) {
-                interactiveVisibleOverride = nil
-            }
+            lastTooltipKey = nil
+            axes.invalidate()
+            plot.reset()
         }
-        selection.configure(nextRange, zoomed: nextOpts.zoomed, changedData: changedData)
-        self.data = nextData
-        self.chartType = nextType
-        self.options = nextOpts
+        state.configure(change, data: nextData, type: nextType, options: nextOpts, range: s.chartRange, visible: s.chartVisible)
         seriesColors = nextData.series.enumerated().map { palette.seriesColor($0.element, index: $0.offset, theme: theme) }
-
-        if let overrideIds = interactiveVisibleOverride, s.chartVisible == .null {
-            let val = Value.list(overrideIds.map { .string($0) })
-            self.visibleMask = ChartVisibility.parse(val, series: nextData.series)
-        } else {
-            self.visibleMask = ChartVisibility.parse(s.chartVisible, series: nextData.series)
-        }
-
-        if reveal { animateTransition() }
-        if animate && !changedData && pieZoom == nil && previousRange != targetRange {
-            animatedRange = previousRange
-        } else if changedData || !animate {
-            animatedRange = nil
-        }
-        syncTargets(animate: animate)
+        if change.reveal { animateTransition() }
+        syncTargets(animate: change.animate)
         autoreleasepool { renderNow() }
     }
 
     func updateRange(_ value: Value) {
-        guard value != configuredRange else { return }
-        configuredRange = value
-        let previous = effectiveRange
-        selection.configure(ChartRange.parse(value, minRange: options.minRange), zoomed: options.zoomed, changedData: false)
-        guard pieZoom == nil, previous != targetRange else { return }
-        let animate = hasRenderedOnce && options.animated && !ChartLayer.reduceMotion()
-        if animate { animatedRange = previous }
+        guard let animate = state.updateRange(value, reduceMotion: ChartLayer.reduceMotion()) else { return }
         syncTargets(animate: animate)
         renderNow()
     }
 
     func applyInteractiveRange(_ newRange: ClosedRange<Double>, dragging: Bool = false) {
-        guard newRange != targetRange || animatedRange != nil else { return }
-        animatedRange = nil
-        if pieZoom != nil {
-            pieZoom?.range = newRange
-            clearHover()
-        } else {
-            selection.select(newRange)
-        }
-        let dragPlot = dragging && effectiveType != .pie && hasRenderedOnce && !options.loading && options.error.isEmpty
-        syncTargets(animate: !dragPlot && hasRenderedOnce && options.animated && !ChartLayer.reduceMotion(), syncWeights: false)
-        if dragPlot {
+        guard let change = state.select(newRange, dragging: dragging, reduceMotion: ChartLayer.reduceMotion()) else { return }
+        if change.clearHover { clearHover() }
+        syncTargets(animate: change.animate, syncWeights: false)
+        if change.dragPlot {
             renderPlot(plotRect: plotRect(), offMain: true)
         } else {
             renderNow()
@@ -369,9 +186,8 @@ final class ChartLayer: LoomLayer {
     }
 
     func applyInteractiveVisible(_ ids: [String]) {
-        interactiveVisibleOverride = ids
-        visibleMask = ChartVisibility.parse(.list(ids.map { .string($0) }), series: data.series)
-        syncTargets(animate: hasRenderedOnce && options.animated && !ChartLayer.reduceMotion())
+        state.pick(ids)
+        syncTargets(animate: state.animates(reduceMotion: ChartLayer.reduceMotion()))
         renderNow()
     }
 
@@ -383,59 +199,32 @@ final class ChartLayer: LoomLayer {
     }
 
     func hover(at point: CGPoint?) {
-        guard let point, !options.loading, options.error.isEmpty, !data.isEmpty else {
-            clearHover()
-            return
-        }
         let pr = plotRect()
-        if effectiveType == .pie {
-            let center = CGPoint(x: pr.width * 0.5, y: pr.height * 0.5)
-            let radius = min(pr.width, pr.height) / 2
-            let local = CGPoint(x: point.x - pr.minX, y: point.y - pr.minY)
-            let slice = ChartMath.hitTestPie(point: local, center: center, radius: radius, slices: cachedPieSlices)
-            if slice != hoveredPieSlice {
-                hoveredPieSlice = slice
-                hoveredIndex = nil
-                if options.animated && !ChartLayer.reduceMotion() {
-                    startTicking()
-                } else {
-                    currentPiePop = cachedPieSlices.indices.map { $0 == slice ? 1.0 : 0.0 }
-                }
-                renderPlotAndOverlay(plotRect: pr)
-            }
-            return
-        }
-
-        guard pr.insetBy(dx: -8, dy: 0).contains(point) else {
-            clearHover()
-            return
-        }
-        let normX = pr.width > 0 ? Double((point.x - pr.minX) / pr.width) : 0
-        let stepOffset = effectiveType == .step && options.dualAxis
-        let hit = ChartMath.hitTestCartesian(
-            x: data.x,
-            range: effectiveRange,
-            normalizedX: normX,
-            stepInterval: data.stepInterval,
-            stepMidpointOffset: stepOffset,
-            leadingInterval: leadingInterval
-        )
-        let newIndex = hit?.index
-        if newIndex != hoveredIndex {
-            hoveredIndex = newIndex
-            hoveredPieSlice = nil
-            renderOverlayAndTooltip(plotRect: pr)
-            if effectiveType == .bars || effectiveType == .stackedBars {
+        switch state.hover(at: point, plotRect: pr, presentedRange: plot.presentedViewport?.range) {
+        case .unchanged:
+            break
+        case .cleared:
+            hideHover(plotRect: pr)
+        case .pie(let hover):
+            updatePieMotion(hover)
+            renderPlotAndOverlay(plotRect: pr)
+        case .cartesian(let redrawsBars):
+            renderOverlayAndTooltip(plotRect: pr, viewport: redrawsBars ? nil : plot.presentedViewport)
+            if redrawsBars {
                 renderPlot(plotRect: pr)
             }
         }
     }
 
+    private func updatePieMotion(_ hover: ChartMotion.PieHover) {
+        if state.popSlice(hover, reduceMotion: ChartLayer.reduceMotion()) { startTicking() }
+    }
+
     private func clearHover() {
-        let hadHover = hoveredIndex != nil || hoveredPieSlice != nil
-        hoveredIndex = nil
-        hoveredPieSlice = nil
-        guard hadHover else { return }
+        if state.clearHover() { hideHover(plotRect: plotRect()) }
+    }
+
+    private func hideHover(plotRect pr: CGRect) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         hoverLineLayer?.isHidden = true
@@ -443,12 +232,9 @@ final class ChartLayer: LoomLayer {
         tooltipLayer?.isHidden = true
         lastTooltipKey = nil
         CATransaction.commit()
-        let pr = plotRect()
-        if effectiveType == .bars || effectiveType == .stackedBars || effectiveType == .pie {
-            if effectiveType == .pie && options.animated && !ChartLayer.reduceMotion() {
-                startTicking()
-            } else if effectiveType == .pie {
-                currentPiePop = [Double](repeating: 0, count: cachedPieSlices.count)
+        if ChartHoverClearPolicy.redrawPlot(effectiveType) {
+            if effectiveType == .pie {
+                updatePieMotion(ChartMotion.PieHover(sliceCount: cachedPieSlices.count, slice: nil))
             }
             renderPlot(plotRect: pr)
         }
@@ -462,276 +248,125 @@ final class ChartLayer: LoomLayer {
     }
 
     func click(at point: CGPoint) -> ClickAction {
-        guard !options.loading, options.error.isEmpty, !data.isEmpty else { return .none }
-        if isEffectivelyZoomed && zoomOutButtonFrame.insetBy(dx: -6, dy: -6).contains(point) {
-            if pieZoom != nil {
-                animateTransition()
-                clearHover()
-                pieZoom = nil
-                if let e = owner {
-                    ChartSiblings.find(from: e).preview?.endPieZoom()
-                }
-                syncTargets(animate: options.animated && !ChartLayer.reduceMotion())
-                renderNow()
-                return .internalHandled
-            }
-            return .zoomOut
+        let action = ChartPointerState.click(at: point, zoomOutButton: zoomOutButtonFrame, options: options, showsPie: pieZoom != nil,
+                                             tooltipFrame: tooltipLayer.flatMap { $0.isHidden ? nil : $0.frame },
+                                             data: data, type: effectiveType) { refreshHover in
+            if refreshHover { hover(at: point) }
+            return hoveredIndex
         }
-
-        let overTooltip = tooltipLayer.map { !$0.isHidden && $0.frame.contains(point) } ?? false
-        if !overTooltip {
-            hover(at: point)
-        }
-
-        if effectiveType == .percent && options.zoomToPie, let idx = hoveredIndex, idx < data.count {
-            let window = ChartMath.pieZoomWindow(around: idx, count: data.count)
-            let zoomData = ChartData(x: Array(data.x[window]), series: data.series.map { series in
-                ChartSeries(id: series.id, name: series.name, color: series.color, darkColor: series.darkColor, values: Array(series.values[window]))
-            })
-            let newRange = ChartMath.pagedRange(index: idx - window.lowerBound, count: zoomData.count)
+        switch action {
+        case .closePie:
             animateTransition()
-            animatedRange = nil
-            pieZoom = PieZoomState(data: zoomData, range: newRange)
-            hoveredIndex = nil
+            clearHover()
+            state.closePie()
             if let e = owner {
-                ChartSiblings.find(from: e).preview?.beginPieZoom(data: zoomData, range: newRange)
+                ChartSiblings.find(from: e).preview?.endPieZoom()
             }
             syncTargets(animate: options.animated && !ChartLayer.reduceMotion())
             renderNow()
             return .internalHandled
+        case .zoomOut:
+            return .zoomOut
+        case let .openPie(zoom):
+            animateTransition()
+            state.openPie(zoom)
+            if let e = owner {
+                ChartSiblings.find(from: e).preview?.beginPieZoom(data: zoom.data, range: zoom.range)
+            }
+            syncTargets(animate: options.animated && !ChartLayer.reduceMotion())
+            renderNow()
+            return .internalHandled
+        case let .zoom(x, index):
+            return .zoom(x: x, index: index)
+        case .none:
+            return .none
         }
-
-        if options.zoomable && !isEffectivelyZoomed, let idx = hoveredIndex, idx < data.count {
-            return .zoom(x: data.x[idx], index: idx)
-        }
-        return .none
     }
 
     func plotRect() -> CGRect {
-        let top: CGFloat = options.header ? ChartLayer.topInset : 12
-        let bottom = ChartLayer.bottomInset
-        return CGRect(
-            x: ChartLayer.sideInset,
-            y: top,
-            width: max(1, bounds.width - ChartLayer.sideInset * 2),
-            height: max(1, bounds.height - top - bottom)
-        )
+        ChartHoverState.plotRect(in: bounds, header: options.header)
     }
 
     private func animateTransition() {
-        guard options.animated && !ChartLayer.reduceMotion() else { return }
+        guard ChartFade.runs(options, reduceMotion: ChartLayer.reduceMotion()) else { return }
         let fade = CATransition()
         fade.type = .fade
-        fade.duration = 0.22
+        fade.duration = ChartFade.duration
         fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
         add(fade, forKey: "chartTransition")
     }
 
     private func syncTargets(animate: Bool, syncWeights: Bool = true) {
-        if syncWeights {
-            targetWeights = visibleMask.map { $0 ? 1 : 0 }
-            if currentWeights.count != targetWeights.count { currentWeights = targetWeights }
-        }
-
-        let height = plotRect().height
-        axisScaleHeight = height
-        let window = ChartMath.verticalScaleWindow(x: data.x, range: targetRange, leadingInterval: leadingInterval)
-        let yBounds = ChartMath.visibleYRange(
-            data: data,
-            type: effectiveType,
-            visible: visibleMask,
-            weights: targetWeights,
-            window: window,
-            dualAxis: options.dualAxis
-        )
-        var nextLeftScale = ChartMath.verticalScale(range: yBounds.left, plotHeight: height, percent: effectiveType == .percent)
-        var nextRightScale: ChartVerticalScale?
-        if let rightBounds = yBounds.right {
-            let right = ChartMath.verticalScale(range: rightBounds, plotHeight: height)
-            let aligned = ChartMath.alignedVerticalScales(
-                left: nextLeftScale,
-                right: right,
-                leftVisible: visibleMask.first ?? true,
-                rightVisible: visibleMask.dropFirst().first ?? true
-            )
-            nextLeftScale = aligned.left
-            nextRightScale = aligned.right
-        }
-        if nextLeftScale != leftScale || nextRightScale != rightScale || tickCurrency != options.currency || tickRate != options.rate {
-            leftScale = nextLeftScale
-            rightScale = nextRightScale
-            tickCurrency = options.currency
-            tickRate = options.rate
-            leftTicks = ChartMath.verticalTicks(scale: leftScale, displayedRange: leftScale.range, currency: tickCurrency)
-            if !tickCurrency.isEmpty, tickRate > 0 {
-                rightTicks = ChartMath.verticalTicks(scale: leftScale, displayedRange: leftScale.range, currency: tickCurrency, rate: tickRate)
-            } else if let rightScale {
-                rightTicks = ChartMath.verticalTicks(scale: rightScale, displayedRange: rightScale.range)
-            } else {
-                rightTicks = []
-            }
-        }
-        targetLeftRange = leftScale.range
-        targetRightRange = rightScale?.range
-
-        if !animate || !hasRenderedOnce {
-            currentWeights = targetWeights
-            currentLeftRange = targetLeftRange
-            currentRightRange = targetRightRange
-            animatedRange = nil
-            stopTicking()
-        } else if needsAnimation() {
+        if state.aim(plotHeight: plotRect().height, animate: animate, syncWeights: syncWeights) {
             startTicking()
         } else {
-            snapAnimations()
+            stopTicking()
         }
-    }
-
-    private func needsAnimation() -> Bool {
-        if let animatedRange {
-            let delta = max(abs(animatedRange.lowerBound - targetRange.lowerBound), abs(animatedRange.upperBound - targetRange.upperBound))
-            if delta > 0.0001 { return true }
-        }
-        if currentWeights.count == targetWeights.count {
-            for i in currentWeights.indices where abs(currentWeights[i] - targetWeights[i]) > 0.002 {
-                return true
-            }
-        }
-        let leftSpan = max(1e-6, targetLeftRange.upperBound - targetLeftRange.lowerBound)
-        if abs(currentLeftRange.lowerBound - targetLeftRange.lowerBound) > leftSpan * 0.002 ||
-            abs(currentLeftRange.upperBound - targetLeftRange.upperBound) > leftSpan * 0.002 {
-            return true
-        }
-        if let cr = currentRightRange, let tr = targetRightRange {
-            let rightSpan = max(1e-6, tr.upperBound - tr.lowerBound)
-            if abs(cr.lowerBound - tr.lowerBound) > rightSpan * 0.002 ||
-                abs(cr.upperBound - tr.upperBound) > rightSpan * 0.002 {
-                return true
-            }
-        }
-        if effectiveType == .pie && currentPiePop.count == cachedPieSlices.count {
-            for i in currentPiePop.indices {
-                let target = i == hoveredPieSlice ? 1.0 : 0.0
-                if abs(currentPiePop[i] - target) > 0.005 { return true }
-            }
-        }
-        return false
     }
 
     private func startTicking() {
-        guard stopFrames == nil else { return }
-        guard let frameDriver else {
-            snapAnimations()
-            return
-        }
-        lastFrameTime = CACurrentMediaTime()
-        stopFrames = frameDriver.loomFrames(maxFps: 0) { [weak self] _ in
-            self?.stepAnimation(now: CACurrentMediaTime())
-        }
+        if !clock.start(on: frameDriver, now: CACurrentMediaTime, step: { [weak self] in self?.stepAnimation(now: $0) }) { snapAnimations() }
     }
 
     private func stopTicking() {
-        stopFrames?()
-        stopFrames = nil
+        clock.halt()
     }
 
     private func snapAnimations() {
-        animatedRange = nil
-        currentWeights = targetWeights
-        currentLeftRange = targetLeftRange
-        currentRightRange = targetRightRange
-        if effectiveType == .pie {
-            currentPiePop = cachedPieSlices.indices.map { $0 == hoveredPieSlice ? 1.0 : 0.0 }
-        }
+        motion.settle(pie: pieHover)
         stopTicking()
     }
 
     func stepAnimation(now: CFTimeInterval) {
-        let dt = min(0.05, max(0.001, now - lastFrameTime))
-        lastFrameTime = now
-        let factor = 1.0 - exp(-dt * 18.0)
-        if let animatedRange { self.animatedRange = lerpRange(animatedRange, targetRange, factor) }
-
-        for i in currentWeights.indices where i < targetWeights.count {
-            currentWeights[i] += (targetWeights[i] - currentWeights[i]) * factor
-        }
-        currentLeftRange = lerpRange(currentLeftRange, targetLeftRange, factor)
-        if let tr = targetRightRange {
-            let cr = currentRightRange ?? tr
-            currentRightRange = lerpRange(cr, tr, factor)
-        } else {
-            currentRightRange = nil
-        }
-        if effectiveType == .pie && currentPiePop.count == cachedPieSlices.count {
-            for i in currentPiePop.indices {
-                let target = i == hoveredPieSlice ? 1.0 : 0.0
-                currentPiePop[i] += (target - currentPiePop[i]) * factor
-            }
-        }
-
-        if !needsAnimation() {
-            snapAnimations()
-        }
+        let shouldStop = ChartMotionTickPolicy.step(&motion, elapsed: clock.elapsed(at: now), toward: targetRange, pie: pieHover)
+        if shouldStop { stopTicking() }
         renderNow()
     }
 
-    private func lerpRange(_ a: ClosedRange<Double>, _ b: ClosedRange<Double>, _ t: Double) -> ClosedRange<Double> {
-        let lo = a.lowerBound + (b.lowerBound - a.lowerBound) * t
-        let hi = a.upperBound + (b.upperBound - a.upperBound) * t
-        return lo...max(lo + 1e-9, hi)
-    }
-
     private func renderNow() {
-        guard bounds.width > 1 && bounds.height > 1 else { return }
+        guard ChartPresentationLayout.canRender(bounds: bounds) else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
-        if !options.error.isEmpty {
-            showErrorState()
-            return
+        let stage = ChartStage(error: options.error, loading: options.loading, skeletonSeries: options.skeletonSeries, header: options.header)
+        show(stage)
+        switch stage {
+        case .error: return showErrorState()
+        case let .skeleton(series): return showSkeletonState(series: series)
+        case .plot: break
         }
-        errorLayer?.isHidden = true
-
-        if options.loading {
-            showSkeletonState()
-            return
-        }
-        skeletonLayer?.stop()
-        skeletonLayer?.isHidden = true
-
-        headerLayer.isHidden = !options.header
-        axesLayer.isHidden = false
-        plotLayer.isHidden = false
-        overlayLayer?.isHidden = false
 
         let pr = plotRect()
-        if axisScaleHeight != pr.height { syncTargets(animate: false) }
-        headerLayer.frame = CGRect(x: 0, y: 0, width: bounds.width, height: ChartLayer.topInset)
+        if ChartPresentationLayout.needsAxisResync(axisScaleHeight: state.scaleHeight, plotHeight: pr.height) { syncTargets(animate: false) }
+        headerLayer.frame = ChartPresentationLayout.headerFrame(bounds: bounds, headerHeight: ChartHeaderLayout.height)
         axesLayer.frame = bounds
-        let plotClip = pr.insetBy(dx: -ChartLayer.sideInset, dy: -1)
-        plotLayer.frame = plotClip
-        plotLayer.bounds.origin = CGPoint(x: -ChartLayer.sideInset, y: -1)
+        let plotClip = ChartPresentationLayout.plotClip(plotRect: pr, sideInset: ChartHoverState.sideInset)
+        plotLayer.frame = plotClip.frame
+        plotLayer.bounds.origin = plotClip.boundsOrigin
         overlayLayer?.frame = pr
 
         renderPlot(plotRect: pr)
-        if renderingPlotEpoch != plotEpoch {
+        if ChartPresentationLayout.shouldRenderChrome(isRenderingCurrentEpoch: plot.isRenderingCurrentEpoch) {
             renderChrome(plotRect: pr, viewport: viewport)
         }
-        hasRenderedOnce = true
+        state.markRendered()
+    }
+
+    private func show(_ stage: ChartStage) {
+        headerLayer.isHidden = !stage.showsHeader
+        axesLayer.isHidden = !stage.showsPlot
+        plotLayer.isHidden = !stage.showsPlot
+        overlayLayer?.isHidden = !stage.showsPlot
+        errorLayer?.isHidden = !stage.showsError
+        skeletonLayer?.isHidden = !stage.showsSkeleton
+        if !stage.showsSkeleton { skeletonLayer?.stop() }
+        guard !stage.showsPlot else { return }
+        plot.forget()
+        tooltipLayer?.isHidden = true
     }
 
     private func showErrorState() {
-        invalidatePlot()
-        lastPlotKey = nil
-        headerLayer.isHidden = true
-        axesLayer.isHidden = true
-        plotLayer.isHidden = true
-        overlayLayer?.isHidden = true
-        tooltipLayer?.isHidden = true
-        skeletonLayer?.stop()
-        skeletonLayer?.isHidden = true
-
         let layer = errorLayer ?? {
             let l = CALayer()
             l.delegate = LoomActionlessDelegate.shared
@@ -739,55 +374,31 @@ final class ChartLayer: LoomLayer {
             errorLayer = l
             return l
         }()
-        layer.isHidden = false
         let scale = max(1, contentsScale)
-        if let rendered = ChartTextCache.label(options.error, size: 13, weight: .regular, color: palette.secondary, scale: scale, space: rasterSpace) {
+        if let rendered = ChartTextCache.label(options.error, size: 13, weight: .regular, color: palette.secondary, scale: scale, space: rasterSpace, maxWidth: ChartPresentationLayout.errorLabelWidth(bounds: bounds)) {
             layer.contents = rendered.image
             layer.contentsScale = scale
-            let w = min(bounds.width - 32, rendered.size.width)
-            let h = rendered.size.height
-            layer.frame = CGRect(x: floor((bounds.width - w) * 0.5), y: floor((bounds.height - h) * 0.5), width: w, height: h)
+            layer.frame = ChartPresentationLayout.errorLabelFrame(bounds: bounds, labelSize: rendered.size)
         }
     }
 
-    private func showSkeletonState() {
-        invalidatePlot()
-        lastPlotKey = nil
-        headerLayer.isHidden = true
-        axesLayer.isHidden = true
-        plotLayer.isHidden = true
-        overlayLayer?.isHidden = true
-        tooltipLayer?.isHidden = true
-
+    private func showSkeletonState(series: Int) {
         let skel = skeletonLayer ?? {
             let s = ChartSkeletonLayer()
             addSublayer(s)
             skeletonLayer = s
             return s
         }()
-        skel.isHidden = false
         skel.frame = bounds
         skel.contentsScale = max(1, contentsScale)
-        skel.configure(seriesCount: max(1, options.skeletonSeries), palette: palette, animated: options.animated && !ChartLayer.reduceMotion())
+        skel.configure(seriesCount: series, palette: palette,
+                       animated: ChartPresentationLayout.skeletonAnimated(optionsAnimated: options.animated, reduceMotion: ChartLayer.reduceMotion()))
     }
 
     private func renderHeaderTitle(range: ClosedRange<Double>, scale: CGFloat) {
         titleLaidOut = true
-        let titleText: String
-        if !options.title.isEmpty {
-            titleText = options.title
-        } else if let zoom = pieZoom {
-            titleText = ChartMath.formatDayTitle(zoom.data.x[zoom.selectedIndex])
-        } else {
-            titleText = ChartMath.formatRangeTitle(
-                x: data.x,
-                range: range,
-                xFormat: options.xFormat,
-                stepInterval: data.stepInterval,
-                type: effectiveType,
-                dualAxis: options.dualAxis
-            )
-        }
+        let titleText = ChartHeaderLayout(options: options).title(data: data, range: range, type: effectiveType,
+                                                                  pieDay: pieZoom.map { $0.data.x[$0.selectedIndex] })
 
         if let rendered = ChartTextCache.label(titleText, size: 14, weight: .bold, color: palette.text, scale: scale, space: rasterSpace) {
             let titleLayer = self.titleLayer ?? CALayer()
@@ -799,26 +410,28 @@ final class ChartLayer: LoomLayer {
             titleLayer.isHidden = false
             titleLayer.contents = rendered.image
             titleLayer.contentsScale = scale
-            let x = floor((bounds.width - rendered.size.width) * 0.5)
-            let y = floor((ChartLayer.topInset - rendered.size.height) * 0.5) - 1
-            titleLayer.frame = CGRect(x: x, y: y, width: rendered.size.width, height: rendered.size.height)
+            titleLayer.frame = ChartHeaderLayout.titleFrame(width: bounds.width, size: rendered.size)
         } else {
             titleLayer?.isHidden = true
         }
     }
 
     private func renderHeader(range: ClosedRange<Double>) {
-        headerLayer.isHidden = !options.header
-        guard options.header else {
+        let header = ChartHeaderLayout(options: options)
+        let action = ChartHeaderZoomPolicy.headerRenderAction(header: options.header, titleLaidOut: titleLaidOut)
+        let scale = max(1, contentsScale)
+        switch action {
+        case .hideAndClearDeferred:
+            headerLayer.isHidden = true
             headerLayer.layoutTitle = nil
             return
-        }
-        let scale = max(1, contentsScale)
-        if titleLaidOut {
+        case .renderImmediate:
+            headerLayer.isHidden = false
             renderHeaderTitle(range: range, scale: scale)
-        } else {
+        case .scheduleDeferred:
+            headerLayer.isHidden = false
             headerLayer.layoutTitle = { [weak self] in
-                guard let self, self.options.error.isEmpty, !self.options.loading else { return }
+                guard let self, ChartHeaderZoomPolicy.canRunDeferredTitle(error: self.options.error, loading: self.options.loading) else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 self.renderHeaderTitle(range: range, scale: scale)
@@ -826,26 +439,24 @@ final class ChartLayer: LoomLayer {
             }
             headerLayer.setNeedsLayout()
         }
-        if isEffectivelyZoomed {
-            let label = "‹ " + options.strings.zoomOut
-            let textColor = options.style.isGlass ? palette.text : palette.accent
+        let zoom = ChartHeaderZoomPolicy.zoomOut(isEffectivelyZoomed: isEffectivelyZoomed, glass: header.glass, buttonHeight: ChartHeaderLayout.buttonHeight)
+        if zoom.visible {
+            let label = header.zoomLabel
+            let textColor = zoom.textRole == .text ? palette.text : palette.accent
             if let rendered = ChartTextCache.label(label, size: 12, weight: .semibold, color: textColor, scale: scale, space: rasterSpace) {
                 let (zoomOutLayer, zoomOutTextLayer) = zoomOutLayers ?? makeZoomOutLayers()
                 zoomOutLayer.isHidden = false
-                let padH: CGFloat = 10
-                let w = rendered.size.width + padH * 2
-                let h = ChartLayer.zoomOutRectHeight
-                let frame = CGRect(x: 12, y: floor((ChartLayer.topInset - h) * 0.5), width: w, height: h)
-                zoomOutButtonFrame = frame
-                zoomOutLayer.frame = frame
-                zoomOutLayer.backgroundColor = options.style.isGlass ? palette.zoomOutBackground : nil
-                zoomOutLayer.borderColor = options.style.isGlass ? palette.zoomOutBorder : nil
-                zoomOutLayer.borderWidth = options.style.isGlass ? 1 : 0
+                let frames = ChartHeaderLayout.zoomFrames(size: rendered.size)
+                zoomOutButtonFrame = frames.button
+                zoomOutLayer.frame = frames.button
+                zoomOutLayer.backgroundColor = zoom.glass ? palette.zoomOutBackground : nil
+                zoomOutLayer.borderColor = zoom.glass ? palette.zoomOutBorder : nil
+                zoomOutLayer.borderWidth = header.borderWidth
                 zoomOutTextLayer.contents = rendered.image
                 zoomOutTextLayer.contentsScale = scale
-                zoomOutTextLayer.frame = CGRect(x: padH, y: floor((h - rendered.size.height) * 0.5), width: rendered.size.width, height: rendered.size.height)
+                zoomOutTextLayer.frame = frames.label
             }
-        } else {
+        } else if zoom.resetFrame {
             zoomOutLayers?.button.isHidden = true
             zoomOutButtonFrame = .zero
         }
@@ -854,7 +465,7 @@ final class ChartLayer: LoomLayer {
     private func makeZoomOutLayers() -> (button: CALayer, label: CALayer) {
         let button = CALayer()
         button.delegate = LoomActionlessDelegate.shared
-        button.cornerRadius = 13
+        button.cornerRadius = ChartHeaderZoomPolicy.zoomOutCornerRadius(buttonHeight: ChartHeaderLayout.buttonHeight)
         let label = CALayer()
         label.delegate = LoomActionlessDelegate.shared
         button.addSublayer(label)
@@ -863,134 +474,76 @@ final class ChartLayer: LoomLayer {
         return (button, label)
     }
 
-    private func invalidateAxes() {
-        lastAxesKey = nil
-        lastYAxisKey = nil
-        xTickImages.removeAll(keepingCapacity: true)
-    }
-
-    private func renderAxes(plotRect pr: CGRect, viewport: PlotViewport) {
-        let type = effectiveType
-        if type == .pie {
-            guard lastAxesKey != nil || lastYAxisKey != nil else { return }
-            invalidateAxes()
+    private func renderAxes(plotRect pr: CGRect, viewport: ChartPlotViewport) {
+        let scale = max(1, contentsScale)
+        switch axes.update(data: data, type: effectiveType, options: options, visible: visibleMask, viewport: viewport,
+                           plotRect: pr, themeIdentity: theme.identity, space: rasterSpace, scale: scale) {
+        case .none:
+            return
+        case .hide:
             baselineLayer.isHidden = true
             for layers in [gridLayers, leftTickLayers, rightTickLayers, xTickLayers] {
                 for layer in layers { layer.isHidden = true }
             }
-            return
+        case let .draw(vertical, labelFormat):
+            if let vertical { updateYAxis(vertical) }
+            if let labelFormat { updateXAxis(plotRect: pr, range: viewport.range, format: labelFormat, scale: scale) }
         }
+    }
 
-        let scale = max(1, contentsScale)
-        let format = ChartMath.resolvedXFormat(options.xFormat, x: data.x, stepInterval: data.stepInterval)
-        let style = XTickStyle(format: format, themeIdentity: theme.identity, space: rasterSpace, scale: scale)
-        if style != xTickStyle {
-            xTickStyle = style
-            xTickImages.removeAll(keepingCapacity: true)
-        }
-        let xKey = AxesKey(plotRect: pr, range: viewport.range, style: style)
-        let yKey = YAxisKey(plotRect: pr, left: viewport.left, right: viewport.right, leftTicks: viewport.leftTicks,
-                           rightTicks: viewport.rightTicks, type: type, dualAxis: options.dualAxis,
-                           leftVisible: visibleMask.first ?? true, themeIdentity: theme.identity, space: rasterSpace, scale: scale, currency: options.currency)
-        guard xKey != lastAxesKey || yKey != lastYAxisKey else { return }
-        axesRedraws += 1
-        if yKey != lastYAxisKey {
-            lastYAxisKey = yKey
-            updateYAxis(yKey)
-        }
-        guard xKey != lastAxesKey else { return }
-        lastAxesKey = xKey
-
-        ChartMath.horizontalTickIndices(x: data.x, plotWidth: pr.width, sideInset: pr.minX, format: format,
-                                        stepInterval: data.stepInterval, range: viewport.range, type: type, into: &xTickIndices)
-        let span = max(1e-9, data.xMax - plotXMin)
-        let visLo = plotXMin + viewport.range.lowerBound * span
-        let visHi = plotXMin + viewport.range.upperBound * span
-        let visSpan = max(1e-9, visHi - visLo)
-
-        ensurePool(&xTickLayers, count: xTickIndices.count, parent: axesLayer)
-        var usedCount = 0
-        for index in xTickIndices {
-            let value = data.x[index]
-            let image = xTickImages[index] ?? ChartTextCache.label(ChartMath.formatXLabel(value, format: format), size: 11, weight: .regular,
-                                                                 color: palette.secondary, scale: scale, space: rasterSpace)
-            guard let image else { continue }
-            if xTickImages.count >= 128 { xTickImages.removeAll(keepingCapacity: true) }
-            xTickImages[index] = image
-            let cx = pr.minX + CGFloat((value - visLo) / visSpan) * pr.width
-            let layer = xTickLayers[usedCount]
+    private func updateXAxis(plotRect pr: CGRect, range: ClosedRange<Double>, format: ChartXFormat, scale: CGFloat) {
+        ensurePool(&xTickLayers, count: axes.ticks.count, parent: axesLayer)
+        let usedCount = axes.placeLabels(data: data, plotXMin: plotXMin, plotRect: pr, range: range, size: { $0.size }, make: { value in
+            ChartTextCache.label(ChartMath.formatXLabel(value, format: format), size: 11, weight: .regular, color: palette.secondary, scale: scale, space: rasterSpace)
+        }, place: { slot, image, frame in
+            let layer = xTickLayers[slot]
             layer.isHidden = false
             layer.contents = image.image
             layer.contentsScale = scale
-            layer.frame = CGRect(x: cx - image.size.width + 1, y: pr.maxY + 6, width: image.size.width, height: image.size.height)
-            usedCount += 1
-        }
+            layer.frame = frame
+        })
         for i in usedCount..<xTickLayers.count { xTickLayers[i].isHidden = true }
     }
 
-    private func updateYAxis(_ axis: YAxisKey) {
-        let pr = axis.plotRect
-        let pixel = 1 / axis.scale
-        let usesBarGrid = axis.type == .bars || axis.type == .stackedBars || axis.type == .percent || (axis.type == .step && !axis.dualAxis)
-        let gridColor = usesBarGrid ? palette.barGridLine : palette.gridLine
-        let useRightGrid = axis.dualAxis && !axis.leftVisible
-        let ticks = useRightGrid ? axis.rightTicks : axis.leftTicks
-        let range = useRightGrid ? axis.right ?? axis.left : axis.left
-        let span = max(1e-9, range.upperBound - range.lowerBound)
-        while gridLayers.count < ticks.count {
+    private func updateYAxis(_ axis: ChartVerticalAxis<CGColorSpace>) {
+        let axes = axis.drawing(seriesCount: seriesColors.count)
+        while gridLayers.count < axes.lines.count {
             let layer = CALayer()
             layer.delegate = LoomActionlessDelegate.shared
             axesLayer.insertSublayer(layer, below: baselineLayer)
             gridLayers.append(layer)
         }
-        var usedCount = 0
-        for tick in ticks {
-            let y = ceil((pr.maxY - CGFloat((tick.value - range.lowerBound) / span) * pr.height) * axis.scale) / axis.scale
-            guard y < pr.maxY - 2, y >= pr.minY - pixel else { continue }
-            let layer = gridLayers[usedCount]
+        for (index, frame) in axes.lines.enumerated() {
+            let layer = gridLayers[index]
             layer.isHidden = false
-            layer.backgroundColor = gridColor
-            layer.frame = CGRect(x: pr.minX, y: y - pixel / 2, width: pr.width, height: pixel)
-            usedCount += 1
+            layer.backgroundColor = palette[axes.line]
+            layer.frame = frame
         }
-        for i in usedCount..<gridLayers.count { gridLayers[i].isHidden = true }
+        for i in axes.lines.count..<gridLayers.count { gridLayers[i].isHidden = true }
         baselineLayer.isHidden = false
-        baselineLayer.backgroundColor = usesBarGrid ? palette.barGridLine : palette.baseLine
-        baselineLayer.frame = CGRect(x: pr.minX, y: pr.maxY - pixel / 2, width: pr.width, height: pixel)
+        baselineLayer.backgroundColor = palette[axes.baselineLine]
+        baselineLayer.frame = axes.baseline
 
-        let leftColor = axis.dualAxis ? seriesColors.first ?? palette.secondary : palette.secondary
-        let rightColor = axis.dualAxis && seriesColors.count >= 2 ? seriesColors[1] : palette.secondary
-        updateVerticalTickLayers(&leftTickLayers, ticks: axis.leftTicks, range: axis.left, color: leftColor, currency: axis.currency, plotRect: pr, scale: axis.scale, rightAligned: false)
-        updateVerticalTickLayers(&rightTickLayers, ticks: axis.rightTicks, range: axis.right ?? axis.left, color: rightColor, currency: "", plotRect: pr, scale: axis.scale, rightAligned: true)
+        updateVerticalTickLayers(&leftTickLayers, column: axes.left, scale: axis.scale)
+        updateVerticalTickLayers(&rightTickLayers, column: axes.right, scale: axis.scale)
     }
 
-    private func updateVerticalTickLayers(
-        _ layers: inout [CALayer],
-        ticks: [ChartYTick],
-        range: ClosedRange<Double>,
-        color: CGColor,
-        currency: String,
-        plotRect: CGRect,
-        scale: CGFloat,
-        rightAligned: Bool
-    ) {
-        ensurePool(&layers, count: ticks.count, parent: axesLayer)
-        let span = max(1e-9, range.upperBound - range.lowerBound)
-        for (index, tick) in ticks.enumerated() {
+    private func updateVerticalTickLayers(_ layers: inout [CALayer], column: ChartValueAxes.Column, scale: CGFloat) {
+        let color = column.seriesIndex.map { seriesColors[$0] } ?? palette.secondary
+        ensurePool(&layers, count: column.ticks.count, parent: axesLayer)
+        for (index, tick) in column.ticks.enumerated() {
             let layer = layers[index]
-            let y = plotRect.maxY - CGFloat((tick.value - range.lowerBound) / span) * plotRect.height
-            guard y >= plotRect.minY, y <= plotRect.maxY,
-                  let label = ChartTextCache.label(tick.label, size: 11, weight: .regular, color: color, scale: scale, space: rasterSpace, currencyIcon: currency) else {
+            guard let label = ChartTextCache.label(tick.label, size: 11, weight: .regular, color: color, scale: scale, space: rasterSpace, currencyIcon: column.currency),
+                  let frame = column.labelFrame(tick, size: label.size) else {
                 layer.isHidden = true
                 continue
             }
             layer.isHidden = false
             layer.contents = label.image
             layer.contentsScale = scale
-            let x = rightAligned ? plotRect.maxX - label.size.width : plotRect.minX
-            layer.frame = CGRect(x: x, y: y - 19, width: label.size.width, height: label.size.height)
+            layer.frame = frame
         }
-        for index in ticks.count..<layers.count { layers[index].isHidden = true }
+        for index in column.ticks.count..<layers.count { layers[index].isHidden = true }
     }
 
     private func renderPlotAndOverlay(plotRect pr: CGRect) {
@@ -998,33 +551,24 @@ final class ChartLayer: LoomLayer {
         renderOverlayAndTooltip(plotRect: pr)
     }
 
-    private func renderChrome(plotRect pr: CGRect, viewport: PlotViewport) {
+    private func renderChrome(plotRect pr: CGRect, viewport: ChartPlotViewport) {
         renderHeader(range: viewport.range)
         renderAxes(plotRect: pr, viewport: viewport)
         renderOverlayAndTooltip(plotRect: pr, viewport: viewport)
     }
 
-    private func invalidatePlot() {
-        plotEpoch &+= 1
-        pendingPlot = nil
-    }
-
-    private func presentPlot(_ paths: [ChartPlotPath], request: PlotRequest) {
-        let drawing = request.drawing
-        let size = drawing.size
-        let frame = CGRect(origin: .zero, size: size)
+    private func presentPlot(_ paths: [ChartPlotPath], request: ChartPlotRequest) {
+        let plan = request.plan
+        let frame = plan.frame
         ensureShapePool(&seriesShapes, count: paths.count, parent: plotLayer)
         for index in paths.count..<seriesShapes.count { seriesShapes[index].isHidden = true }
 
-        let hasArea = drawing.type == .area
-        let hasHighlight = drawing.hoveredIndex != nil
-        if hasArea { ensureAreaPool(count: paths.count) }
-        if hasHighlight { ensureShapePool(&highlights, count: paths.count, parent: plotLayer) }
-        for index in (hasArea ? paths.count : 0)..<areaGradients.count { areaGradients[index].isHidden = true }
-        for index in (hasHighlight ? paths.count : 0)..<highlights.count { highlights[index].isHidden = true }
+        if plan.hasArea { ensureAreaPool(count: paths.count) }
+        if plan.hasHighlight { ensureShapePool(&highlights, count: paths.count, parent: plotLayer) }
+        for index in plan.visibleAreaCount(pathCount: paths.count)..<areaGradients.count { areaGradients[index].isHidden = true }
+        for index in plan.visibleHighlightCount(pathCount: paths.count)..<highlights.count { highlights[index].isHidden = true }
         for (index, part) in paths.enumerated() {
             let color = seriesColors[part.seriesIndex]
-            let opacity = Float(drawing.weights[part.seriesIndex])
             let shape = seriesShapes[index]
             shape.isHidden = false
             shape.frame = frame
@@ -1032,26 +576,26 @@ final class ChartLayer: LoomLayer {
             shape.fillColor = part.stroke ? nil : color
             shape.strokeColor = part.stroke ? color : nil
             if part.stroke {
-                let step = drawing.type == .step
-                shape.lineWidth = 2
+                let step = plan.strokeStyle == .step
+                shape.lineWidth = ChartPlotPresentationPlan.strokeWidth
                 shape.lineJoin = step ? .miter : .round
                 shape.lineCap = step ? .butt : .round
             }
-            shape.opacity = hasHighlight ? 0.5 : (drawing.type.startsAtZero ? 1 : opacity)
+            shape.opacity = plan.seriesOpacity(forSeries: part.seriesIndex)
 
-            if hasArea {
+            if plan.hasArea {
                 let gradient = areaGradients[index]
                 gradient.isHidden = part.underlay == nil
                 if let underlay = part.underlay {
                     gradient.frame = frame
-                    gradient.colors = [color.copy(alpha: 0.28) ?? color, color.copy(alpha: 0) ?? color]
-                    gradient.opacity = opacity
+                    gradient.colors = [color.copy(alpha: ChartPlotPresentationPlan.areaTopAlpha) ?? color, color.copy(alpha: 0) ?? color]
+                    gradient.opacity = plan.areaOpacity(forSeries: part.seriesIndex)
                     let mask = areaMasks[index]
                     mask.frame = frame
                     mask.path = underlay
                 }
             }
-            if hasHighlight {
+            if plan.hasHighlight {
                 let shape = highlights[index]
                 shape.isHidden = part.highlight == nil
                 if let highlight = part.highlight {
@@ -1064,146 +608,64 @@ final class ChartLayer: LoomLayer {
         plotRedraws += 1
     }
 
-    private func drawPendingPlot() {
-        guard renderingPlotEpoch == nil, let request = pendingPlot else { return }
-        pendingPlot = nil
-        let epoch = plotEpoch
-        renderingPlotEpoch = epoch
-        let geometry = plotGeometry
-        Self.plotQueue.async { [weak self] in
-            let paths = autoreleasepool { geometry.makePaths(request.drawing) }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                if epoch == self.plotEpoch {
-                    self.presentPlot(paths, request: request)
-                    self.renderChrome(plotRect: request.rect, viewport: request.viewport)
-                }
-                CATransaction.commit()
-                self.renderingPlotEpoch = nil
-                self.drawPendingPlot()
-            }
-        }
+    private func presentLatePlot(_ paths: [ChartPlotPath], request: ChartPlotRequest) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        presentPlot(paths, request: request)
+        renderChrome(plotRect: request.rect, viewport: request.viewport)
+        CATransaction.commit()
     }
 
     private func renderPlot(plotRect pr: CGRect, offMain: Bool = false) {
-        let type = effectiveType
-        let series = data.series
-        guard !data.isEmpty, pr.width > 1, pr.height > 1 else {
+        let scale = max(1, contentsScale)
+        switch plot.step(data: data, type: effectiveType, options: options, plotRect: pr, scale: scale,
+                         viewport: viewport, motion: motion, hoveredIndex: hoveredIndex, themeIdentity: theme.identity) {
+        case .keep:
+            return
+        case .clear:
             for s in seriesShapes { s.isHidden = true }
             for gradient in areaGradients { gradient.isHidden = true }
             for highlight in highlights { highlight.isHidden = true }
-            invalidatePlot()
-            lastPlotKey = nil
             for l in pieLabelLayers { l.isHidden = true }
-            return
-        }
-
-        var wHasher = Hasher()
-        for w in currentWeights { wHasher.combine(Int((w * 1000).rounded())) }
-        var pHasher = Hasher()
-        for p in currentPiePop { pHasher.combine(Int((p * 1000).rounded())) }
-
-        let scale = max(1, contentsScale)
-        let key = PlotKey(
-            size: pr.size,
-            scale: scale,
-            type: type,
-            dualAxis: options.dualAxis,
-            style: options.style,
-            rangeLo: effectiveRange.lowerBound,
-            rangeHi: effectiveRange.upperBound,
-            yLeftLo: (currentLeftRange.lowerBound * 1000).rounded(),
-            yLeftHi: (currentLeftRange.upperBound * 1000).rounded(),
-            yRightLo: ((currentRightRange?.lowerBound ?? 0) * 1000).rounded(),
-            yRightHi: ((currentRightRange?.upperBound ?? 0) * 1000).rounded(),
-            weightsStamp: wHasher.finalize(),
-            piePopStamp: pHasher.finalize(),
-            hoveredBarIndex: (type == .bars || type == .stackedBars) ? (hoveredIndex ?? -1) : -1,
-            themeIdentity: theme.identity,
-            dataCount: data.count,
-            seriesCount: series.count
-        )
-        guard key != lastPlotKey else { return }
-        lastPlotKey = key
-
-        if type == .pie {
-            invalidatePlot()
+        case .pie:
             for gradient in areaGradients { gradient.isHidden = true }
             for highlight in highlights { highlight.isHidden = true }
             renderPiePlot(plotRect: pr, scale: scale)
             plotRedraws += 1
-            return
-        }
-
-        for label in pieLabelLayers { label.isHidden = true }
-        cachedPieSlices = []
-
-        let viewport = viewport
-        let drawing = ChartPlotInput(
-            data: data, type: type, size: pr.size, scale: scale, range: viewport.range,
-            left: viewport.left, right: viewport.right, weights: currentWeights,
-            hoveredIndex: (type == .bars || type == .stackedBars) ? hoveredIndex : nil
-        )
-        let request = PlotRequest(drawing: drawing, rect: pr, viewport: viewport)
-        if offMain {
-            pendingPlot = request
-            drawPendingPlot()
-        } else {
-            invalidatePlot()
-            let geometry = renderingPlotEpoch == nil ? plotGeometry : ChartPlotGeometry()
-            presentPlot(geometry.makePaths(drawing), request: request)
+        case let .series(request):
+            for label in pieLabelLayers { label.isHidden = true }
+            state.dropPie()
+            if let paths = plot.draw(request, offMain: offMain) { presentPlot(paths, request: request) }
         }
     }
 
     private func renderPiePlot(plotRect pr: CGRect, scale: CGFloat) {
-        let slices = ChartMath.pieSlices(data: pieZoom?.data ?? data, visible: visibleMask, weights: currentWeights, range: effectiveRange, selectedIndex: pieZoom?.selectedIndex)
-        cachedPieSlices = slices
-        if currentPiePop.count != slices.count {
-            currentPiePop = slices.indices.map { $0 == hoveredPieSlice ? 1.0 : 0.0 }
-        }
+        let slices = state.cutPie()
         ensureShapePool(&seriesShapes, count: slices.count, parent: plotLayer)
         ensurePool(&pieLabelLayers, count: slices.count, parent: plotLayer)
 
-        let center = CGPoint(x: pr.width * 0.5, y: pr.height * 0.5)
-        let radius = min(pr.width, pr.height) / 2
-        let selectionOffset = radius / 15
-        let diagramRadius = radius - selectionOffset
-
-        for (i, slice) in slices.enumerated() {
-            let pop = slices.count > 1 && i < currentPiePop.count ? CGFloat(currentPiePop[i]) * selectionOffset : 0
-            let midAngle = (slice.startAngle + slice.endAngle) * 0.5
-            let cx = center.x + cos(CGFloat(midAngle)) * pop
-            let cy = center.y + sin(CGFloat(midAngle)) * pop
+        for (i, piece) in ChartPiePlot.pieces(slices, size: pr.size, pops: motion.piePop).enumerated() {
             let path = CGMutablePath()
-            path.move(to: CGPoint(x: cx, y: cy))
-            path.addArc(center: CGPoint(x: cx, y: cy), radius: diagramRadius, startAngle: CGFloat(slice.startAngle), endAngle: CGFloat(slice.endAngle), clockwise: false)
+            path.move(to: piece.center)
+            path.addArc(center: piece.center, radius: piece.radius, startAngle: CGFloat(piece.startAngle), endAngle: CGFloat(piece.endAngle), clockwise: false)
             path.closeSubpath()
 
             let shape = seriesShapes[i]
             shape.isHidden = false
             shape.frame = CGRect(origin: .zero, size: pr.size)
             shape.path = path
-            shape.fillColor = palette.seriesColor(data.series[slice.seriesIndex], index: slice.seriesIndex, theme: theme)
+            shape.fillColor = palette.seriesColor(data.series[piece.seriesIndex], index: piece.seriesIndex, theme: theme)
             shape.strokeColor = nil
             shape.opacity = 1
 
             let labelLayer = pieLabelLayers[i]
-            if slice.fraction >= 0.015 {
-                let fraction = min(1, CGFloat(slice.fraction) * 8)
-                let fontSize = ceil(4 + (radius / 7 - 4) * fraction)
-                if let img = ChartTextCache.label(slice.percentText, size: fontSize, weight: .bold, color: LoomTheme.rgb(0xFFFFFF), scale: scale, space: rasterSpace) {
-                    labelLayer.isHidden = false
-                    labelLayer.contents = img.image
-                    labelLayer.contentsScale = scale
-                    let labelR = diagramRadius * (1 - fraction / 2)
-                    let lx = cx + cos(CGFloat(midAngle)) * labelR - img.size.width * 0.5
-                    let ly = cy + sin(CGFloat(midAngle)) * labelR - img.size.height * 0.5
-                    labelLayer.frame = CGRect(x: floor(lx), y: floor(ly), width: img.size.width, height: img.size.height)
-                } else {
-                    labelLayer.isHidden = true
-                }
+            if let label = piece.label,
+               let img = ChartTextCache.label(label.text, size: label.fontSize, weight: .bold, color: LoomTheme.rgb(0xFFFFFF), scale: scale, space: rasterSpace) {
+                labelLayer.isHidden = false
+                labelLayer.contents = img.image
+                labelLayer.contentsScale = scale
+                let origin = label.origin(size: img.size)
+                labelLayer.frame = CGRect(origin: CGPoint(x: floor(origin.x), y: floor(origin.y)), size: img.size)
             } else {
                 labelLayer.isHidden = true
             }
@@ -1212,71 +674,50 @@ final class ChartLayer: LoomLayer {
         for i in slices.count..<pieLabelLayers.count { pieLabelLayers[i].isHidden = true }
     }
 
-    private func renderOverlayAndTooltip(plotRect pr: CGRect, viewport displayed: PlotViewport? = nil) {
-        let viewport = displayed ?? viewport
-        let type = effectiveType
-        if type == .pie {
-            hoverLineLayer?.isHidden = true
-            for b in bulletLayers { b.isHidden = true }
-            guard let sliceIdx = hoveredPieSlice, cachedPieSlices.indices.contains(sliceIdx) else {
-                tooltipLayer?.isHidden = true
-                return
-            }
-            let slice = cachedPieSlices[sliceIdx]
-            renderTooltip(index: slice.seriesIndex, pieSum: slice.sum, anchorX: pr.width / 4, plotRect: pr)
-            return
-        }
+    private func renderOverlayAndTooltip(plotRect pr: CGRect, viewport displayed: ChartPlotViewport? = nil) {
+        let overlay = ChartHoverOverlay(
+            data: data,
+            type: effectiveType,
+            dualAxis: options.dualAxis,
+            visibleMask: visibleMask,
+            hoveredIndex: hoveredIndex,
+            hoveredSlice: hoveredPieSlice,
+            slices: cachedPieSlices,
+            plotRect: pr,
+            viewport: displayed ?? viewport
+        )
 
-        guard let idx = hoveredIndex, idx >= 0, idx < data.count else {
-            hoverLineLayer?.isHidden = true
-            for b in bulletLayers { b.isHidden = true }
-            tooltipLayer?.isHidden = true
-            return
-        }
-
-        let span = max(1e-9, data.xMax - plotXMin)
-        let visLo = plotXMin + viewport.range.lowerBound * span
-        let visHi = plotXMin + viewport.range.upperBound * span
-        let visSpan = max(1e-9, visHi - visLo)
-        let stepOffset = (type == .step && options.dualAxis) ? data.stepInterval * 0.5 : 0
-        let xVal = data.x[idx] - stepOffset
-        let px = CGFloat((xVal - visLo) / visSpan) * pr.width
-
-        let showLine = type != .bars && type != .stackedBars
-        if showLine {
+        if let crosshairFrame = overlay.crosshair {
             let hoverLineLayer = self.hoverLineLayer ?? makeHoverLine(plotRect: pr)
             hoverLineLayer.isHidden = false
             hoverLineLayer.backgroundColor = palette.hoverLine
-            hoverLineLayer.frame = CGRect(x: floor(px), y: 0, width: 1, height: pr.height)
+            hoverLineLayer.frame = crosshairFrame
         } else {
             hoverLineLayer?.isHidden = true
         }
 
-        let showBullets = type == .line || type == .area || type == .step
-        if showBullets, let overlayLayer {
-            ensureShapePool(&bulletLayers, count: data.series.count, parent: overlayLayer)
-            for (si, s) in data.series.enumerated() {
-                let b = bulletLayers[si]
-                let vis = si < visibleMask.count ? visibleMask[si] : true
-                guard vis, idx < s.values.count else {
-                    b.isHidden = true
-                    continue
-                }
-                let yRange = (options.dualAxis && si == 1) ? (viewport.right ?? viewport.left) : viewport.left
-                let denom = max(1e-9, yRange.upperBound - yRange.lowerBound)
-                let py = pr.height - CGFloat((s.values[idx] - yRange.lowerBound) / denom) * pr.height
+        if !overlay.bullets.isEmpty, let overlayLayer {
+            ensureShapePool(&bulletLayers, count: overlay.bullets.count, parent: overlayLayer)
+            let ellipse = CGRect(origin: .zero, size: CGSize(width: ChartPlotOverlay.bulletDiameter, height: ChartPlotOverlay.bulletDiameter))
+            for (index, bullet) in overlay.bullets.enumerated() {
+                let b = bulletLayers[index]
+                let s = data.series[bullet.seriesIndex]
                 b.isHidden = false
-                b.frame = CGRect(x: px - 4, y: py - 4, width: 8, height: 8)
-                b.path = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: 8, height: 8), transform: nil)
+                b.frame = bullet.frame
+                b.path = CGPath(ellipseIn: ellipse, transform: nil)
                 b.fillColor = palette.card
-                b.strokeColor = palette.seriesColor(s, index: si, theme: theme)
-                b.lineWidth = 2
+                b.strokeColor = palette.seriesColor(s, index: bullet.seriesIndex, theme: theme)
+                b.lineWidth = ChartPlotOverlay.bulletLineWidth
             }
         } else {
             for b in bulletLayers { b.isHidden = true }
         }
 
-        renderTooltip(index: idx, anchorX: pr.minX + px, plotRect: pr)
+        if let target = overlay.tooltip {
+            renderTooltip(target, plotRect: pr)
+        } else {
+            tooltipLayer?.isHidden = true
+        }
     }
 
     private func makeHoverLine(plotRect: CGRect) -> CALayer {
@@ -1293,16 +734,15 @@ final class ChartLayer: LoomLayer {
         return line
     }
 
-    private func renderTooltip(index: Int, pieSum: Double = 0, anchorX: CGFloat, plotRect pr: CGRect) {
+    private func renderTooltip(_ target: ChartTooltipTarget, plotRect pr: CGRect) {
         let scale = max(1, contentsScale)
         let tKey = TooltipKey(
-            index: index,
-            pieSum: pieSum,
+            index: target.index,
+            pieSum: target.pieSum,
             type: effectiveType,
             zoomable: options.zoomable || (effectiveType == .percent && options.zoomToPie),
             zoomed: isEffectivelyZoomed,
-            currency: options.currency,
-            rate: options.rate,
+            options: options,
             visibleMask: visibleMask,
             themeIdentity: theme.identity,
             scale: scale
@@ -1312,7 +752,7 @@ final class ChartLayer: LoomLayer {
             l.delegate = LoomActionlessDelegate.shared
             l.zPosition = 20
             l.shadowColor = LoomTheme.rgb(0x000000)
-            l.shadowOpacity = palette.isDark ? 0.35 : 0.14
+            l.shadowOpacity = palette.tooltipShadowOpacity
             l.shadowRadius = 8
             l.shadowOffset = CGSize(width: 0, height: 2)
             addSublayer(l)
@@ -1329,129 +769,26 @@ final class ChartLayer: LoomLayer {
         }
         tip.isHidden = tip.contents == nil
         guard !tip.isHidden else { return }
-        let margin: CGFloat = 8
-        let tx = anchorX < size.width + margin
-            ? min(anchorX + margin, bounds.width - size.width)
-            : anchorX - size.width - margin
-        tip.frame = CGRect(x: floor(max(0, tx) * scale) / scale, y: pr.minY + 5, width: size.width, height: size.height)
+        tip.frame = target.frame(size: size, plotRect: pr, containerWidth: bounds.width, scale: scale)
     }
 
     private func drawTooltipBitmap(_ key: TooltipKey) -> (image: CGImage, size: CGSize)? {
-        struct Row {
-            let prefix: String
-            let label: String
-            let value: String
-            let valueColor: CGColor
-            let currencyIcon: String
-        }
-
-        let type = key.type
-        let index = key.index
-        var header = ""
-        var rows: [Row] = []
-
-        if type == .pie {
-            let s = data.series[index]
-            rows.append(Row(
-                prefix: "",
-                label: s.name,
-                value: ChartMath.formatDetailNumber(key.pieSum),
-                valueColor: palette.seriesColor(s, index: index, theme: theme),
-                currencyIcon: ""
-            ))
-        } else if index >= 0 && index < data.count {
-            if type == .step && !options.dualAxis, let timestamp = Int(exactly: data.x[index].rounded(.towardZero)) {
-                header = "\(timestamp):00"
-            } else {
-                header = ChartMath.formatDetailDate(data.x[index], zoomed: isEffectivelyZoomed)
-            }
-
-            if !options.currency.isEmpty && !data.series.isEmpty {
-                let raw = data.series[0].values[index]
-                let revTitle = options.currency == "TON" ? options.strings.revenueTon : options.strings.revenueXtr
-                rows.append(Row(
-                    prefix: "",
-                    label: revTitle,
-                    value: ChartMath.formatCurrencyDetail(raw, currency: options.currency),
-                    valueColor: palette.seriesColor(data.series[0], index: 0, theme: theme),
-                    currencyIcon: options.currency
-                ))
-                if options.rate > 0 {
-                    rows.append(Row(
-                        prefix: "",
-                        label: options.strings.revenueUsd,
-                        value: ChartMath.formatUsd(raw, currency: options.currency, rate: options.rate),
-                        valueColor: palette.text,
-                        currencyIcon: ""
-                    ))
-                }
-            } else {
-                var sum = 0.0
-                var visCount = 0
-                for (si, s) in data.series.enumerated() where si < visibleMask.count && visibleMask[si] {
-                    sum += max(0, s.values[index])
-                    visCount += 1
-                }
-                for (si, s) in data.series.enumerated() where si < visibleMask.count && visibleMask[si] {
-                    let v = s.values[index]
-                    let pctPrefix: String
-                    if type == .percent && sum > 0 {
-                        pctPrefix = "\(Int((max(0, v) / sum * 100).rounded()))%"
-                    } else {
-                        pctPrefix = ""
-                    }
-                    rows.append(Row(
-                        prefix: pctPrefix,
-                        label: s.name,
-                        value: ChartMath.formatDetailNumber(v),
-                        valueColor: palette.seriesColor(s, index: si, theme: theme),
-                        currencyIcon: ""
-                    ))
-                }
-                if type == .stackedBars && visCount > 1 {
-                    rows.append(Row(
-                        prefix: "",
-                        label: options.strings.total,
-                        value: ChartMath.formatDetailNumber(sum),
-                        valueColor: palette.text,
-                        currencyIcon: ""
-                    ))
-                }
-            }
-        }
-
-        guard !rows.isEmpty else { return nil }
-        let showChevron = key.zoomable && !key.zoomed
+        guard let content = ChartHoverOverlay.tooltipText(data: data, type: key.type, options: options, visibleMask: visibleMask, zoomed: key.zoomed,
+                                                          index: key.index, pieSum: key.pieSum) else { return nil }
         let isGlass = options.style.isGlass
         let rowFont = ChartTextCache.font(size: 12, weight: .regular)
-        let valueFont = isGlass ? NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold) : ChartTextCache.font(size: 12, weight: .bold)
-        let rowColor = isGlass ? palette.text.copy(alpha: 0.75) ?? palette.text : palette.secondary
-        let titleColor = isGlass ? palette.text : palette.secondary
-        let padH: CGFloat = isGlass ? 14 : 10
-        let padV: CGFloat = isGlass ? 10 : 8
-        let inset: CGFloat = 2
-        let rowH: CGFloat = 18
-        let headerH: CGFloat = header.isEmpty && !showChevron ? 0 : rowH
-        let prefixW: CGFloat = type == .percent ? 45 : 0
-
-        func valueWidth(_ text: String) -> CGFloat {
-            ceil((text as NSString).size(withAttributes: [.font: valueFont]).width)
+        let valueFont = isGlass ? LoomFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold) : ChartTextCache.font(size: 12, weight: .bold)
+        let drawing = ChartTooltipDrawing(content, glass: isGlass) { text, bold in
+            bold ? ceil(valueFont.width(of: text)) : ChartTextCache.measureWidth(text, size: 12, weight: .regular)
         }
-        let valueColumn = rows.map { valueWidth($0.value) + ($0.currencyIcon.isEmpty ? 0 : 11) }.max() ?? 0
-        let labelColumn = rows.map { ChartTextCache.measureWidth($0.label, size: 12, weight: .regular) }.max() ?? 0
-        let width = ceil(2 * (padH + inset) + prefixW + max(60, labelColumn, valueWidth(header)) + valueColumn)
-        let height = ceil(padV * 2 + headerH + CGFloat(rows.count) * rowH)
-
-        let pw = Int(ceil(width * key.scale))
-        let ph = Int(ceil(height * key.scale))
-        guard pw > 0, ph > 0, let bitmap = LoomBitmap(width: pw, height: ph, space: rasterSpace) else { return nil }
+        let layout = drawing.layout
+        guard let box = ChartTooltipBox(size: layout.size, scale: key.scale),
+              let bitmap = LoomBitmap(width: box.pixelWidth, height: box.pixelHeight, space: rasterSpace) else { return nil }
         let ctx = bitmap.context
-        ctx.translateBy(x: 0, y: CGFloat(ph))
+        ctx.translateBy(x: 0, y: CGFloat(box.pixelHeight))
         ctx.scaleBy(x: key.scale, y: -key.scale)
 
-        let rect = CGRect(x: 0.5, y: 0.5, width: width - 1, height: height - 1)
-        let corner: CGFloat = isGlass ? 14 : 5
-        let bgPath = CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil)
+        let bgPath = CGPath(roundedRect: box.outline, cornerWidth: layout.cornerRadius, cornerHeight: layout.cornerRadius, transform: nil)
         ctx.setFillColor(palette.tooltipBackground)
         ctx.addPath(bgPath)
         ctx.fillPath()
@@ -1460,38 +797,24 @@ final class ChartLayer: LoomLayer {
         ctx.addPath(bgPath)
         ctx.strokePath()
 
-        func drawText(_ s: String, font: NSFont, color: CGColor, x: CGFloat, y: CGFloat) {
-            let line = LoomCoreTextBackend.line(s, font: font, color: NSColor(cgColor: color) ?? .labelColor)
-            ctx.saveGState()
-            ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-            ctx.textPosition = CGPoint(x: x, y: y)
-            CTLineDraw(line, ctx)
-            ctx.restoreGState()
+        func color(_ ink: ChartTooltipDrawing.Ink) -> CGColor {
+            switch ink {
+            case .text: return palette.text
+            case .softText: return palette.text.copy(alpha: 0.75) ?? palette.text
+            case .secondary: return palette.secondary
+            case let .series(series): return palette.seriesColor(data.series[series], index: series, theme: theme)
+            }
         }
-
-        var cursorY = padV
-        if headerH > 0 {
-            drawText(header, font: valueFont, color: titleColor, x: padH + inset, y: cursorY + 13)
-            if showChevron {
-                drawText("›", font: valueFont, color: palette.secondary, x: width - padH - 6, y: cursorY + 13)
+        for mark in drawing.marks {
+            switch mark {
+            case let .text(text, bold, ink, baseline):
+                ChartTextCache.draw(text, font: bold ? valueFont : rowFont, color: color(ink), in: ctx, at: baseline)
+            case let .currency(currency, ink, origin):
+                ChartTextCache.drawCurrencyIcon(currency, in: ctx, origin: origin, color: color(ink))
             }
-            cursorY += headerH
-        }
-        for row in rows {
-            if !row.prefix.isEmpty {
-                let prefixX = padH + 35 - inset - valueWidth(row.prefix)
-                drawText(row.prefix, font: valueFont, color: rowColor, x: prefixX, y: cursorY + 13)
-            }
-            drawText(row.label, font: rowFont, color: rowColor, x: padH + prefixW + inset, y: cursorY + 13)
-            let valueX = width - padH - inset - valueWidth(row.value)
-            if !row.currencyIcon.isEmpty {
-                ChartTextCache.drawCurrencyIcon(row.currencyIcon, in: ctx, origin: CGPoint(x: valueX - 11, y: cursorY + 4), color: row.valueColor)
-            }
-            drawText(row.value, font: valueFont, color: row.valueColor, x: valueX, y: cursorY + 13)
-            cursorY += rowH
         }
         guard let image = bitmap.makeImage() else { return nil }
-        return (image, CGSize(width: width, height: height))
+        return (image, layout.size)
     }
 
     private func ensureAreaPool(count: Int) {
@@ -1531,14 +854,23 @@ final class ChartLayer: LoomLayer {
     }
 
     static func reduceMotion() -> Bool {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        LoomMotionPreferences.reduceMotion
+    }
+}
+
+extension CALayer {
+    func shake(_ offsets: [Double], duration: CFTimeInterval, key: String) {
+        let motion = CAKeyframeAnimation(keyPath: "transform.translation.x")
+        motion.values = offsets
+        motion.duration = duration
+        add(motion, forKey: key)
     }
 }
 
 final class ChartSkeletonLayer: CALayer {
     private let shimmer = CAGradientLayer()
     private let maskShape = CAShapeLayer()
-    private var lastKey: (Int, Int, Int, Bool, Bool)?
+    private var lastKey: ChartSkeletonLayout?
 
     override init() {
         super.init()
@@ -1559,8 +891,8 @@ final class ChartSkeletonLayer: CALayer {
     required init?(coder: NSCoder) { nil }
 
     func configure(seriesCount: Int, palette: ChartPalette, animated: Bool) {
-        let key = (Int(bounds.width.rounded()), Int(bounds.height.rounded()), seriesCount, palette.isDark, animated)
-        guard lastKey == nil || lastKey! != key else { return }
+        let key = ChartSkeletonLayout(size: bounds.size, seriesCount: seriesCount, isDark: palette.isDark, animated: animated)
+        guard lastKey != key else { return }
         lastKey = key
 
         shimmer.frame = bounds
@@ -1568,47 +900,34 @@ final class ChartSkeletonLayer: CALayer {
         shimmer.colors = [palette.skeletonBase, palette.skeletonShine, palette.skeletonBase]
 
         let path = CGMutablePath()
-        let side: CGFloat = 16
-        let w = max(40, bounds.width - side * 2)
-        path.addRoundedRect(in: CGRect(x: floor((bounds.width - 140) * 0.5), y: 14, width: 140, height: 14), cornerWidth: 7, cornerHeight: 7)
-
-        let barCount = 16
-        let barGap: CGFloat = 6
-        let barW = max(4, (w - barGap * CGFloat(barCount - 1)) / CGFloat(barCount))
-        let plotTop: CGFloat = 52
-        let plotH: CGFloat = 162
-        let heights: [CGFloat] = [0.32, 0.52, 0.44, 0.72, 0.61, 0.85, 0.54, 0.68, 0.92, 0.64, 0.48, 0.77, 0.58, 0.83, 0.69, 0.45]
-        for i in 0..<barCount {
-            let bh = plotH * heights[i % heights.count]
-            let bx = side + CGFloat(i) * (barW + barGap)
-            let by = plotTop + (plotH - bh)
-            path.addRoundedRect(in: CGRect(x: bx, y: by, width: barW, height: bh), cornerWidth: 4, cornerHeight: 4)
-        }
-        path.addRoundedRect(in: CGRect(x: side, y: 251, width: w, height: 46), cornerWidth: 9, cornerHeight: 9)
-
-        if seriesCount > 1 {
-            let titles = [String](repeating: "Series", count: seriesCount)
-            let layout = ChartLegendLayout.frames(width: bounds.width, titles: titles)
-            for f in layout.frames {
-                let shifted = f.offsetBy(dx: 0, dy: 308)
-                path.addRoundedRect(in: shifted, cornerWidth: 15, cornerHeight: 15)
-            }
+        key.roundedRects(width: bounds.width, measureTextWidth: { ChartTextCache.measureWidth($0, size: 14, weight: .medium) }) { rect, radius in
+            path.addRoundedRect(in: rect, cornerWidth: radius, cornerHeight: radius)
         }
         maskShape.path = path
-        maskShape.fillColor = LoomTheme.rgb(0xFFFFFF)
+        maskShape.fillColor = LoomTheme.rgb(ChartSkeletonShimmerSpec.maskFillRGB)
 
-        shimmer.removeAnimation(forKey: "chartShimmer")
+        shimmer.removeAnimation(forKey: ChartSkeletonShimmerSpec.animationKey)
         if animated {
             let anim = CABasicAnimation(keyPath: "locations")
-            anim.fromValue = [-1.0, -0.5, 0.0]
-            anim.toValue = [1.0, 1.5, 2.0]
-            anim.duration = 1.35
+            anim.fromValue = ChartSkeletonShimmerSpec.fromLocations
+            anim.toValue = ChartSkeletonShimmerSpec.toLocations
+            anim.duration = ChartSkeletonShimmerSpec.duration
             anim.repeatCount = .infinity
-            shimmer.add(anim, forKey: "chartShimmer")
+            anim.isRemovedOnCompletion = false
+            shimmer.add(anim, forKey: ChartSkeletonShimmerSpec.animationKey)
         }
     }
 
     func stop() {
-        shimmer.removeAnimation(forKey: "chartShimmer")
+        lastKey = nil
+        shimmer.removeAnimation(forKey: ChartSkeletonShimmerSpec.animationKey)
+    }
+}
+
+extension LoomActionlessDelegate {
+    static func layer() -> CALayer {
+        let layer = CALayer()
+        layer.delegate = shared
+        return layer
     }
 }

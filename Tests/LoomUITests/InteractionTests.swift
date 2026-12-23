@@ -105,6 +105,43 @@ final class InteractionTests: XCTestCase {
         XCTAssertEqual(outer.scrollOffset.y, 0)
     }
 
+    func testFocusRingFollowsTheFocusedButtonThroughScrollingAndReflow() throws {
+        let window = window()
+        defer { window.close() }
+        let view = try makeView("""
+        state inserted = false
+        state concealed = false
+        ScrollView {
+            VStack(spacing: 0) {
+                Rect().frame(height: 100)
+                if inserted { Rect().frame(height: 40) }
+                Button("Send") {}.frame(height: 32).id("send").hidden(concealed)
+                Rect().frame(height: 800)
+            }.fillWidth()
+        }.id("list")
+        """, window: window)
+        let list = try XCTUnwrap(view.element(id: "list"))
+        let send = try XCTUnwrap(view.element(id: "send"))
+        view.focus(send)
+
+        view.scroll(list, by: 60)
+        XCTAssertEqual(view.focusRing.frame, view.absoluteFrame(send).insetBy(dx: -3, dy: -3))
+
+        view.runtime.set("inserted", .bool(true))
+        view.updateNow()
+        XCTAssertEqual(view.focusRing.frame, view.absoluteFrame(send).insetBy(dx: -3, dy: -3))
+
+        view.scroll(list, by: 300)
+        XCTAssertTrue(view.focusRing.isHidden)
+
+        view.scroll(list, by: -300)
+        XCTAssertFalse(view.focusRing.isHidden)
+
+        view.runtime.set("concealed", .bool(true))
+        view.updateNow()
+        XCTAssertTrue(view.focusRing.isHidden)
+    }
+
     func testDisablingAPressedButtonPreventsActivationOnRelease() throws {
         let window = window()
         defer { window.close() }
@@ -123,6 +160,56 @@ final class InteractionTests: XCTestCase {
         view.mouseUp(with: try pointerEvent(.leftMouseUp, in: view, at: point))
         view.updateNow()
         XCTAssertEqual(view.runtime.value(of: "sends"), .int(0))
+    }
+
+    func testDisablingPressedSegmentsLeavesTheSelection() throws {
+        let window = window()
+        defer { window.close() }
+        let view = try makeView("""
+        state locked = false
+        state tab = 0
+        Segments(titles: ["First", "Second"], binding: $tab).disabled(locked).id("tabs")
+        """, window: window)
+        let segments = try XCTUnwrap(view.element(id: "tabs"))
+        let frame = view.renderedFrame(segments)
+        let point = CGPoint(x: frame.maxX - frame.width / 4, y: frame.midY)
+        view.mouseDown(with: try pointerEvent(.leftMouseDown, in: view, at: point))
+        XCTAssertTrue(try XCTUnwrap(segments.renderObject as? SegmentsLayer).isTracking)
+        view.runtime.set("locked", .bool(true))
+        view.updateNow()
+        view.mouseUp(with: try pointerEvent(.leftMouseUp, in: view, at: point))
+        view.updateNow()
+        XCTAssertEqual(view.runtime.value(of: "tab"), .int(0))
+    }
+
+    func testUpAndDownArrowsMoveAFocusedVerticalSlider() throws {
+        let window = window()
+        defer { window.close() }
+        let view = try makeView("""
+        state level = 0.5
+        state waiting = false
+        state routed = 0
+        on key(name, modifiers) { routed = routed + 1 }
+        Slider(value: $level).vertical().step(0.25).frame(width: 30, height: 80).busy(waiting).id("volume")
+        """, window: window)
+        view.routesKeys = true
+        view.focus(try XCTUnwrap(view.element(id: "volume")))
+        func press(_ code: UInt16, _ characters: String) throws {
+            view.keyDown(with: try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                isARepeat: false, keyCode: code)))
+            view.updateNow()
+        }
+        try press(126, "\u{f700}")
+        XCTAssertEqual(view.runtime.value(of: "level"), .double(0.75))
+        try press(125, "\u{f701}")
+        try press(125, "\u{f701}")
+        XCTAssertEqual(view.runtime.value(of: "level"), .double(0.25))
+        view.runtime.set("waiting", .bool(true))
+        view.updateNow()
+        try press(126, "\u{f700}")
+        XCTAssertEqual(view.runtime.value(of: "level"), .double(0.25))
+        XCTAssertEqual(view.runtime.value(of: "routed"), .int(0))
     }
 
     func testFocusedSliderStopsChangingWhenDisabled() throws {
@@ -168,6 +255,29 @@ final class InteractionTests: XCTestCase {
         XCTAssertEqual(view.runtime.value(of: "volume")?.asDouble, held)
     }
 
+    func testADisabledViewLeavesTheSwipeToItsContainer() throws {
+        let window = window()
+        defer { window.close() }
+        let view = try makeView("""
+        state outer = 0
+        state inner = 0
+        VStack {
+            Rect().frame(width: 200, height: 40).disabled(true).onSwipe { inner += direction }.id("row")
+        }.onSwipe { outer += direction }
+        """, window: window)
+        let row = try XCTUnwrap(view.element(id: "row"))
+        let frame = view.renderedFrame(row)
+        for (phase, dx) in [(Int64(1), Int32(0)), (2, -80), (4, 0)] {
+            let cg = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: dx, wheel3: 0))
+            cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            view.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: cg)), at: CGPoint(x: frame.midX, y: frame.midY))
+        }
+        view.updateNow()
+        XCTAssertEqual(view.runtime.value(of: "inner"), .int(0))
+        XCTAssertEqual(view.runtime.value(of: "outer"), .int(1))
+    }
+
     func testDisabledSliderFinishesAnActiveScrubWithoutSeeking() throws {
         let window = window()
         defer { window.close() }
@@ -203,6 +313,30 @@ final class InteractionTests: XCTestCase {
         XCTAssertEqual(events, ["start", "move", "end"])
         XCTAssertFalse(slider.style.disabled)
         XCTAssertNil((slider.renderObject as? BarLayer)?.linear?.scrubbing)
+    }
+
+    func testScrubHoverEndsWhenTheHoveredSliderBecomesDisabled() throws {
+        let window = window()
+        defer { window.close() }
+        let view = try makeView("""
+        state locked = false
+        Slider(0.5, min: 0, max: 1, lineWidth: 5).frame(width: 200, height: 16).disabled(locked).id("bar")
+            .onScrub { emit("scrub", phase, value) }
+        """, window: window)
+        var values: [Value] = []
+        view.onEmit = { _, args in values.append(args.last ?? .null) }
+        let slider = try XCTUnwrap(view.element(id: "bar"))
+        let frame = view.renderedFrame(slider)
+        view.mouseMoved(with: try pointerEvent(.mouseMoved, in: view, at: CGPoint(x: frame.midX, y: frame.midY)))
+        view.updateNow()
+        XCTAssertEqual(values.count, 1)
+        XCTAssertNotEqual(values.first, .null)
+        view.runtime.set("locked", .bool(true))
+        view.updateNow()
+        view.mouseMoved(with: try pointerEvent(.mouseMoved, in: view, at: CGPoint(x: frame.midX + 4, y: frame.midY)))
+        view.updateNow()
+        XCTAssertEqual(values.count, 2)
+        XCTAssertEqual(values.last, .null)
     }
 
     func testSelectingTallLiveTextKeepsGlyphsAndSearchResults() throws {
@@ -246,6 +380,24 @@ final class InteractionTests: XCTestCase {
         XCTAssertNil(fill.superlayer)
         XCTAssertTrue(live.superlayer === layer)
         XCTAssertEqual(view.renderedTextSnapshot().matches("Section").count, visible)
+    }
+
+    func testChangedTextDropsItsSelection() throws {
+        let window = window()
+        defer { window.close() }
+        let view = try makeView("""
+        state content = "First answer"
+        Text(content).selectable().id("body")
+        """, window: window)
+        let element = try XCTUnwrap(view.element(id: "body"))
+        view.setTextSelection(element, NSRange(location: 0, length: 5))
+        XCTAssertEqual(view.selectedText, "First")
+
+        view.runtime.set("content", .string("Other answer"))
+        view.updateNow()
+
+        XCTAssertNil(view.selectedText)
+        XCTAssertNil(view.selectedTextRange)
     }
 
     func testSelectionSwitchesAtThePaddedBitmapLimit() throws {
@@ -1069,6 +1221,26 @@ final class InteractionTests: XCTestCase {
         XCTAssertTrue(view.interactionProxies.isEmpty)
         window.contentView = nil
         window.close()
+    }
+
+    func testShiftClickAtTheEndOfSelectableTextIncludesTheLastLetter() throws {
+        let document = try LoomCompiler.compile("""
+        Text("alpha bravo gamma").font(size: 14).selectable().id("body")
+        """)
+        let view = LoomView(document: document, frame: CGRect(x: 0, y: 0, width: 300, height: 40))
+        view.updateNow()
+        let element = try XCTUnwrap(view.element(id: "body"))
+        let box = try XCTUnwrap(view.textBox(element))
+        let frame = view.rect(of: element)
+        let end = CGPoint(x: frame.minX + box.origins[0].x + CTLineGetOffsetForStringIndex(box.lines[0], 17, nil) - 1, y: frame.midY)
+        func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: view.convert(end, to: nil), modifierFlags: .shift, timestamp: 0,
+                                             windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        view.setTextSelection(element, NSRange(location: 0, length: 5))
+        view.mouseDown(with: try mouse(.leftMouseDown))
+        view.mouseUp(with: try mouse(.leftMouseUp))
+        XCTAssertEqual(view.selectedText, "alpha bravo gamma")
     }
 }
 

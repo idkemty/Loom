@@ -1,6 +1,7 @@
-import AppKit
+import Foundation
 import LoomCoreAnimation
 import LoomCoreAnimationCA
+import LoomUI
 
 private enum Mode: String {
     case apple, loom, verify
@@ -13,26 +14,26 @@ private struct BenchmarkError: Error, CustomStringConvertible {
 
 @available(macOS 10.15, *)
 private final class Scene {
-    let surface: AnimationSurface
-    private let clock = CALayer()
+    let surface: LoomAnimationSurface
+    private let clock = LoomAnimationSurface.makeLayer()
     private let timeline: LoomAnimationTimeline?
 
-    init(_ mode: Mode, layers: Int, surface: AnimationSurface) {
+    init(_ mode: Mode, layers: Int, surface: LoomAnimationSurface) {
         self.surface = surface
         let renderer = mode == .loom ? LoomQuartzRenderer() : nil
         timeline = renderer.map { LoomAnimationTimeline(render: $0.render) }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        LoomLayerTransaction.begin(animated: false)
         clock.frame = surface.root.bounds
         clock.speed = 0
         clock.timeOffset = 1
         surface.root.sublayers = [clock]
         let timing = LoomAnimationTiming(kind: .timing("linear"), duration: 1, delay: 0)
+        let straight = LoomAnimationTiming(kind: .bezier(1.0 / 3, 1.0 / 3, 2.0 / 3, 2.0 / 3), duration: 1, delay: 0)
         var handles: [LoomAnimationLayer] = []
         for i in 0..<layers {
             let x = Double(8 + 40 * (i % 8))
             let y = Double(8 + 48 * (i / 8))
-            let layer = CALayer()
+            let layer = LoomAnimationSurface.makeLayer()
             layer.anchorPoint = .zero
             layer.bounds = CGRect(x: 0, y: 0, width: 12, height: 12)
             layer.backgroundColor = CGColor(srgbRed: 0.2, green: 0.6, blue: 1, alpha: 1)
@@ -45,12 +46,8 @@ private final class Scene {
                 layer.position = CGPoint(x: x + 120, y: y)
                 layer.opacity = 1
                 for (key, from, to) in [("position.x", x, x + 120), ("opacity", 0.25, 1.0)] {
-                    let animation = CABasicAnimation(keyPath: key)
-                    animation.fromValue = from
-                    animation.toValue = to
-                    animation.timingFunction = CAMediaTimingFunction(controlPoints: 1.0 / 3, 1.0 / 3, 2.0 / 3, 2.0 / 3)
+                    let animation = straight.animation(keyPath: key, from: from, to: to)
                     animation.beginTime = 1
-                    animation.duration = 1
                     layer.add(animation, forKey: key)
                 }
             }
@@ -61,16 +58,15 @@ private final class Scene {
                 transaction.set(handle, .opacity, to: 1, timing: timing)
             }
         }
-        CATransaction.commit()
-        CATransaction.flush()
+        LoomLayerTransaction.commit()
+        LoomLayerTransaction.flush()
     }
 
     func draw(_ time: Double) throws {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        LoomLayerTransaction.begin(animated: false)
         clock.timeOffset = 1 + time
         timeline?.advance(to: time)
-        CATransaction.commit()
+        LoomLayerTransaction.commit()
         try surface.render()
     }
 }
@@ -89,11 +85,11 @@ private func microseconds(since start: UInt64) -> Double {
 
 @available(macOS 10.15, *)
 private func run(_ mode: Mode, layers: Int, fps: Int) throws -> [String: Any] {
-    let surface = try AnimationSurface(width: 512, height: 512)
+    let surface = try LoomAnimationSurface(width: 512, height: 512)
     var result: [String: Any] = ["mode": mode.rawValue, "layers": layers, "fps": fps, "device": surface.deviceID]
     if mode == .verify {
         let apple = Scene(.apple, layers: layers, surface: surface)
-        let loom = try Scene(.loom, layers: layers, surface: AnimationSurface(width: 512, height: 512))
+        let loom = try Scene(.loom, layers: layers, surface: LoomAnimationSurface(width: 512, height: 512))
         guard apple.surface.deviceID == loom.surface.deviceID else {
             throw BenchmarkError("Metal device changed during verification")
         }
@@ -118,7 +114,7 @@ private func run(_ mode: Mode, layers: Int, fps: Int) throws -> [String: Any] {
             try autoreleasepool { try warmup.draw(Double(frame) / Double(fps)) }
         }
         surface.root.sublayers = nil
-        CATransaction.flush()
+        LoomLayerTransaction.flush()
     }
     let setup = DispatchTime.now().uptimeNanoseconds
     let scene = Scene(mode, layers: layers, surface: surface)

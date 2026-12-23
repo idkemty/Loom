@@ -1,12 +1,4 @@
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#elseif canImport(Musl)
-import Musl
-#else
 import Foundation
-#endif
 
 public struct SpringRest: Equatable, Sendable {
     public enum Result: Equatable, Sendable {
@@ -47,7 +39,7 @@ public struct SpringRest: Equatable, Sendable {
         if difference < 0 {
             let damped = (-difference).squareRoot()
             let b = (v0 + decay * x0) / damped
-            let amplitude = (x0 * x0 + b * b).squareRoot()
+            let amplitude = hypot(x0, b)
             let byDisplacement = SpringRest.logRatio(amplitude, displacementTolerance) / decay
             let bySpeed = SpringRest.logRatio(amplitude * natural, speedTolerance) / decay
             return SpringRest.finite(max(0, byDisplacement, bySpeed))
@@ -68,7 +60,7 @@ public struct SpringRest: Equatable, Sendable {
 
         let root = difference.squareRoot()
         let fast = -decay - root
-        let slow = -decay + root
+        let slow = (stiffness / mass) / fast
         let c1 = (v0 - fast * x0) / (slow - fast)
         let c2 = x0 - c1
         return SpringRest.search(from: 0, scale: 1 / -slow) { t in
@@ -101,7 +93,7 @@ public struct SpringRest: Equatable, Sendable {
     }
 
     private static func logRatio(_ value: Double, _ tolerance: Double) -> Double {
-        value <= tolerance ? 0 : log(value / tolerance)
+        value <= tolerance ? 0 : log(value) - log(tolerance)
     }
 
     private static func finite(_ time: Double) -> Result? {

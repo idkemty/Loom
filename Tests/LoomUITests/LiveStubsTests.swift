@@ -80,7 +80,11 @@ final class LiveStubsTests: XCTestCase {
     on wave() { demo.wave("Ann") }
     on waved(count) { waved = count }
     on fetch() {
-        fetched = await demo.fetch()
+        try {
+            fetched = await demo.fetch()
+        } catch cause {
+            fetched = "error: " + str(cause)
+        }
     }
 
     VStack {
@@ -211,6 +215,31 @@ final class LiveStubsTests: XCTestCase {
         XCTAssertEqual(stubs.events.first { $0.function == "demo.greeting" }?.line, "stub: demo.greeting(\"Ann\")")
     }
 
+    func testAsyncStubWaitsForTheMockDelayBeforeAReply() throws {
+        try assertDelayedFetch("{\"value\": \"ready\", \"delayMs\": 300}", ends: "ready")
+    }
+
+    func testAsyncStubWaitsForTheMockDelayBeforeAnError() throws {
+        try assertDelayedFetch("{\"error\": \"offline\", \"delayMs\": 300}", ends: "error: offline")
+    }
+
+    private func assertDelayedFetch(_ mock: String, ends expected: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        let registry = try makeRegistry(declared: true)
+        try write("{\"libraries\": {\"demo.fetch\": \(mock)}}", to: directory.appendingPathComponent("screen.mock.json"))
+        XCTAssertTrue(waitUntil { publishedDocument(registry) != nil }, file: file, line: line)
+        let stubs = makeStubs(registry)
+        let libraries = LoomLibraries.standard.merged(with: LoomLibraries())
+        libraries.stubs = { stubs.libraries }
+        let view = view(try XCTUnwrap(publishedDocument(registry)), libraries: libraries)
+
+        let start = ProcessInfo.processInfo.systemUptime
+        XCTAssertTrue(view.runtime.handle("fetch"), file: file, line: line)
+        XCTAssertEqual(view.runtime.value(of: "fetched"), .string("none"), file: file, line: line)
+        XCTAssertTrue(waitUntil { view.runtime.value(of: "fetched") != .string("none") }, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - start, 0.3, file: file, line: line)
+        XCTAssertEqual(view.runtime.value(of: "fetched"), .string(expected), file: file, line: line)
+    }
+
     func testActionStubLogsTheCallAndAnswersFromTheMock() throws {
         let registry = try makeRegistry(declared: true)
         try write("""
@@ -259,6 +288,26 @@ final class LiveStubsTests: XCTestCase {
 
         try write("{\"libraries\": {\"demo.greeting\": \"second\"}}", to: mock)
         XCTAssertTrue(waitUntil { view.runtime.value(of: "greeting") == .string("second") })
+    }
+
+    func testEditingTheMockDropsPendingPublications() throws {
+        let registry = try makeRegistry(declared: true)
+        let mock = directory.appendingPathComponent("screen.mock.json")
+        try write("""
+        {"libraries": {"demo.greeting": {"value": "first", "publish": [{"value": "late first", "delayMs": 800}]}}}
+        """, to: mock)
+        XCTAssertTrue(waitUntil { publishedDocument(registry) != nil })
+        let stubs = makeStubs(registry)
+        let libraries = LoomLibraries.standard.merged(with: LoomLibraries())
+        libraries.stubs = { stubs.libraries }
+        let view = view(try XCTUnwrap(publishedDocument(registry)), libraries: libraries)
+        XCTAssertEqual(view.runtime.value(of: "greeting"), .string("first"))
+
+        try write("{\"libraries\": {\"demo.greeting\": \"second\"}}", to: mock)
+        stubs.mocksChanged()
+        XCTAssertEqual(view.runtime.value(of: "greeting"), .string("second"))
+        RunLoop.current.run(until: Date().addingTimeInterval(1.2))
+        XCTAssertEqual(view.runtime.value(of: "greeting"), .string("second"))
     }
 
     func testRealImplementationReplacesTheStub() throws {

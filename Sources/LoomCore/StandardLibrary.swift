@@ -1,12 +1,9 @@
-import LoomWireBytes
-#if canImport(CommonCrypto)
-import CommonCrypto
-#endif
 import Foundation
+import LoomWireBytes
 
 extension Builtin {
     static let standardNames = Dictionary(uniqueKeysWithValues: allCases
-        .filter { $0.rawValue >= Builtin.unique.rawValue }
+        .filter { $0.rawValue >= Builtin.unique.rawValue && !$0.isInternal }
         .map { (String(describing: $0), $0) })
 
     public var requiresEnvironment: Bool {
@@ -62,10 +59,26 @@ extension VM {
                 let bytes = text.utf8
                 var parts: [Value] = []
                 var start = bytes.startIndex
-                for index in bytes.indices where bytes[index] == delimiter {
-                    guard parts.count < collectionLimit - 1 else { return .null }
-                    parts.append(.string(String(decoding: bytes[start..<index], as: UTF8.self)))
-                    start = bytes.index(after: index)
+                if #available(macOS 26, *) {
+                    let span = bytes.span
+                    var count = 0
+                    for i in span.indices where span[i] == delimiter {
+                        count += 1
+                        if count >= collectionLimit { return .null }
+                    }
+                    if count == 0 { return .list([first]) }
+                    parts.reserveCapacity(count + 1)
+                    for offset in span.indices where span[offset] == delimiter {
+                        let index = bytes.index(bytes.startIndex, offsetBy: offset)
+                        parts.append(.string(start == index ? "" : String(decoding: bytes[start..<index], as: UTF8.self)))
+                        start = bytes.index(after: index)
+                    }
+                } else {
+                    for index in bytes.indices where bytes[index] == delimiter {
+                        guard parts.count < collectionLimit - 1 else { return .null }
+                        parts.append(.string(String(decoding: bytes[start..<index], as: UTF8.self)))
+                        start = bytes.index(after: index)
+                    }
                 }
                 if start == bytes.startIndex { return .list([first]) }
                 parts.append(.string(String(decoding: bytes[start...], as: UTF8.self)))
@@ -192,7 +205,12 @@ extension VM {
             guard let value = first.asDouble, value > 0 else { return .null }
             guard args.count > 1 else { return .double(Foundation.log(value)) }
             guard let base = second.asDouble, base > 0, base != 1 else { return .null }
-            let result = Foundation.log(value) / Foundation.log(base)
+            let result: Double
+            switch base {
+            case 2: result = Foundation.log2(value)
+            case 10: result = Foundation.log10(value)
+            default: result = Foundation.log(value) / Foundation.log(base)
+            }
             return result.isFinite ? .double(result) : .null
         case .indexOf:
             let start = args.count > 2 ? Swift.max(0, args[2].asInt ?? 0) : 0
@@ -219,6 +237,8 @@ extension VM {
             guard case var .list(items) = first, let i = second.asInt, i >= 0, i < items.count else { return first }
             items.remove(at: i)
             return .list(items)
+        case .entries:
+            return VM.entries(first)
         case .mergeRecord:
             let fieldLimit = 256
             if args.count == 2, case let .record(base) = first, case let .record(patch) = second,
@@ -291,12 +311,12 @@ extension VM {
             return LoomDiscPlacement.call(first)
         case .symbolAvailable:
             guard let name = first.asString else { return .bool(false) }
-            return .bool(LoomSymbolAvailability.isAvailable(name))
+            return .bool(LoomSymbolAvailability.isAvailable(name, host: env))
         case .imageSize:
             guard let name = first.asString, !name.isEmpty else { return .null }
             return imageSizeValue(env?.imageSize(name))
         case .mixColors:
-            guard args.count == 3 || args.count == 4, let from = ColorRef(first), let to = ColorRef(second), let fraction = args[2].asDouble, fraction.isFinite else { return .null }
+            guard args.count == 3 || args.count == 4, let from = ColorRef.operand(first), let to = ColorRef.operand(second), let fraction = args[2].asDouble, fraction.isFinite else { return .null }
             let hsb = args.count == 4 && args[3] == .string("hsb")
             let text = ColorRef.mixedGenericRGB(from, to, fraction, hsb: hsb).string
             return text.utf8.count <= ColorRef.maxMixedLength ? .string(text) : .null
@@ -335,7 +355,6 @@ extension VM {
         switch value {
         case let .int(i): return i
         case let .double(d): return Int(exactly: d)
-        case let .bool(b): return b ? 1 : 0
         default: return nil
         }
     }
@@ -395,12 +414,43 @@ extension VM {
     private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
     static func characterIndex(of part: String, in text: String, from start: Int) -> Int {
-        let isIndependentASCII: (UInt8) -> Bool = { $0 < 128 && $0 != UInt8(ascii: "\r") }
-        let bytes = text.utf8
-        let pattern = part.utf8
-        if pattern.allSatisfy(isIndependentASCII), bytes.allSatisfy(isIndependentASCII) {
-            guard start <= bytes.count else { return -1 }
-            return patternIndex(of: Array(pattern), in: bytes.dropFirst(start), from: start)
+        guard start >= 0 else { return -1 }
+        if #available(macOS 26, *) {
+            #if compiler(>=6.3)
+            let query = part.utf8Span
+            let input = text.utf8Span
+            let needle = query.span
+            let bytes = input.span
+            #else
+            let needle = part.utf8.span
+            let bytes = text.utf8.span
+            #endif
+            if LoomText.isPlain(needle), LoomText.isPlain(bytes) {
+                return LoomText.find(bytes, needle, from: start) ?? -1
+            }
+            if start == 0, LoomText.hasOneSpelling(needle) {
+                guard let offset = LoomText.find(bytes, needle) else { return -1 }
+                if LoomText.isBoundary(bytes, before: offset), LoomText.isBoundary(bytes, after: offset + needle.count) {
+                    let at = text.utf8.index(text.utf8.startIndex, offsetBy: offset)
+                    if LoomText.wholeMatch(in: text, at: at, length: needle.count) {
+                        return text.distance(from: text.startIndex, to: at)
+                    }
+                }
+            }
+        } else {
+            let isIndependentASCII: (UInt8) -> Bool = { $0 < 128 && $0 != UInt8(ascii: "\r") }
+            let bytes = text.utf8
+            let pattern = part.utf8
+            if start == 0, LoomText.hasOneSpelling(pattern) {
+                guard let at = LoomText.find(bytes, pattern) else { return -1 }
+                if LoomText.wholeMatch(in: text, at: at, length: pattern.count) {
+                    return text.distance(from: text.startIndex, to: at)
+                }
+            }
+            if pattern.allSatisfy(isIndependentASCII), bytes.allSatisfy(isIndependentASCII) {
+                guard start <= bytes.count else { return -1 }
+                return patternIndex(of: Array(pattern), in: bytes.dropFirst(start), from: start)
+            }
         }
         guard let startIndex = text.index(text.startIndex, offsetBy: start, limitedBy: text.endIndex) else { return -1 }
         return patternIndex(of: Array(part), in: text[startIndex...], from: start)
@@ -483,14 +533,7 @@ extension VM {
     }
 
     private static func sha256(_ text: String) -> [UInt8] {
-        #if canImport(CommonCrypto)
-        let input = Array(text.utf8)
-        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
-        _ = CC_SHA256(input, CC_LONG(input.count), &digest)
-        return digest
-        #else
-        return LoomSHA256.digest(Array(text.utf8))
-        #endif
+        LoomSHA256.digest(Array(text.utf8))
     }
 
     private static func hexadecimal(_ bytes: [UInt8]) -> String {
@@ -535,7 +578,7 @@ extension VM {
                 maxFractionDigits = option.asInt.map { max(0, min($0, 12)) }
             }
             let number: NSNumber
-            if case let .int(integer) = input { number = NSNumber(value: integer) } else { number = NSNumber(value: value) }
+            if case let .int(integer) = input { number = LoomFormatters.exactNumber(Int64(integer)) } else { number = NSNumber(value: value) }
             return LoomFormatters.formatNumber(number, locale: locale, currencyCode: currencyCode, maxFractionDigits: maxFractionDigits).map(string) ?? .null
         case .formatDate:
             guard value.magnitude <= 253_402_300_799,
@@ -558,16 +601,20 @@ extension VM {
             if #available(macOS 10.15, *) {
                 return string(LoomFormatters.formatRelativeDate(Date(timeIntervalSince1970: value), relativeTo: Date(timeIntervalSince1970: reference), locale: locale, timeZone: timeZone))
             }
-            #endif
             return duration(abs(value - reference), locale: locale)
+            #else
+            return string(LoomFormatters.formatRelativeDate(Date(timeIntervalSince1970: value), relativeTo: Date(timeIntervalSince1970: reference), locale: locale, timeZone: timeZone))
+            #endif
         case .formatFileSize:
             guard value >= 0 else { return .null }
             #if canImport(Darwin)
             if #available(macOS 10.15, *) {
                 return string(LoomFormatters.formatFileSize(value, locale: locale))
             }
-            #endif
             return string(ByteCountFormatter.string(fromByteCount: input.asInt.map(Int64.init) ?? Int64.max, countStyle: .file))
+            #else
+            return LoomFormatters.formatFileSize(value, locale: locale).map(string) ?? .null
+            #endif
         case .formatDuration:
             if option.asString == "full" {
                 guard value >= 0, value <= 253_402_300_799 else { return .null }
@@ -691,11 +738,17 @@ enum LoomFormatters {
     @available(macOS 10.15, *)
     private enum Modern {
         static let units: [UnitInformationStorage] = [.bytes, .kilobytes, .megabytes, .gigabytes, .terabytes, .petabytes]
-        static let powers: [Double] = [1, 1_000, 1_000_000, 1_000_000_000, 1_000_000_000_000, 1_000_000_000_000_000]
         static var relativeCache = BoundedCache<LocaleZoneKey, RelativeDateTimeFormatter>()
         static var fileSizeCache = BoundedCache<Locale, MeasurementFormatter>()
     }
     #endif
+
+    static func exactNumber(_ value: Int64) -> NSNumber {
+        #if canImport(Darwin)
+        if value.magnitude > 1 << 53 { return NSDecimalNumber(value: value) }
+        #endif
+        return NSNumber(value: value)
+    }
 
     static func formatNumber(_ number: NSNumber, locale: Locale, currencyCode: String?, maxFractionDigits: Int?) -> String? {
         let key = NumberKey(locale: locale, currencyCode: currencyCode, maxFractionDigits: maxFractionDigits)
@@ -711,12 +764,14 @@ enum LoomFormatters {
                 f.numberStyle = .decimal
                 if let maxFractionDigits { f.maximumFractionDigits = maxFractionDigits }
             }
+            LoomLocaleFormatters.applyGrouping(to: f, locale: locale)
             return f
         }
         return formatter.string(from: number)
     }
 
     static func formatDate(_ date: Date, locale: Locale, timeZone: TimeZone, style: DateStyle) -> String {
+        let timeZone = LoomLocaleFormatters.formatterZone(timeZone, at: date)
         let key = DateKey(locale: locale, timeZone: timeZone, style: style)
         lock.lock()
         defer { lock.unlock() }
@@ -745,6 +800,7 @@ enum LoomFormatters {
     }
 
     static func formatDate(_ date: Date, locale: Locale, timeZone: TimeZone, fixed: FixedDate) -> String {
+        let timeZone = LoomLocaleFormatters.formatterZone(timeZone, at: date)
         let key = FixedDateKey(locale: locale, timeZone: timeZone, format: fixed)
         lock.lock()
         defer { lock.unlock() }
@@ -761,6 +817,15 @@ enum LoomFormatters {
             return f
         }
         return formatter.string(from: date)
+    }
+
+    private static let fileSizePowers: [Int64] = [1, 1_000, 1_000_000, 1_000_000_000, 1_000_000_000_000, 1_000_000_000_000_000]
+
+    private static func scaledFileSize(_ value: Double) -> (count: Double, exponent: Int) {
+        let largest = fileSizePowers.count - 1
+        var exponent = value >= 1 ? min(largest, Int(log10(value) / 3)) : 0
+        if exponent < largest, (value / Double(fileSizePowers[exponent]) * 10).rounded(.toNearestOrEven) >= 10_000 { exponent += 1 }
+        return (value / Double(fileSizePowers[exponent]), exponent)
     }
 
     #if canImport(Darwin)
@@ -782,8 +847,8 @@ enum LoomFormatters {
 
     @available(macOS 10.15, *)
     static func formatFileSize(_ value: Double, locale: Locale) -> String {
-        let exponent = value >= 1 ? min(Modern.units.count - 1, Int(log10(value) / 3)) : 0
-        let measurement = Measurement(value: value / Modern.powers[exponent], unit: Modern.units[exponent])
+        let scaled = scaledFileSize(value)
+        let measurement = Measurement(value: scaled.count, unit: Modern.units[scaled.exponent])
         lock.lock()
         defer { lock.unlock() }
         let formatter = Modern.fileSizeCache.value(for: locale) {
@@ -793,6 +858,7 @@ enum LoomFormatters {
             f.numberFormatter.maximumFractionDigits = 1
             return f
         }
+        formatter.unitStyle = scaled.exponent == 0 ? .long : .medium
         return formatter.string(from: measurement)
     }
 
@@ -835,32 +901,51 @@ enum LoomFormatters {
         return formatter.string(from: seconds)
     }
     #else
+    static func formatRelativeDate(_ date: Date, relativeTo reference: Date, locale: Locale, timeZone: TimeZone) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let elapsed = calendar.dateComponents([.year, .month, .weekOfMonth, .day, .hour, .minute, .second], from: reference, to: date)
+        let units: [(component: Calendar.Component, field: Date.RelativeFormatStyle.Field)] = [
+            (.year, .year), (.month, .month), (.weekOfMonth, .week), (.day, .day), (.hour, .hour), (.minute, .minute), (.second, .second),
+        ]
+        let largest = units.first { (elapsed.value(for: $0.component) ?? 0) != 0 } ?? (.second, .second)
+        let start = Date(timeIntervalSinceReferenceDate: 0)
+        calendar.timeZone = LoomDate.utc
+        let whole = calendar.date(byAdding: largest.component, value: elapsed.value(for: largest.component) ?? 0, to: start) ?? start
+        return Date.AnchoredRelativeFormatStyle(anchor: whole, allowedFields: [largest.field], presentation: .numeric, unitsStyle: .wide, locale: locale, calendar: calendar).format(start)
+    }
+
+    static func formatFileSize(_ value: Double, locale: Locale) -> String? {
+        let units: [ByteCountFormatStyle.Units] = [.bytes, .kb, .mb, .gb, .tb, .pb]
+        let scaled = scaledFileSize(value)
+        let sampleCount = Int64(min(scaled.count.rounded(), 999))
+        let style = ByteCountFormatStyle(style: .decimal, allowedUnits: units[scaled.exponent], spellsOutZero: false, includesActualByteCount: false, locale: locale)
+        let sample = style.format(sampleCount * fileSizePowers[scaled.exponent])
+        guard let sampleNumber = formatNumber(NSNumber(value: sampleCount), locale: locale, currencyCode: nil, maxFractionDigits: 1),
+              let number = formatNumber(NSNumber(value: scaled.count), locale: locale, currencyCode: nil, maxFractionDigits: 1),
+              let range = sample.range(of: sampleNumber) else { return nil }
+        return sample.replacingCharacters(in: range, with: number)
+    }
+
     static func formatFullDuration(_ seconds: Double, locale: Locale) -> String? {
-        var remaining = Int(seconds.rounded())
-        let units: [(length: Int, name: String)] = seconds >= 3_600 ? [(3_600, "hour"), (60, "minute"), (1, "second")] : [(60, "minute"), (1, "second")]
-        var parts: [String] = []
-        for unit in units {
-            let count = remaining / unit.length
-            remaining -= count * unit.length
-            if count > 0 { parts.append("\(count) \(unit.name)\(count == 1 ? "" : "s")") }
-        }
-        return parts.isEmpty ? "0 seconds" : parts.joined(separator: ", ")
+        Duration.seconds(Int64(seconds)).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide).locale(locale))
     }
 
     static func formatDuration(_ seconds: Double, locale: Locale) -> String? {
-        var remaining = Int(seconds.rounded())
-        let units: [(length: Int, suffix: String)] = [(86_400, "d"), (3_600, "h"), (60, "m"), (1, "s")]
-        var parts: [String] = []
-        for unit in units where parts.count < 2 {
-            let count = remaining / unit.length
-            remaining -= count * unit.length
-            if count > 0 { parts.append("\(count)\(unit.suffix)") }
+        let total = Int64(seconds)
+        var rest = total
+        let shown = [86_400, 3_600, 60, 1].filter { (length: Int64) in
+            defer { rest %= length }
+            return rest >= length
         }
-        return parts.isEmpty ? "0s" : parts.joined(separator: " ")
+        let smallest = shown.prefix(2).last ?? 1
+        let rounded = (total + smallest / 2) / smallest * smallest
+        return Duration.seconds(rounded).formatted(.units(allowed: [.days, .hours, .minutes, .seconds], width: .narrow).locale(locale))
     }
     #endif
 
     static func formatISO8601(_ date: Date, in zone: TimeZone, fractionalSeconds: Bool) -> String {
+        let zone = LoomLocaleFormatters.formatterZone(zone, at: date)
         let key = ISOKey(timeZone: zone, fractionalSeconds: fractionalSeconds)
         lock.lock()
         defer { lock.unlock() }

@@ -2,7 +2,7 @@ import Foundation
 import LoomCore
 
 public enum LoomDocs {
-    public static let index = ["start", "state", "language", "layout", "lists", "overlays", "input", "accessibility", "controls", "views", "text", "theme", "skins", "surface", "animation", "testing", "troubleshooting", "stdlib", "recipes", "screens", "agents", "metrics", "effect-metrics", "hosting", "hosting-surfaces", "hosting-editor", "hosting-windows", "specialised", "shaders", "physics", "scene3d", "glyphs3d", "game", "audio"]
+    public static let index = ["start", "state", "language", "layout", "lists", "overlays", "input", "accessibility", "controls", "views", "text", "theme", "skins", "surface", "animation", "testing", "troubleshooting", "stdlib", "recipes", "screens", "agents", "metrics", "effect-metrics", "hosting", "hosting-surfaces", "hosting-editor", "hosting-windows", "specialised", "shaders", "physics", "scene3d", "glyphs3d", "emitters3d", "game", "audio"]
     public static let generatedTopics = ["prelude", "reference", "libraries"]
     public static let pages: [String] = {
         #if canImport(Darwin)
@@ -46,8 +46,8 @@ public enum LoomDocs {
     }
 
     public static func page(_ topic: String) -> String? {
-        guard pages.contains(topic), let url = LoomCompilerResources.bundle.url(forResource: topic, withExtension: "md", subdirectory: "Docs") else { return nil }
-        return try? String(contentsOf: url, encoding: .utf8)
+        guard pages.contains(topic), let root = LoomCompilerResources.bundle.resourceURL else { return nil }
+        return try? String(contentsOf: root.appendingPathComponent("Docs/\(topic).md"), encoding: .utf8)
     }
 
     public static func librariesReference(_ libraries: LoomLibraries) -> String {
@@ -80,7 +80,7 @@ public enum LoomDocs {
         let aliases = PropKey.aliases.map { "\($0.key) → \(String(describing: $0.value))" }.sorted()
         out += "Aliases: " + aliases.joined(separator: ", ") + "\n\n"
         out += "Shorthand modifiers: bold(), fillWidth(), fillHeight(), grow(), border(), shadow(), animation(), padding(h:v:top:bottom:leading:trailing:), margin(h:v:top:bottom:leading:trailing:), lineHeight(n)/lineHeight(points:), cornerRadius(topLeading:topTrailing:bottomLeading:bottomTrailing:), border(color, top:bottom:leading:trailing:), border(color, width, dash:), frame(width:height:min…:max…:), offset(x:y:), font(size:weight:)\n\n"
-        out += "## Functions\n\n" + Builtin.allCases.map { String(describing: $0) }.joined(separator: ", ") + " (aliases: len, string, tr, sorted, reversed, where)\n\nWith a lambda (`x => e`, `(x, i) => e`): " + LoomSyntax.lambdaFunctions.joined(separator: ", ") + "\n\n"
+        out += "## Functions\n\n" + Builtin.allCases.filter { !$0.isInternal }.map { String(describing: $0) }.joined(separator: ", ") + " (aliases: len, string, tr, sorted, reversed, where)\n\nWith a lambda (`x => e`, `(x, i) => e`): " + LoomSyntax.lambdaFunctions.joined(separator: ", ") + "\n\n"
         out += "## Keywords\n\n" + LoomSyntax.keywords.sorted().joined(separator: ", ") + "\n\n"
         for (title, source) in [("Prelude components", prelude), ("User components", components)] {
             guard let source = source, !source.isEmpty else { continue }

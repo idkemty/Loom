@@ -169,6 +169,58 @@ final class ContinuousPhysicsTests: XCTestCase {
         XCTAssertEqual(p.steerCount, 0, "speed 0 stops steering")
     }
 
+    func testSteeringWalksAKinematicBodyToThePointAndSendsArrive() throws {
+        let (v, p) = try game("""
+        import p2d
+        state arrived = ""
+        on arrive(id) { arrived = id }
+        Physics(continuous: true, gravity: [0, 0], bounds: true) {
+            Rect().frame(width: 20, height: 20).offset(x: 40, y: 190).body(.kinematic).id("lift")
+        }.frame(width: 400, height: 400)
+        """)
+        p.perform("p2d.steer", [.string("lift"), .int(300), .int(100), .int(120)])
+        XCTAssertEqual(p.steerCount, 1)
+        run(p, seconds: 1)
+        let mid = p.world.position(p.bodies[0].id) * p.config.scale
+        XCTAssertGreaterThan(mid.x, 60)
+        run(p, seconds: 4)
+        let end = p.world.position(p.bodies[0].id) * p.config.scale
+        XCTAssertEqual(Double(end.x), 300, accuracy: 2)
+        XCTAssertEqual(Double(end.y), 100, accuracy: 2)
+        XCTAssertEqual(p.steerCount, 0)
+        v.updateNow()
+        XCTAssertEqual(v.runtime.value(of: "arrived"), .string("lift"))
+    }
+
+    func testALaterMotionCancelsAGlideOrSteer() throws {
+        let (v, p) = try game("""
+        import p2d
+        state arrived = ""
+        on arrive(id) { arrived = id }
+        Physics(continuous: true, gravity: [0, 0], bounds: true) {
+            Rect().frame(width: 20, height: 20).offset(x: 40, y: 190).body(.kinematic).id("lift")
+        }.frame(width: 400, height: 400)
+        """)
+        func position() -> V2 { p.world.position(p.bodies[0].id) * p.config.scale }
+        p.perform("p2d.glide", [.string("lift"), .int(300), .int(100), .int(2)])
+        run(p, seconds: 0.5)
+        p.perform("p2d.velocity", [.string("lift"), .int(0), .int(0)])
+        let stopped = position()
+        run(p, seconds: 3)
+        XCTAssertEqual(position(), stopped)
+        XCTAssertEqual(p.driveCount, 0)
+        v.updateNow()
+        XCTAssertEqual(v.runtime.value(of: "arrived"), .string(""))
+        p.perform("p2d.glide", [.string("lift"), .int(300), .int(100), .int(2)])
+        p.perform("p2d.steer", [.string("lift"), .int(100), .int(300), .int(200)])
+        XCTAssertEqual(p.driveCount, 0)
+        p.perform("p2d.glide", [.string("lift"), .int(200), .int(200), .int(1)])
+        XCTAssertEqual(p.steerCount, 0)
+        run(p, seconds: 3)
+        XCTAssertEqual(Double(position().x), 200, accuracy: 2)
+        XCTAssertEqual(Double(position().y), 200, accuracy: 2)
+    }
+
     func testSeveralContainersRunSeparateWorldsUnderOneBodyCap() throws {
         let (v, p) = try game("""
         import p2d

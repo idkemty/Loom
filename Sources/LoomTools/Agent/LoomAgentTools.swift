@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCompiler
 @_spi(LoomTools) import LoomUI
 import LoomCore
@@ -68,11 +68,6 @@ public struct LoomToolSpec {
     public let required: [String]
 }
 
-public struct LoomToolError: Error, CustomStringConvertible {
-    public let description: String
-    init(_ description: String) { self.description = description }
-}
-
 public final class LoomAgentTools {
     public let host: LoomAgentHost
 
@@ -128,8 +123,8 @@ public final class LoomAgentTools {
     static let editsDescription = "[{\"old\": exact text from the current source, \"new\": its replacement}, ...]; each old must occur exactly once"
 
     public func callJSON(_ name: String, _ arguments: String) -> String {
-        let args = LoomJSON.decodeUTF8(Data(arguments.utf8), maxBytes: 1 << 20, maxNodes: 32_768)?.json as? [String: Any] ?? [:]
-        let result = call(name, args)
+        let args = LoomJSON.decodeUTF8(Data(arguments.utf8), maxBytes: 1 << 20, maxNodes: 32_768)?.json as? [String: Any]
+        let result = args.map { call(name, $0) } ?? ["ok": false, "error": "arguments must be a JSON object"]
         let data = (try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])) ?? Data()
         return String(decoding: data, as: UTF8.self)
     }
@@ -351,7 +346,7 @@ public final class LoomAgentTools {
             guard let rows = preview["elements"] as? [[String: Any]] else { throw LoomToolError("Cannot preview " + id) }
             return rows
         }
-        return try LoomElementDiff.compare(rows(before), rows(after), points: Double(count(args, "points") ?? 0), color: count(args, "color") ?? 0)
+        return try LoomElementDiff.compare(rows(before), rows(after), points: tolerance(args, "points") ?? 0, color: count(args, "color") ?? 0)
     }
 
     private func historyId(_ args: [String: Any]) throws -> String {
@@ -367,6 +362,13 @@ public final class LoomAgentTools {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue == number.doubleValue.rounded(),
               number.doubleValue >= 0, number.doubleValue <= 1_000_000 else { throw LoomToolError("\(key) must be a whole number") }
         return number.intValue
+    }
+
+    private func tolerance(_ args: [String: Any], _ key: String) throws -> Double? {
+        guard let value = args[key] else { return nil }
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue >= 0, number.doubleValue <= 1_000_000 else { throw LoomToolError("\(key) must be a non-negative number") }
+        return number.doubleValue
     }
 
     public static func componentsProblem(_ source: String, host: LoomAgentHost) -> String? {
@@ -418,7 +420,7 @@ public final class LoomAgentTools {
 
     public static func constants(in source: String?) -> [(name: String, value: String)] {
         var found: [(name: String, value: String)] = []
-        for line in (source ?? "").split(separator: "\n", omittingEmptySubsequences: true) where line.hasPrefix("let ") {
+        for line in (source ?? "").split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) where line.hasPrefix("let ") {
             let declaration = line.dropFirst(4)
             guard let equals = declaration.firstIndex(of: "=") else { continue }
             let name = declaration[..<equals].trimmingCharacters(in: .whitespaces)
@@ -445,7 +447,7 @@ public final class LoomAgentTools {
 
     func check(_ source: String, id: String?) throws -> [String: Any] {
         if let id, let problem = host.changeRefusal(id: id) { throw LoomToolError(problem) }
-        let t0 = CACurrentMediaTime()
+        let t0 = ProcessInfo.processInfo.systemUptime
         var out: [String: Any] = [:]
         if let id, let current = host.source(of: id) {
             let diff = LoomAgentTools.shortDiff(from: current, to: source, name: id)
@@ -453,12 +455,12 @@ public final class LoomAgentTools {
         }
         if let id, host.moduleImporters(of: id) != nil {
             out.merge(host.checkModule(id: id, source: source)) { _, new in new }
-            out["compileMs"] = round((CACurrentMediaTime() - t0) * 10000) / 10
+            out["compileMs"] = round((ProcessInfo.processInfo.systemUptime - t0) * 10000) / 10
             return out
         }
         do {
             let doc = try compile(source, id: id, useCurrentSource: false)
-            out["compileMs"] = round((CACurrentMediaTime() - t0) * 10000) / 10
+            out["compileMs"] = round((ProcessInfo.processInfo.systemUptime - t0) * 10000) / 10
             out["nodes"] = doc.nodes.count
             out["bytes"] = doc.encoded().count
             out["state"] = doc.state.map { $0.name }
@@ -605,8 +607,8 @@ public final class LoomAgentTools {
         }
         let size = CGSize(width: dimension("width", 400), height: dimension("height", 700))
         let state = ((args["state"] as? [String: Any]) ?? [:]).mapValues { Value(json: $0) }
-        let t0 = CACurrentMediaTime()
-        let view = LoomView(document: doc, context: context, initialState: state, frame: NSRect(origin: .zero, size: size), startsSources: false)
+        let t0 = ProcessInfo.processInfo.systemUptime
+        let view = LoomView(document: doc, context: context, initialState: state, frame: CGRect(origin: .zero, size: size), startsSources: false)
         view.trust = .user
         var events: [[String: Any]] = []
         view.onEmit = { [unowned view] name, values in
@@ -614,7 +616,7 @@ public final class LoomAgentTools {
             events.append(["event": name, "args": values.map { redactor.value($0).json }])
         }
         view.updateNow()
-        let firstMs = (CACurrentMediaTime() - t0) * 1000
+        let firstMs = (ProcessInfo.processInfo.systemUptime - t0) * 1000
         var notes: [String] = []
         for action in (args["actions"] as? [[String: Any]]) ?? [] {
             if let target = action["tap"] as? String {

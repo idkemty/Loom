@@ -1,9 +1,13 @@
 {
  "schema": 1,
- "rules": {"base": 50, "growth": 1.25, "cap": 300, "bonus": 1.5, "bonusGain": 0.15, "pullRequestCap": 450, "gain": 0.03, "loudest": 0.5},
- "machines": {"linux-x11": {"commit": "320879dd05", "date": "2026-12-22", "model": "aarch64", "system": "Linux-6.8.0-147-generic-aarch64-with-glibc2.39"}, "macos-ca": {"commit": "c790c98c0e", "date": "2026-12-22", "model": "Apple M5 Ultra", "system": "macOS-27.2.1-arm64-arm-64bit-Mach-O"}, "macos-gpui": {"commit": "c790c98c0e", "date": "2026-12-22", "model": "Apple M5 Ultra", "system": "macOS-27.2.1-arm64-arm-64bit-Mach-O"}},
+ "rules": {"base": 50, "growth": 1.25, "cap": 300, "bonus": 1.5, "bonusGain": 0.15, "pullRequestCap": 450, "gain": 0.03, "loudest": 0.5, "memoryBoost": [[0.5, 3], [0.3, 2], [0.15, 1.5]]},
+ "machines": {"linux-wayland": {"commit": "320879dd05", "date": "2026-12-22", "model": "aarch64", "system": "Linux-6.8.0-147-generic-aarch64-with-glibc2.39"}, "linux-x11": {"commit": "320879dd05", "date": "2026-12-22", "model": "aarch64", "system": "Linux-6.8.0-147-generic-aarch64-with-glibc2.39"}, "macos-ca": {"commit": "c790c98c0e", "date": "2026-12-22", "model": "Apple M5 Ultra", "system": "macOS-27.2.1-arm64-arm-64bit-Mach-O"}, "macos-gpui": {"commit": "c790c98c0e", "date": "2026-12-22", "model": "Apple M5 Ultra", "system": "macOS-27.2.1-arm64-arm-64bit-Mach-O"}, "windows": {"commit": "adb49718", "date": "2026-12-22", "model": "ARMv8 (64-bit) Family 8 Model 0 Revision   0, QEMU", "system": "Windows-11-10.0.26300-SP0"}},
  "benches": {
   "chat-albums-loading": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 272.3, "p95": 272.3, "noise": 0.0},
+    "time": {"round": 1, "median": 32.5775, "p95": 12.8184, "noise": 0.0058}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 269.2, "p95": 269.8, "noise": 0.0017},
     "time": {"round": 1, "median": 28.3465, "p95": 14.229, "noise": 0.0326}
@@ -17,7 +21,6 @@
    },
    "macos-gpui": {
     "dropped": {"round": 1, "median": 0, "p95": 0, "noise": 0},
-    "energy": {"round": 1, "median": 2.224, "p95": 3.07, "noise": 0.5437},
     "footprint": {"round": 1, "median": 5.28, "p95": 5.28, "noise": 0},
     "gpu": {"round": 1, "median": 0.603, "p95": 0.641, "noise": 0.0234},
     "idle": {"round": 1, "median": 0.033, "p95": 0.033, "noise": 0},
@@ -26,16 +29,24 @@
     "mirror": {"round": 1, "median": 1.768, "p95": 1.768, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.369, "p95": 2.95, "noise": 0.1133}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 11937.72, "p95": 11963.92, "noise": 0.0033},
+    "memory": {"round": 1, "median": 142.5, "p95": 142.8, "noise": 0.0032},
+    "time": {"round": 1, "median": 49.1536, "p95": 31.0, "noise": 0.0362}
    }
   },
   "chat-context-menu": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 452.5, "p95": 452.7, "noise": 0.002},
+    "time": {"round": 1, "median": 55.6991, "p95": 30.8293, "noise": 0.0547}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 449.3, "p95": 449.3, "noise": 0.0},
     "time": {"round": 1, "median": 51.9281, "p95": 31.3856, "noise": 0.0172}
    },
    "macos-ca": {
     "commits": {"round": 1, "median": 3, "p95": 3, "noise": 0},
-    "energy": {"round": 1, "median": 0.183, "p95": 0.228, "noise": 0.655},
     "instructions": {"round": 1, "median": 0.968, "p95": 0.969, "noise": 0.0036},
     "memory": {"round": 1, "median": 90.689, "p95": 112.049, "noise": 0.2016},
     "time": {"round": 1, "median": 0.233, "p95": 1.1, "noise": 0.3934}
@@ -50,9 +61,18 @@
     "mirror": {"round": 1, "median": 0.862, "p95": 0.862, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 0.819, "p95": 1.678, "noise": 0.0086}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 26852.14, "p95": 28030.2, "noise": 0.1997},
+    "memory": {"round": 1, "median": 313.1, "p95": 313.4, "noise": 0.0044},
+    "time": {"round": 1, "median": 112.4349, "p95": 109.0, "noise": 0.0211}
    }
   },
   "chat-emoji-wall": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 259.0, "p95": 259.1, "noise": 0.0},
+    "time": {"round": 1, "median": 35.2653, "p95": 9.0547, "noise": 0.1251}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 253.7, "p95": 253.7, "noise": 0.0},
     "time": {"round": 1, "median": 19.9427, "p95": 5.7436, "noise": 0.0016}
@@ -74,9 +94,18 @@
     "mirror": {"round": 1, "median": 5.575, "p95": 5.575, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 3.938, "p95": 7.064, "noise": 0.0036}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 5625.57, "p95": 6579.18, "noise": 0.1868},
+    "memory": {"round": 1, "median": 124.7, "p95": 124.8, "noise": 0.0036},
+    "time": {"round": 1, "median": 24.8698, "p95": 16.0, "noise": 0.1549}
    }
   },
   "chat-fling-live": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 691.5, "p95": 691.6, "noise": 0.0007},
+    "time": {"round": 1, "median": 124.1249, "p95": 154.0513, "noise": 0.002}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 687.6, "p95": 687.7, "noise": 0.0},
     "time": {"round": 1, "median": 126.3673, "p95": 168.4661, "noise": 0.0835}
@@ -99,9 +128,18 @@
     "mirror": {"round": 1, "median": 2.047, "p95": 2.047, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 3.484, "p95": 8.144, "noise": 0.0233}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 73316.63, "p95": 76273.96, "noise": 0.1836},
+    "memory": {"round": 1, "median": 548.3, "p95": 552.9, "noise": 0.01},
+    "time": {"round": 1, "median": 305.7943, "p95": 422.0, "noise": 0.1444}
    }
   },
   "chat-glass-chrome": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 454.8, "p95": 454.9, "noise": 0.001},
+    "time": {"round": 1, "median": 71.6138, "p95": 70.8296, "noise": 0.0146}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 451.8, "p95": 451.9, "noise": 0.001},
     "time": {"round": 1, "median": 67.4754, "p95": 69.2146, "noise": 0.0039}
@@ -123,9 +161,18 @@
     "mirror": {"round": 1, "median": 1.716, "p95": 1.716, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.479, "p95": 3.482, "noise": 0.0167}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 38418.36, "p95": 40039.02, "noise": 0.192},
+    "memory": {"round": 1, "median": 316.3, "p95": 316.5, "noise": 0.0014},
+    "time": {"round": 1, "median": 158.2031, "p95": 187.0, "noise": 0.2716}
    }
   },
   "chat-history-prepend": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 420.9, "p95": 421.1, "noise": 0.0022},
+    "time": {"round": 1, "median": 73.0786, "p95": 85.3525, "noise": 0.0026}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 417.4, "p95": 417.4, "noise": 0.0},
     "time": {"round": 1, "median": 66.1779, "p95": 81.3072, "noise": 0.0031}
@@ -148,9 +195,18 @@
     "mirror": {"round": 1, "median": 1.937, "p95": 1.937, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.967, "p95": 4.652, "noise": 0.0341}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 32514.67, "p95": 34824.34, "noise": 0.3233},
+    "memory": {"round": 1, "median": 287.7, "p95": 287.9, "noise": 0.0},
+    "time": {"round": 1, "median": 138.5417, "p95": 156.0, "noise": 0.1732}
    }
   },
   "chat-rich-text": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 311.7, "p95": 311.9, "noise": 0.0015},
+    "time": {"round": 1, "median": 31.944, "p95": 10.6808, "noise": 0.0567}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 307.0, "p95": 310.0, "noise": 0.0015},
     "time": {"round": 1, "median": 23.0021, "p95": 7.7432, "noise": 0.0011}
@@ -173,9 +229,18 @@
     "mirror": {"round": 1, "median": 2.523, "p95": 2.523, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.395, "p95": 5.151, "noise": 0.0202}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 7089.78, "p95": 7272.39, "noise": 0.1172},
+    "memory": {"round": 1, "median": 172.0, "p95": 172.2, "noise": 0.0053},
+    "time": {"round": 1, "median": 26.5625, "p95": 31.0, "noise": 0.1227}
    }
   },
   "chat-selection": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 270.5, "p95": 270.6, "noise": 0.0017},
+    "time": {"round": 1, "median": 34.7319, "p95": 11.1338, "noise": 0.0129}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 267.1, "p95": 267.2, "noise": 0.0},
     "time": {"round": 1, "median": 24.2898, "p95": 8.8712, "noise": 0.0082}
@@ -197,9 +262,17 @@
     "mirror": {"round": 1, "median": 0.91, "p95": 0.91, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.064, "p95": 2.689, "noise": 0.0199}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 13381.93, "p95": 16787.58, "noise": 0.2629},
+    "memory": {"round": 1, "median": 135.2, "p95": 135.4, "noise": 0.0}
    }
   },
   "chat-stream-burst": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 398.3, "p95": 398.3, "noise": 0.0},
+    "time": {"round": 1, "median": 204.3926, "p95": 653.3101, "noise": 0.0016}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 394.6, "p95": 394.6, "noise": 0.0},
     "time": {"round": 1, "median": 197.9899, "p95": 647.4758, "noise": 0.0185}
@@ -221,9 +294,18 @@
     "mirror": {"round": 1, "median": 3.387, "p95": 3.387, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 3.456, "p95": 12.396, "noise": 0.05}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 51437.76, "p95": 51535.61, "noise": 0.0087},
+    "memory": {"round": 1, "median": 248.7, "p95": 248.8, "noise": 0.0018},
+    "time": {"round": 1, "median": 214.7786, "p95": 562.0, "noise": 0.0041}
    }
   },
   "chatlist-animated-rows": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 225.1, "p95": 225.3, "noise": 0.002},
+    "time": {"round": 1, "median": 27.8223, "p95": 10.5966, "noise": 0.0096}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 218.5, "p95": 218.6, "noise": 0.0021},
     "time": {"round": 1, "median": 13.5109, "p95": 5.3109, "noise": 0.0387}
@@ -245,9 +327,18 @@
     "mirror": {"round": 1, "median": 3.585, "p95": 3.585, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 2.769, "p95": 4.703, "noise": 0.0178}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 3882.06, "p95": 3890.82, "noise": 0.0103},
+    "memory": {"round": 1, "median": 87.5, "p95": 87.5, "noise": 0.0},
+    "time": {"round": 1, "median": 16.862, "p95": 16.0, "noise": 0.123}
    }
   },
   "chatlist-folders": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 254.8, "p95": 254.9, "noise": 0.0018},
+    "time": {"round": 1, "median": 21.5583, "p95": 11.8663, "noise": 0.0455}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 246.5, "p95": 246.7, "noise": 0.0},
     "time": {"round": 1, "median": 11.5848, "p95": 8.1484, "noise": 0.0183}
@@ -270,9 +361,18 @@
     "mirror": {"round": 1, "median": 1.973, "p95": 1.973, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.917, "p95": 4.415, "noise": 0.1655}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 3485.45, "p95": 3510.1, "noise": 0.0322},
+    "memory": {"round": 1, "median": 118.8, "p95": 119.4, "noise": 0.0077},
+    "time": {"round": 1, "median": 15.1693, "p95": 16.0, "noise": 0.2344}
    }
   },
   "chatlist-hover-sweep": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 224.2, "p95": 224.7, "noise": 0.0},
+    "time": {"round": 1, "median": 25.2605, "p95": 11.8903, "noise": 0.0769}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 217.8, "p95": 218.0, "noise": 0.0042},
     "time": {"round": 1, "median": 13.2158, "p95": 5.9704, "noise": 0.0481}
@@ -295,9 +395,18 @@
     "mirror": {"round": 1, "median": 0.975, "p95": 0.975, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.271, "p95": 2.317, "noise": 0.1137}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 4803.91, "p95": 5010.06, "noise": 0.1953},
+    "memory": {"round": 1, "median": 85.3, "p95": 85.4, "noise": 0.0053},
+    "time": {"round": 1, "median": 19.7917, "p95": 16.0, "noise": 0.2845}
    }
   },
   "chatlist-live": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 305.5, "p95": 305.9, "noise": 0.0015},
+    "time": {"round": 1, "median": 28.7412, "p95": 28.8527, "noise": 0.0088}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 298, "p95": 298.3, "noise": 0.0031},
     "time": {"round": 1, "median": 25.1364, "p95": 26.8882, "noise": 0.0778}
@@ -314,14 +423,23 @@
     "energy": {"round": 1, "median": 3.14, "p95": 3.852, "noise": 0.0685},
     "footprint": {"round": 1, "median": 4.87, "p95": 4.87, "noise": 0},
     "gpu": {"round": 1, "median": 0.695, "p95": 0.923, "noise": 0.1877},
-    "instructions": {"round": 1, "median": 26.379, "p95": 26.539, "noise": 0.0188},
+    "instructions": {"round": 2, "median": 24.6105, "p95": 24.641, "noise": 0.0013, "won": [{"round": 1, "pr": "TelegramMessenger/Loom#572", "by": "TysikGG", "points": 50, "commit": "dd2170df1e", "previous": [26.379, 26.539, 0.0188]}]},
     "memory": {"round": 1, "median": 513.408, "p95": 524.221, "noise": 0.0362},
     "mirror": {"round": 1, "median": 2.376, "p95": 2.376, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 3.007, "p95": 5.648, "noise": 0.068}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 15829.92, "p95": 16336.46, "noise": 0.1456},
+    "memory": {"round": 1, "median": 167.5, "p95": 167.9, "noise": 0.0},
+    "time": {"round": 1, "median": 66.4062, "p95": 94.0, "noise": 0.1562}
    }
   },
   "chatlist-reorder": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 228.5, "p95": 229.0, "noise": 0.002},
+    "time": {"round": 1, "median": 22.5703, "p95": 10.4649, "noise": 0.1276}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 221.2, "p95": 221.7, "noise": 0.0},
     "time": {"round": 1, "median": 10.8013, "p95": 4.9101, "noise": 0.0033}
@@ -344,9 +462,18 @@
     "mirror": {"round": 1, "median": 1.606, "p95": 1.606, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.46, "p95": 3.943, "noise": 0.1545}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 4746.38, "p95": 4887.97, "noise": 0.0839},
+    "memory": {"round": 1, "median": 89.5, "p95": 89.8, "noise": 0.0051},
+    "time": {"round": 1, "median": 20.1172, "p95": 16.0, "noise": 0.0295}
    }
   },
   "emoji-picker-fling": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 222.5, "p95": 222.5, "noise": 0.0},
+    "time": {"round": 1, "median": 23.1923, "p95": 11.4296, "noise": 0.034}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 216.5, "p95": 216.7, "noise": 0.0042},
     "time": {"round": 1, "median": 12.5033, "p95": 6.9901, "noise": 0.022}
@@ -368,9 +495,18 @@
     "mirror": {"round": 1, "median": 6.064, "p95": 6.064, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 4.756, "p95": 7.58, "noise": 0.0949}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 5749.73, "p95": 5860.73, "noise": 0.0879},
+    "memory": {"round": 1, "median": 92.0, "p95": 92.1, "noise": 0.0049},
+    "time": {"round": 1, "median": 21.9401, "p95": 31.0, "noise": 0.1351}
    }
   },
   "emoji-search-morph": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 213.4, "p95": 213.4, "noise": 0.0},
+    "time": {"round": 1, "median": 20.9118, "p95": 5.3189, "noise": 0.3026}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 202.5, "p95": 202.5, "noise": 0.0}
    },
@@ -392,9 +528,18 @@
     "mirror": {"round": 1, "median": 1.169, "p95": 1.169, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.447, "p95": 4.668, "noise": 0.0122}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 1745.82, "p95": 1839.56, "noise": 0.0285},
+    "memory": {"round": 1, "median": 71.0, "p95": 71.3, "noise": 0.0},
+    "time": {"round": 1, "median": 7.8125, "p95": 15.0, "noise": 0.0}
    }
   },
   "everything-window": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 489.7, "p95": 489.7, "noise": 0.0},
+    "time": {"round": 1, "median": 76.7912, "p95": 75.4131, "noise": 0.0299}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 478.7, "p95": 478.8, "noise": 0.001},
     "time": {"round": 1, "median": 66.2683, "p95": 73.2046, "noise": 0.0148}
@@ -416,9 +561,18 @@
     "mirror": {"round": 1, "median": 5.325, "p95": 5.325, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 3.93, "p95": 7.188, "noise": 0.1238}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 35670.99, "p95": 43438.73, "noise": 0.0322},
+    "memory": {"round": 1, "median": 345.9, "p95": 346.0, "noise": 0.0013},
+    "time": {"round": 1, "median": 151.7578, "p95": 156.0, "noise": 0.1308}
    }
   },
   "gift-grid-live": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 226.0, "p95": 226.9, "noise": 0.004},
+    "time": {"round": 1, "median": 41.1767, "p95": 3.5365, "noise": 0.3459}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 225.3, "p95": 225.5, "noise": 0.002},
     "time": {"round": 1, "median": 32.9559, "p95": 2.076, "noise": 0.0088}
@@ -426,7 +580,7 @@
    "macos-ca": {
     "commits": {"round": 1, "median": 4, "p95": 4, "noise": 0},
     "energy": {"round": 1, "median": 1.68, "p95": 1.699, "noise": 0.0189},
-    "instructions": {"round": 1, "median": 7.384, "p95": 7.405, "noise": 0.0005},
+    "instructions": {"round": 2, "median": 7.0275, "p95": 7.041, "noise": 0.0009, "won": [{"round": 1, "pr": "TelegramMessenger/Loom#574", "by": "fondton", "points": 50, "commit": "83381abd4f", "previous": [7.384, 7.405, 0.0005]}]},
     "memory": {"round": 1, "median": 81.721, "p95": 85.69, "noise": 0.1294},
     "time": {"round": 1, "median": 0.739, "p95": 1.589, "noise": 0.0954}
    },
@@ -440,9 +594,18 @@
     "mirror": {"round": 1, "median": 4.207, "p95": 4.207, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 3.678, "p95": 5.856, "noise": 0.0498}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 12879.31, "p95": 16619.95, "noise": 0.0042},
+    "memory": {"round": 1, "median": 88.0, "p95": 88.8, "noise": 0.0362},
+    "time": {"round": 1, "median": 58.0078, "p95": 0, "noise": 0.3576}
    }
   },
   "media-grid-fling": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 346.7, "p95": 346.7, "noise": 0.0},
+    "time": {"round": 1, "median": 89.2095, "p95": 92.7145, "noise": 0.0463}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 339.0, "p95": 339.0, "noise": 0.0},
     "time": {"round": 1, "median": 50.9731, "p95": 47.3249, "noise": 0.0199}
@@ -465,34 +628,52 @@
     "mirror": {"round": 1, "median": 4.709, "p95": 4.709, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 2.105, "p95": 4.274, "noise": 0.0285}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 39654.35, "p95": 48918.81, "noise": 0.0015},
+    "memory": {"round": 1, "median": 215.8, "p95": 216.5, "noise": 0.0042},
+    "time": {"round": 1, "median": 166.862, "p95": 172.0, "noise": 0.0213}
    }
   },
   "media-grid-zoom": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 210.2, "p95": 210.6, "noise": 0.0},
+    "time": {"round": 1, "median": 42.89, "p95": 7.6272, "noise": 0.1548}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 202.3, "p95": 202.4, "noise": 0.0},
     "time": {"round": 1, "median": 23.912, "p95": 4.4892, "noise": 0.0248}
    },
    "macos-ca": {
     "commits": {"round": 1, "median": 30, "p95": 30, "noise": 0},
-    "energy": {"round": 1, "median": 25.328, "p95": 25.466, "noise": 0.0159},
-    "instructions": {"round": 1, "median": 97.786, "p95": 97.803, "noise": 0.0006},
-    "memory": {"round": 1, "median": 198.736, "p95": 205.314, "noise": 0.0701},
+    "energy": {"round": 2, "median": 18.092, "p95": 18.544, "noise": 0.1357, "won": [{"round": 1, "pr": "TelegramMessenger/Loom#1166", "by": "null00x", "points": 75, "commit": "8d1e282c6f", "previous": [25.328, 25.466, 0.0159]}]},
+    "instructions": {"round": 2, "median": 76.6175, "p95": 80.165, "noise": 0.0239, "won": [{"round": 1, "pr": "TelegramMessenger/Loom#1166", "by": "null00x", "points": 75, "commit": "8d1e282c6f", "previous": [97.786, 97.803, 0.0006]}]},
+    "memory": {"round": 2, "median": 178.328, "p95": 183.639, "noise": 0.0169, "won": [{"round": 1, "pr": "TelegramMessenger/Loom#1166", "by": "null00x", "points": 50, "commit": "8d1e282c6f", "previous": [198.736, 205.314, 0.0701]}]},
     "time": {"round": 1, "median": 0.558, "p95": 1.778, "noise": 0.0442}
    },
    "macos-gpui": {
     "dropped": {"round": 1, "median": 5, "p95": 5, "noise": 0},
-    "energy": {"round": 1, "median": 29.79, "p95": 31.242, "noise": 0.0624},
+    "energy": {"round": 2, "median": 21.909, "p95": 23.329, "noise": 0.1546, "won": [{"round": 1, "pr": "TelegramMessenger/Loom#1166", "by": "null00x", "points": 75, "commit": "8d1e282c6f", "previous": [29.79, 31.242, 0.0624]}]},
     "footprint": {"round": 1, "median": 4.16, "p95": 4.16, "noise": 0},
     "gpu": {"round": 1, "median": 0.415, "p95": 0.42, "noise": 0.034},
     "idle": {"round": 1, "median": 0.017, "p95": 0.017, "noise": 0},
-    "instructions": {"round": 1, "median": 110.733, "p95": 111.053, "noise": 0.0102},
+    "instructions": {"round": 2, "median": 78.91, "p95": 80.429, "noise": 0.0208, "won": [{"round": 1, "pr": "TelegramMessenger/Loom#1166", "by": "null00x", "points": 75, "commit": "8d1e282c6f", "previous": [110.733, 111.053, 0.0102]}]},
     "memory": {"round": 1, "median": 826.362, "p95": 852.127, "noise": 0.1099},
     "mirror": {"round": 1, "median": 3.952, "p95": 3.952, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.266, "p95": 3.476, "noise": 0.0362}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 32130.9, "p95": 33908.51, "noise": 0.2518},
+    "memory": {"round": 1, "median": 82.0, "p95": 82.5, "noise": 0.0278},
+    "time": {"round": 1, "median": 134.8958, "p95": 32.0, "noise": 0.4657}
    }
   },
   "media-viewer-morph": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 220.2, "p95": 220.4, "noise": 0.0021},
+    "time": {"round": 1, "median": 50.3339, "p95": 4.3038, "noise": 0.016}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 210.4, "p95": 210.5, "noise": 0.0022},
     "time": {"round": 1, "median": 22.8566, "p95": 2.081, "noise": 0.0106}
@@ -515,9 +696,18 @@
     "mirror": {"round": 1, "median": 5.565, "p95": 5.565, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.264, "p95": 4.926, "noise": 0.1423}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 18485.84, "p95": 19382.14, "noise": 0.2207},
+    "memory": {"round": 1, "median": 92.1, "p95": 92.2, "noise": 0.0049},
+    "time": {"round": 1, "median": 77.8646, "p95": 15.0, "noise": 0.0761}
    }
   },
   "modal-over-list": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 244.6, "p95": 244.8, "noise": 0.0037},
+    "time": {"round": 1, "median": 26.6538, "p95": 11.6533, "noise": 0.0357}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 237.6, "p95": 237.6, "noise": 0.0},
     "time": {"round": 1, "median": 23.7333, "p95": 12.8472, "noise": 0.0259}
@@ -535,14 +725,23 @@
     "footprint": {"round": 1, "median": 6.49, "p95": 6.49, "noise": 0},
     "gpu": {"round": 1, "median": 0.088, "p95": 0.546, "noise": 0.1603},
     "idle": {"round": 1, "median": 0, "p95": 0, "noise": 0},
-    "instructions": {"round": 1, "median": 16.989, "p95": 17.127, "noise": 0.0033},
+    "instructions": {"round": 2, "median": 15.659, "p95": 15.688, "noise": 0.0022, "won": [{"round": 1, "pr": "TelegramMessenger/Loom#572", "by": "TysikGG", "points": 50, "commit": "dd2170df1e", "previous": [16.989, 17.127, 0.0033]}]},
     "memory": {"round": 1, "median": 536.049, "p95": 560.612, "noise": 0.1616},
     "mirror": {"round": 1, "median": 1.61, "p95": 1.61, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.158, "p95": 2.146, "noise": 0.1066}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 6502.83, "p95": 7105.68, "noise": 0.3612},
+    "memory": {"round": 1, "median": 105.6, "p95": 106.1, "noise": 0.0086},
+    "time": {"round": 1, "median": 26.6927, "p95": 31.0, "noise": 0.1443}
    }
   },
   "nested-cards": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 327.0, "p95": 327.1, "noise": 0.0014},
+    "time": {"round": 1, "median": 33.5311, "p95": 22.6913, "noise": 0.0226}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 321.2, "p95": 321.4, "noise": 0.0028},
     "time": {"round": 1, "median": 35.1625, "p95": 31.7204, "noise": 0.0617}
@@ -565,9 +764,18 @@
     "mirror": {"round": 1, "median": 1.341, "p95": 1.341, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.327, "p95": 3.703, "noise": 0.0053}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 12507.79, "p95": 12530.55, "noise": 0.0083},
+    "memory": {"round": 1, "median": 182.5, "p95": 182.7, "noise": 0.005},
+    "time": {"round": 1, "median": 52.5391, "p95": 79.0, "noise": 0.0282}
    }
   },
   "player-morph-glass": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 224.5, "p95": 224.7, "noise": 0.0041},
+    "time": {"round": 1, "median": 30.4404, "p95": 9.1633, "noise": 0.0353}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 218.0, "p95": 218.1, "noise": 0.0021},
     "time": {"round": 1, "median": 16.8411, "p95": 5.5007, "noise": 0.0592}
@@ -585,14 +793,23 @@
     "footprint": {"round": 1, "median": 7.05, "p95": 7.05, "noise": 0},
     "gpu": {"round": 1, "median": 1.001, "p95": 1.071, "noise": 0.1303},
     "idle": {"round": 1, "median": 0.033, "p95": 0.033, "noise": 0},
-    "instructions": {"round": 1, "median": 13.104, "p95": 13.183, "noise": 0.0027},
+    "instructions": {"round": 2, "median": 12.273, "p95": 12.284, "noise": 0.0014, "won": [{"round": 1, "pr": "TelegramMessenger/Loom#572", "by": "TysikGG", "points": 50, "commit": "dd2170df1e", "previous": [13.104, 13.183, 0.0027]}]},
     "memory": {"round": 1, "median": 546.814, "p95": 563.549, "noise": 0.0646},
     "mirror": {"round": 1, "median": 2.629, "p95": 2.629, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.618, "p95": 3.72, "noise": 0.0392}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 5220.32, "p95": 5353.99, "noise": 0.1165},
+    "memory": {"round": 1, "median": 85.3, "p95": 85.4, "noise": 0.0053},
+    "time": {"round": 1, "median": 20.8333, "p95": 16.0, "noise": 0.0711}
    }
   },
   "profile-parallax": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 198.8, "p95": 199.0, "noise": 0.0023},
+    "time": {"round": 1, "median": 29.5062, "p95": 6.8269, "noise": 0.0351}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 187.3, "p95": 187.5, "noise": 0.0049},
     "time": {"round": 1, "median": 18.1063, "p95": 4.0117, "noise": 0.01}
@@ -615,9 +832,18 @@
     "mirror": {"round": 1, "median": 0.573, "p95": 0.573, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 0.632, "p95": 0.872, "noise": 0.0112}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 5929.3, "p95": 6087.24, "noise": 0.1212},
+    "memory": {"round": 1, "median": 65.6, "p95": 65.8, "noise": 0.0139},
+    "time": {"round": 1, "median": 24.4792, "p95": 16.0, "noise": 0.0484}
    }
   },
   "push-while-streaming": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 312.1, "p95": 312.2, "noise": 0.0},
+    "time": {"round": 1, "median": 38.9382, "p95": 44.21, "noise": 0.0}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 305.2, "p95": 305.5, "noise": 0.0015},
     "time": {"round": 1, "median": 32.9231, "p95": 46.243, "noise": 0.07}
@@ -640,9 +866,18 @@
     "mirror": {"round": 1, "median": 1.336, "p95": 1.336, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.622, "p95": 4.547, "noise": 0.113}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 11261.38, "p95": 11271.36, "noise": 0.004},
+    "memory": {"round": 1, "median": 173.7, "p95": 174.2, "noise": 0.0131},
+    "time": {"round": 1, "median": 46.1589, "p95": 47.0, "noise": 0.1091}
    }
   },
   "search-results-fling": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 238.5, "p95": 238.5, "noise": 0.0},
+    "time": {"round": 1, "median": 27.9996, "p95": 11.4626, "noise": 0.0026}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 232.1, "p95": 232.2, "noise": 0.0},
     "time": {"round": 1, "median": 15.1896, "p95": 7.1358, "noise": 0.0096}
@@ -664,9 +899,18 @@
     "mirror": {"round": 1, "median": 1.385, "p95": 1.385, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 0.862, "p95": 2.349, "noise": 0.0204}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 4179.52, "p95": 4936.92, "noise": 0.3021},
+    "memory": {"round": 1, "median": 93.6, "p95": 93.8, "noise": 0.0},
+    "time": {"round": 1, "median": 18.0339, "p95": 16.0, "noise": 0.2958}
    }
   },
   "search-typing": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 387.0, "p95": 387.3, "noise": 0.0},
+    "time": {"round": 1, "median": 69.7378, "p95": 539.4431, "noise": 0.0042}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 380.5, "p95": 380.9, "noise": 0.0036},
     "time": {"round": 1, "median": 65.6544, "p95": 550.0304, "noise": 0.028}
@@ -689,9 +933,18 @@
     "mirror": {"round": 1, "median": 1.344, "p95": 1.344, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 2.371, "p95": 12.563, "noise": 0.0119}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 21155.5, "p95": 32260.32, "noise": 0.1394},
+    "memory": {"round": 1, "median": 266.6, "p95": 267.8, "noise": 0.0137},
+    "time": {"round": 1, "median": 87.0443, "p95": 750, "noise": 0.0681}
    }
   },
   "sidebar-drag-reflow": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 278.1, "p95": 278.1, "noise": 0.0},
+    "time": {"round": 1, "median": 34.7957, "p95": 9.2424, "noise": 0.0161}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 270.6, "p95": 270.9, "noise": 0.0017},
     "time": {"round": 1, "median": 22.7179, "p95": 7.0646, "noise": 0.0753}
@@ -714,9 +967,18 @@
     "mirror": {"round": 1, "median": 1.131, "p95": 1.131, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 3.534, "p95": 5.464, "noise": 0.0738}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 9174.31, "p95": 9483.78, "noise": 0.1535},
+    "memory": {"round": 1, "median": 141.8, "p95": 142.4, "noise": 0.0032},
+    "time": {"round": 1, "median": 38.9323, "p95": 16.0, "noise": 0.0304}
    }
   },
   "sticker-grid-fling": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 197.4, "p95": 197.5, "noise": 0.0023},
+    "time": {"round": 1, "median": 21.6254, "p95": 8.0477, "noise": 0.0391}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 186.4, "p95": 186.9, "noise": 0.0},
     "time": {"round": 1, "median": 14.2853, "p95": 4.8171, "noise": 0.0399}
@@ -738,9 +1000,17 @@
     "mirror": {"round": 1, "median": 2.574, "p95": 2.574, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 2.109, "p95": 3.643, "noise": 0.0384}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 3196.19, "p95": 3474.48, "noise": 0.3963},
+    "memory": {"round": 1, "median": 62.1, "p95": 62.3, "noise": 0.0073}
    }
   },
   "stories-collapse": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 226.5, "p95": 226.7, "noise": 0.0},
+    "time": {"round": 1, "median": 24.474, "p95": 9.6851, "noise": 0.0257}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 219.9, "p95": 219.9, "noise": 0.0},
     "time": {"round": 1, "median": 14.1633, "p95": 5.7077, "noise": 0.0182}
@@ -759,13 +1029,22 @@
     "gpu": {"round": 1, "median": 2.418, "p95": 2.495, "noise": 0.0233},
     "idle": {"round": 1, "median": 0.6, "p95": 0.6, "noise": 0},
     "instructions": {"round": 1, "median": 31.811, "p95": 31.94, "noise": 0.0004},
-    "memory": {"round": 1, "median": 566.455, "p95": 581.252, "noise": 0.0921},
+    "memory": {"round": 2, "median": 536.517, "p95": 552.779, "noise": 0.039, "won": [{"round": 1, "pr": "TelegramMessenger/Loom#1595", "by": "Alkury", "points": 50, "commit": "4654524e00", "previous": [566.455, 581.252, 0.0921]}]},
     "mirror": {"round": 1, "median": 1.367, "p95": 1.367, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 0.921, "p95": 1.27, "noise": 0.0191}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 6761.63, "p95": 7261.24, "noise": 0.1681},
+    "memory": {"round": 1, "median": 88.6, "p95": 88.7, "noise": 0.0051},
+    "time": {"round": 1, "median": 28.776, "p95": 31.0, "noise": 0.2677}
    }
   },
   "theme-switch": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 266.1, "p95": 266.3, "noise": 0.0},
+    "time": {"round": 1, "median": 32.8016, "p95": 9.0545, "noise": 0.0703}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 260.1, "p95": 260.4, "noise": 0.0052},
     "time": {"round": 1, "median": 21.4211, "p95": 7.1008, "noise": 0.0822}
@@ -788,19 +1067,26 @@
     "mirror": {"round": 1, "median": 2.003, "p95": 2.003, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.261, "p95": 2.254, "noise": 0.0979}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 11339.98, "p95": 12098.02, "noise": 0.0205},
+    "memory": {"round": 1, "median": 133.6, "p95": 133.8, "noise": 0.0034},
+    "time": {"round": 1, "median": 47.3958, "p95": 32.0, "noise": 0.3001}
    }
   },
   "voice-playback": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 245.7, "p95": 246.0, "noise": 0.0019},
+    "time": {"round": 1, "median": 37.7091, "p95": 8.6709, "noise": 0.0213}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 242.5, "p95": 242.6, "noise": 0.0019},
     "time": {"round": 1, "median": 21.223, "p95": 6.4178, "noise": 0.0078}
    },
    "macos-ca": {
     "commits": {"round": 1, "median": 3, "p95": 3, "noise": 0},
-    "energy": {"round": 1, "median": 0.795, "p95": 0.928, "noise": 0.5898},
     "instructions": {"round": 1, "median": 3.456, "p95": 3.469, "noise": 0.0031},
-    "memory": {"round": 1, "median": 80.549, "p95": 90.018, "noise": 0.2824},
-    "time": {"round": 1, "median": 0.6, "p95": 2.207, "noise": 0.5582}
+    "memory": {"round": 1, "median": 80.549, "p95": 90.018, "noise": 0.2824}
    },
    "macos-gpui": {
     "dropped": {"round": 1, "median": 0, "p95": 0, "noise": 0},
@@ -813,9 +1099,17 @@
     "mirror": {"round": 1, "median": 0.703, "p95": 0.703, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 1.037, "p95": 2.185, "noise": 0.0102}
+   },
+   "windows": {
+    "memory": {"round": 1, "median": 109.6, "p95": 110.0, "noise": 0.0042},
+    "time": {"round": 1, "median": 64.974, "p95": 31.0, "noise": 0.1551}
    }
   },
   "window-resize": {
+   "linux-wayland": {
+    "memory": {"round": 1, "median": 402.6, "p95": 402.6, "noise": 0.0},
+    "time": {"round": 1, "median": 57.456, "p95": 191.3888, "noise": 0.0005}
+   },
    "linux-x11": {
     "memory": {"round": 1, "median": 396.0, "p95": 396.5, "noise": 0.0023},
     "time": {"round": 1, "median": 51.9804, "p95": 201.3885, "noise": 0.0315}
@@ -837,6 +1131,11 @@
     "mirror": {"round": 1, "median": 1.269, "p95": 1.269, "noise": 0},
     "submissions": {"round": 1, "median": 1, "p95": 1, "noise": 0},
     "time": {"round": 1, "median": 2.237, "p95": 4.967, "noise": 0.0189}
+   },
+   "windows": {
+    "cycles": {"round": 1, "median": 20416.49, "p95": 21166.72, "noise": 0.1673},
+    "memory": {"round": 1, "median": 265.8, "p95": 266, "noise": 0.0034},
+    "time": {"round": 1, "median": 86.6536, "p95": 328.0, "noise": 0.0137}
    }
   }
  }

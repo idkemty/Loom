@@ -176,6 +176,37 @@ public enum ChartRange {
     }
 }
 
+public struct ChartRangeSelection {
+    private var external = 0.0...1.0
+    private var interaction: ClosedRange<Double>?
+    private var savedOverview: ClosedRange<Double>?
+    private var wasZoomed = false
+
+    public init() {}
+
+    public var range: ClosedRange<Double> { interaction ?? external }
+
+    public mutating func configure(_ range: ClosedRange<Double>, zoomed: Bool, changedData: Bool) {
+        if zoomed != wasZoomed {
+            if zoomed {
+                savedOverview = interaction
+                interaction = nil
+            } else {
+                interaction = savedOverview
+                savedOverview = nil
+            }
+        } else if changedData || range != external {
+            interaction = nil
+        }
+        wasZoomed = zoomed
+        external = range
+    }
+
+    public mutating func select(_ range: ClosedRange<Double>) {
+        interaction = range
+    }
+}
+
 public enum ChartVisibility {
     public static func parse(_ v: Value, series: [ChartSeries]) -> [Bool] {
         guard !series.isEmpty else { return [] }

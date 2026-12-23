@@ -1,5 +1,8 @@
 import Foundation
 import LoomCore
+#if os(Windows)
+import WinSDK
+#endif
 
 struct Ink: Hashable {
     var r, g, b, a: Double
@@ -30,38 +33,35 @@ struct Ink: Hashable {
     func mixed(_ o: Ink, _ t: Double) -> Ink { Ink(r + (o.r - r) * t, g + (o.g - g) * t, b + (o.b - b) * t, a + (o.a - a) * t) }
 
     var hsb: (h: Double, s: Double, b: Double) {
-        let high = max(r, g, b), low = min(r, g, b), delta = high - low
-        guard delta > 0 else { return (0, 0, high) }
-        let hue = high == r ? (g - b) / delta : high == g ? (b - r) / delta + 2 : (r - g) / delta + 4
-        return ((hue / 6 + 1).truncatingRemainder(dividingBy: 1), delta / high, high)
+        let c = LoomHSBColor(red: r, green: g, blue: b)
+        return (c.hue, c.saturation, c.brightness)
     }
 
     init(h: Double, s: Double, v: Double, a: Double) {
-        let turn = (h - h.rounded(.down)) * 6
-        let f = turn - turn.rounded(.down)
-        let p = v * (1 - s), q = v * (1 - s * f), t = v * (1 - s * (1 - f))
-        switch Int(turn) % 6 {
-        case 0: self.init(v, t, p, a)
-        case 1: self.init(q, v, p, a)
-        case 2: self.init(p, v, t, a)
-        case 3: self.init(p, q, v, a)
-        case 4: self.init(t, p, v, a)
-        default: self.init(v, p, q, a)
-        }
+        let c = LoomHSBColor(hue: h, saturation: s, brightness: v).rgb
+        self.init(c.red, c.green, c.blue, a)
     }
+
+    private init(_ c: [Double]) { self.init(c[0], c[1], c[2], c[3]) }
+    private var components: [Double] { [r, g, b, a] }
 
     func shaded(_ k: Double) -> Ink {
-        let c = hsb
-        return Ink(h: c.h, s: c.s, v: min(1, c.b * k), a: a)
+        let value = max(r, g, b)
+        guard value > 0 else { return self }
+        let ratio = min(1, value * k) / value
+        return Ink(r * ratio, g * ratio, b * ratio, a)
     }
 
-    func mixedHSB(_ o: Ink, _ t: Double) -> Ink {
-        let x = hsb, y = o.hsb
-        var hue = y.h - x.h
-        if hue > 0.5 { hue -= 1 }
-        if hue < -0.5 { hue += 1 }
-        return Ink(h: x.h + hue * t + 1, s: x.s + (y.s - x.s) * t, v: x.b + (y.b - x.b) * t, a: a + (o.a - a) * t)
+    func mixedPremultiplied(_ o: Ink, _ t: Double) -> Ink {
+        let alpha = a + (o.a - a) * t
+        guard alpha > 0 else { return .clear }
+        let nr = (r * a + (o.r * o.a - r * a) * t) / alpha
+        let ng = (g * a + (o.g * o.a - g * a) * t) / alpha
+        let nb = (b * a + (o.b * o.a - b * a) * t) / alpha
+        return Ink(nr, ng, nb, alpha)
     }
+    func blended(_ o: Ink, _ t: Double) -> Ink { Ink(ColorRef.blendedComponents(components, o.components, t)) }
+    func blendedHSB(_ o: Ink, _ t: Double) -> Ink { Ink(ColorRef.blendedHSBComponents(components, o.components, t)) }
 }
 
 struct Face: Hashable {
@@ -69,6 +69,13 @@ struct Face: Hashable {
     var size: Double
     var weight: Double
     var tabular = false
+    var features: UInt16 = 0
+
+    var flags: UInt32 { UInt32(features) << 16 | (tabular ? 8 : 0) }
+}
+
+enum SystemTheme {
+    static var isDark = false
 }
 
 struct Palette {
@@ -106,7 +113,7 @@ struct Palette {
     }
 
     private(set) var colors: [String: Ink]
-    private(set) var fonts: [String: (size: Double, weight: String)]
+    private(set) var fonts = LoomThemeFonts.styles
     let isDark: Bool
 
     private static let base: [String: (UInt32, UInt32)] = [
@@ -120,11 +127,11 @@ struct Palette {
     ]
 
     private static let derived: [(String, String)] = [
-        ("chatName", "text"), ("chatListHover", "highlight"), ("sidebar", "background"), ("sidebarSelected", "clear"), ("sidebarIcon", "text"), ("sidebarText", "text"),
+        ("link", "accent"), ("chatName", "text"), ("chatListHover", "highlight"), ("sidebar", "background"), ("sidebarSelected", "clear"), ("sidebarIcon", "text"), ("sidebarText", "text"),
         ("sidebarIconSelected", "accent"), ("sidebarTextSelected", "accent"), ("sidebarBadge", "accent"), ("sidebarBadgeMuted", "grayIcon"),
         ("searchField", "surface"), ("searchFieldFocused", "surface"), ("searchFieldBorder", "separator"), ("onlineDot", "accent"), ("accentIcon", "accent"), ("delivery", "accentIcon"), ("draftLabel", "red"),
         ("chatListService", "secondary"), ("chatListPreview", "secondary"), ("chatListDate", "secondary"), ("chatListArchiveName", "text"), ("sectionBar", "surface"), ("sectionBarText", "secondary"),
-        ("accentFill", "accent"), ("panelBackground", "card"), ("boxTitle", "text"), ("rowText", "text"), ("controlOff", "grayIcon"), ("toggleOff", "track"),
+        ("accentFill", "accent"), ("panelBackground", "card"), ("boxTitle", "text"), ("rowText", "text"), ("controlOff", "grayIcon"), ("toggleOff", "track"), ("disabledTrack", "track"),
         ("buttonHover", "highlight"), ("buttonRipple", "highlight"), ("dangerHover", "highlight"), ("divider", "background"), ("shadowLine", "separator"),
         ("tooltip", "background"), ("tooltipText", "text"), ("tooltipBorder", "separator"), ("toast", "background"), ("toastText", "text"),
         ("filledButton", "accent"), ("accentHighlight", "accent"), ("filledButtonHover", "accentHighlight"), ("filledButtonText", "accentText"),
@@ -139,46 +146,30 @@ struct Palette {
         colors = Self.base.mapValues { Ink(rgb: dark ? $0.1 : $0.0) }
         colors["clear"] = .clear
         colors["overlay"] = Ink(rgb: 0, dark ? 0.6 : 0.4)
-        fonts = ["largeTitle": (26, "bold"), "title": (20, "semibold"), "title2": (17, "semibold"), "headline": (15, "semibold"), "body": (13, "regular"),
-                 "callout": (12, "regular"), "subheadline": (12, "regular"), "caption": (11, "regular"), "footnote": (10, "regular")]
         for (key, text) in entry?.colors ?? [:] {
             guard text.hasPrefix("#"), let value = UInt32(text.dropFirst(), radix: 16) else { throw Failure("bad color \(text) for \(key)") }
             colors[key] = text.count > 7 ? Ink(rgba: value) : Ink(rgb: value)
         }
-        for (key, font) in entry?.fonts ?? [:] { fonts[key] = (font.size, font.weight) }
+        for (key, font) in entry?.fonts ?? [:] { fonts[key] = (CGFloat(font.size), font.weight) }
         for (key, source) in Self.derived where colors[key] == nil { colors[key] = colors[source] }
     }
 
-    mutating func apply(tokens: Value?) {
-        guard case let .record(tokens)? = tokens else { return }
-        for (name, value) in tokens {
-            if let ref = value.asString.flatMap({ ColorRef(string: $0) }), let ink = resolve(ref) { colors[name] = ink }
+    mutating func apply(tokens layers: [Value?]) {
+        let base = self
+        for (name, ref) in ColorRef.tokenOverrides(in: layers) {
+            if let ink = base.resolve(ref) { colors[name] = ink }
         }
     }
 
     func ink(_ ref: ColorRef?, _ fallback: String) -> Ink { ref.flatMap(resolve) ?? colors[fallback] ?? Ink(0, 0, 0) }
     func ink(_ ref: ColorRef?) -> Ink? { ref.flatMap(resolve) }
 
-    private func resolve(_ ref: ColorRef) -> Ink? {
-        switch ref {
-        case let .token(name):
-            if let known = colors[name] { return known }
-            if name.hasSuffix(".darker") { return colors[String(name.dropLast(7))]?.shaded(0.85) }
-            if name.hasSuffix(".lighter") { return colors[String(name.dropLast(8))]?.shaded(1.15) }
-            Log.missing("color", name)
-            return nil
-        case let .rgba(v): return Ink(rgba: v)
-        case let .themed(light, dark): return resolve(isDark ? dark : light)
-        case let .alpha(base, k): return resolve(base)?.faded(k)
-        case let .fixed(base, k): return resolve(base)?.opaque(k)
-        case let .shade(base, k): return resolve(base)?.shaded(k)
-        case let .mix(a, b, t), let .mixColors(a, b, t):
-            guard let x = resolve(a), let y = resolve(b) else { return nil }
-            return x.mixed(y, t)
-        case let .mixHSB(a, b, t):
-            guard let x = resolve(a), let y = resolve(b) else { return nil }
-            return x.mixedHSB(y, t)
-        }
+    var identity: Int {
+        var hasher = Hasher()
+        hasher.combine(isDark)
+        hasher.combine(colors)
+        hasher.combine(fonts.mapValues { "\($0.0) \($0.1)" })
+        return hasher.finalize()
     }
 
     static let system = ".SystemUIFont"
@@ -190,8 +181,8 @@ struct Palette {
     #endif
 
     #if os(macOS)
-    static let monospaced = "Menlo"
-    static let serif = "Times New Roman"
+    static let monospaced = ".AppleSystemUIFontMonospaced"
+    static let serif = ".AppleSystemUIFontSerif"
     static let rounded = ".AppleSystemUIFontRounded"
     #elseif os(Windows)
     static let monospaced = "Consolas"
@@ -218,9 +209,10 @@ struct Palette {
     }
 
     func face(_ spec: FontSpec) -> Face {
-        let base = fonts[spec.style ?? "body"] ?? fonts["body"] ?? (13, "regular")
-        var face = Face(family: Self.system, size: max(1, min(200, spec.size.map { Double($0) } ?? base.size)), weight: Self.weight(spec.weight ?? base.weight))
-        face.tabular = spec.digits == true || spec.features?.contains("tnum") == true
+        let style = LoomThemeFonts.style(for: spec, in: fonts)
+        var face = Face(family: Self.system, size: Double(style.size), weight: Self.weight(style.weight))
+        face.tabular = spec.digits == true
+        face.features = spec.featureSet
         if spec.monospaced == true || spec.designName == "monospaced" {
             face.family = Self.monospaced
         } else if spec.designName == "serif" {
@@ -232,16 +224,37 @@ struct Palette {
     }
 }
 
+extension Palette: LoomColorLookup {
+    func named(_ token: String) -> Ink? { colors[token] }
+    func literal(_ rgba: UInt32) -> Ink { Ink(rgba: rgba) }
+    func faded(_ color: Ink, by opacity: Double) -> Ink { color.faded(opacity) }
+    func opaque(_ color: Ink, alpha: Double) -> Ink { color.opaque(alpha) }
+    func shaded(_ color: Ink, by factor: Double) -> Ink? { color.shaded(factor) }
+    func mixed(_ from: Ink, _ to: Ink, at fraction: Double) -> Ink? { from.mixedPremultiplied(to, fraction) }
+    func blended(_ from: Ink, _ to: Ink, at fraction: Double) -> Ink? { from.blended(to, fraction) }
+    func blendedHSB(_ from: Ink, _ to: Ink, at fraction: Double) -> Ink? { from.blendedHSB(to, fraction) }
+    func missing(_ token: String) { Log.missing("color", token) }
+}
+
 enum Log {
     static var verbose = false
+    static var record: ((String) -> Void)?
     private static var seen = Set<String>()
 
-    static func missing(_ kind: String, _ name: String) { note("missing \(kind): \(name)") }
+    static func missing(_ kind: String, _ name: String) {
+        if verbose { note("missing \(kind): \(name)") }
+    }
 
     static func note(_ text: String) {
         guard verbose, seen.insert(text).inserted else { return }
         warn(text)
     }
 
-    static func warn(_ text: String) { FileHandle.standardError.write(Data(("LoomDesktop: " + text + "\n").utf8)) }
+    static func warn(_ text: String) {
+        record?(text)
+        #if os(Windows)
+        guard let handle = GetStdHandle(STD_ERROR_HANDLE), handle != INVALID_HANDLE_VALUE else { return }
+        #endif
+        try? FileHandle.standardError.write(contentsOf: Data(("LoomDesktop: " + text + "\n").utf8))
+    }
 }

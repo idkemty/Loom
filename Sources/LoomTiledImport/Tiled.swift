@@ -11,32 +11,56 @@ public enum LoomTiled {
     static let maxTileEntries = 1 << 16
     static let maxShapePoints = 256
     static let maxShapeVertices = 8
+    static let maxTileShapes = 8
     static let maxPixelSize = 4096
     static let maxImageSize = 1 << 16
     static let maxCoordinate = 1e7
 
     public static func parse(_ data: Data) throws -> LoomTilemap {
+        try parse(data, resources: nil)
+    }
+
+    public static func parse(_ data: Data, mapPath: String, externalTilesets: [String: Data]) throws -> LoomTilemap {
+        try parse(data, resources: TiledResources(mapPath: mapPath, tilesets: externalTilesets))
+    }
+
+    public static func parse(_ text: String, mapPath: String, externalTilesets: [String: Data]) throws -> LoomTilemap {
+        try parse(mapData(text), mapPath: mapPath, externalTilesets: externalTilesets)
+    }
+
+    private static func parse(_ data: Data, resources: TiledResources?) throws -> LoomTilemap {
         guard data.count <= maxBytes else { throw LoomTilemapError("map is \(data.count) bytes, limit \(maxBytes)") }
+        let map = try jsonObject(data, name: "map")
+        var parser = LoomTiledParser(resources: resources, remainingBytes: maxBytes - data.count)
+        return try parser.parseMap(map)
+    }
+
+    static func jsonObject(_ data: Data, name: String) throws -> [String: Any] {
         let root: Any
         do {
             root = try JSONSerialization.jsonObject(with: data, options: [])
         } catch {
-            throw LoomTilemapError("map is not valid JSON")
+            throw LoomTilemapError("\(name) is not valid JSON")
         }
-        guard let map = root as? [String: Any] else { throw LoomTilemapError("map root must be an object") }
-        var parser = LoomTiledParser()
-        return try parser.parseMap(map)
+        guard let object = root as? [String: Any] else { throw LoomTilemapError("\(name) root must be an object") }
+        return object
     }
 
     public static func parse(_ text: String) throws -> LoomTilemap {
+        try parse(mapData(text))
+    }
+
+    private static func mapData(_ text: String) throws -> Data {
         guard text.utf8.count <= maxBytes else { throw LoomTilemapError("map is \(text.utf8.count) bytes, limit \(maxBytes)") }
-        return try parse(Data(text.utf8))
+        return Data(text.utf8)
     }
 }
 
 struct LoomTiledParser {
     typealias Object = [String: Any]
 
+    let resources: TiledResources?
+    var remainingBytes: Int
     var width = 0
     var height = 0
     var tileWidth = 0
@@ -68,8 +92,8 @@ struct LoomTiledParser {
 
         let layerEntries = try Self.array(map, "layers") ?? []
         try parseLayers(layerEntries, depth: 1, prefix: "", offset: .zero, visible: true, opacity: 1, parallax: SIMD2(1, 1), inheritedCollides: nil)
-        if !explicitCollides.contains(true) {
-            for index in layers.indices { layers[index].collides = true }
+        if !layers.contains(where: \.collides) {
+            for index in layers.indices where !explicitCollides[index] { layers[index].collides = true }
         }
         return LoomTilemap(width: width, height: height, tileWidth: tileWidth, tileHeight: tileHeight, tilesets: tilesets, layers: layers, objects: objects)
     }
@@ -127,31 +151,60 @@ struct LoomTiledParser {
         }
     }
 
-    func parseTileset(_ object: Object) throws -> LoomTileset {
-        if let source = object["source"] {
+    mutating func parseTileset(_ entry: Object) throws -> LoomTileset {
+        if let source = entry["source"], resources == nil {
             let name = (source as? String).map(Self.lastPathComponent) ?? "?"
             throw LoomTilemapError("external tileset \(name.prefix(LoomTiled.maxString)); embed it in the map")
         }
-        let firstGid = try Self.requiredInt(object, "firstgid", 1...Int(LoomTilemap.gidMask))
-        let width = try Self.int(object, "tilewidth", 1...LoomTiled.maxPixelSize) ?? tileWidth
-        let height = try Self.int(object, "tileheight", 1...LoomTiled.maxPixelSize) ?? tileHeight
-        let margin = try Self.int(object, "margin", 0...LoomTiled.maxPixelSize) ?? 0
-        let spacing = try Self.int(object, "spacing", 0...LoomTiled.maxPixelSize) ?? 0
-        let imageWidth = try Self.int(object, "imagewidth", 0...LoomTiled.maxImageSize) ?? 0
-        let imageHeight = try Self.int(object, "imageheight", 0...LoomTiled.maxImageSize) ?? 0
-        let image = Self.lastPathComponent(try Self.string(object, "image") ?? "")
+        let firstGid = try Self.requiredInt(entry, "firstgid", 1...Int(LoomTilemap.gidMask), strict: resources != nil)
+        guard let resources, entry["source"] != nil else {
+            return try tileset(entry, firstGid: firstGid, path: resources?.mapPath)
+        }
+        guard entry.count == 2, let source = try Self.string(entry, "source") else {
+            throw LoomTilemapError("external tileset reference must contain only firstgid and source")
+        }
+        let path = try TiledResources.resolve(source, relativeTo: resources.mapPath)
+        do {
+            let object = try resources.load(path, remainingBytes: &remainingBytes)
+            return try tileset(object, firstGid: firstGid, path: path)
+        } catch let error as LoomTilemapError {
+            throw LoomTilemapError("external tileset \(path): \(error)")
+        }
+    }
+
+    func tileset(_ object: Object, firstGid: Int, path: String?) throws -> LoomTileset {
+        func field(_ key: String, _ range: ClosedRange<Int>) throws -> Int? {
+            try Self.int(object, key, range, strict: resources != nil)
+        }
+
+        let width = try field("tilewidth", 1...LoomTiled.maxPixelSize) ?? tileWidth
+        let height = try field("tileheight", 1...LoomTiled.maxPixelSize) ?? tileHeight
+        let margin = try field("margin", 0...LoomTiled.maxPixelSize) ?? 0
+        let spacing = try field("spacing", 0...LoomTiled.maxPixelSize) ?? 0
+        let imageWidth = try field("imagewidth", 0...LoomTiled.maxImageSize) ?? 0
+        let imageHeight = try field("imageheight", 0...LoomTiled.maxImageSize) ?? 0
+        let image = try Self.string(object, "image").map { reference in
+            guard let path else { return Self.lastPathComponent(reference) }
+            return try TiledResources.resolve(reference, relativeTo: path)
+        } ?? ""
         let fittedColumns = imageWidth > 0 ? max(0, (imageWidth - 2 * margin + spacing) / (width + spacing)) : 0
         let fittedRows = imageHeight > 0 ? max(0, (imageHeight - 2 * margin + spacing) / (height + spacing)) : 0
-        let columns = try Self.int(object, "columns", 0...LoomTiled.maxImageSize) ?? fittedColumns
-        let tileCount = try Self.int(object, "tilecount", 0...LoomTilemap.maxCells) ?? columns * fittedRows
+        let columns = try field("columns", 0...LoomTiled.maxImageSize) ?? fittedColumns
+        let tileCount = try field("tilecount", 0...LoomTilemap.maxCells) ?? columns * fittedRows
         guard tileCount <= LoomTilemap.maxCells, firstGid + tileCount <= Int(LoomTilemap.gidMask) + 1 else { throw LoomTilemapError("tileset at firstgid \(firstGid) has too many tiles") }
 
         var tiles: [UInt32: LoomTileInfo] = [:]
         let entries = try Self.array(object, "tiles") ?? []
         guard entries.count <= LoomTiled.maxTileEntries else { throw LoomTilemapError("tileset has more than \(LoomTiled.maxTileEntries) tile entries") }
+        var seenIDs: Set<Int> = []
         for entry in entries {
             guard let tile = entry as? Object else { throw LoomTilemapError("tile entry must be an object") }
-            let id = try Self.requiredInt(tile, "id", 0...LoomTilemap.maxCells)
+            let id = try Self.requiredInt(tile, "id", 0...LoomTilemap.maxCells, strict: resources != nil)
+            if resources != nil {
+                guard firstGid + id <= Int(LoomTilemap.gidMask) else { throw LoomTilemapError("tile id \(id) exceeds the gid range") }
+                guard seenIDs.insert(id).inserted else { throw LoomTilemapError("duplicate tile id \(id)") }
+                guard tile["image"] == nil else { throw LoomTilemapError("per-tile images are not supported; use an atlas") }
+            }
             guard tileCount == 0 || id < tileCount else { throw LoomTilemapError("tile id \(id) is outside the tileset (\(tileCount) tiles)") }
             if let info = try Self.tileInfo(tile, tileWidth: width, tileHeight: height) {
                 tiles[UInt32(id)] = info
@@ -184,10 +237,17 @@ struct LoomTiledParser {
             guard let group = group as? Object else { throw LoomTilemapError("tile objectgroup must be an object") }
             let items = try array(group, "objects") ?? []
             guard items.count <= LoomTiled.maxProperties else { throw LoomTilemapError("tile has more than \(LoomTiled.maxProperties) collision objects") }
-            let scale = SIMD2<Float>(1 / Float(tileWidth), 1 / Float(tileHeight))
+            let preserveConcavity = try boolValue(properties["preserveConcavity"], "preserveConcavity") ?? false
+            let scale = SIMD2<Double>(1 / Double(tileWidth), 1 / Double(tileHeight))
+            var splitsShapes = preserveConcavity
             for item in items {
                 guard let object = item as? Object else { throw LoomTilemapError("tile collision object must be an object") }
-                if let shape = try shapeOf(object, scale: scale) { shapes.append(shape) }
+                let pieces = try shapesOf(object, scale: scale, preserveConcavity: preserveConcavity)
+                shapes += pieces
+                splitsShapes = splitsShapes || pieces.count > 1
+                guard !splitsShapes || shapes.count <= LoomTiled.maxTileShapes else {
+                    throw LoomTilemapError("tile collision needs more than \(LoomTiled.maxTileShapes) convex shapes; simplify its objects")
+                }
             }
         }
         if collision == nil && !shapes.isEmpty { collision = .custom }
@@ -195,10 +255,11 @@ struct LoomTiledParser {
         return info == LoomTileInfo() ? nil : info
     }
 
-    static func shapeOf(_ object: Object, scale: SIMD2<Float>) throws -> LoomTilePolygon? {
-        let origin = SIMD2(try float(object, "x") ?? 0, try float(object, "y") ?? 0)
-        var points: [SIMD2<Float>] = []
+    static func shapesOf(_ object: Object, scale: SIMD2<Double>, preserveConcavity: Bool) throws -> [LoomTilePolygon] {
+        let origin = SIMD2(Double(try float(object, "x") ?? 0), Double(try float(object, "y") ?? 0))
+        var points: [SIMD2<Double>] = []
         let isPoint = try bool(object, "point") ?? false
+        let isEllipse = try bool(object, "ellipse") ?? false
         if let polygon = try array(object, "polygon") {
             guard polygon.count <= LoomTiled.maxShapePoints else { throw LoomTilemapError("collision polygon has more than \(LoomTiled.maxShapePoints) points") }
             points.reserveCapacity(polygon.count)
@@ -206,20 +267,39 @@ struct LoomTiledParser {
                 guard let point = entry as? Object else { throw LoomTilemapError("polygon point must be an object") }
                 let x = try float(point, "x") ?? 0
                 let y = try float(point, "y") ?? 0
-                points.append(origin + SIMD2(x, y))
+                points.append(SIMD2(Double(x), Double(y)))
             }
         } else if object["polyline"] != nil || object["text"] != nil || isPoint {
-            return nil
+            return []
         } else {
-            let size = SIMD2(try float(object, "width") ?? 0, try float(object, "height") ?? 0)
-            guard size.x > 0, size.y > 0 else { return nil }
-            points = [origin, SIMD2(origin.x + size.x, origin.y), origin + size, SIMD2(origin.x, origin.y + size.y)]
+            let width = Double(try float(object, "width") ?? 0)
+            let height = Double(try float(object, "height") ?? 0)
+            guard width > 0, height > 0 else { return [] }
+            if isEllipse {
+                let center = SIMD2(width, height) / 2
+                points = (0..<LoomTiled.maxShapeVertices).map { corner in
+                    let angle = 2 * Double.pi * Double(corner) / Double(LoomTiled.maxShapeVertices)
+                    return center + center * SIMD2(cos(angle), sin(angle))
+                }
+            } else {
+                points = [.zero, SIMD2(width, 0), SIMD2(width, height), SIMD2(0, height)]
+            }
         }
-        for index in points.indices {
-            points[index] = simd_clamp(points[index] * scale, SIMD2(repeating: 0), SIMD2(repeating: 1))
+        let rotation = Double(try float(object, "rotation") ?? 0).truncatingRemainder(dividingBy: 360)
+        let angle = rotation * .pi / 180
+        let c = abs(rotation) == 90 || abs(rotation) == 270 ? 0 : cos(angle)
+        let s = abs(rotation) == 180 ? 0 : sin(angle)
+        func transform(_ p: SIMD2<Double>) -> SIMD2<Double> {
+            (origin + SIMD2(c * p.x - s * p.y, s * p.x + c * p.y)) * scale
         }
-        let hull = convexHull(points, maxVertices: LoomTiled.maxShapeVertices)
-        return hull.count >= 3 ? LoomTilePolygon(hull) : nil
+        if preserveConcavity || isEllipse { return try TiledCollision.polygons(points, transform: transform) }
+        var normalized = points.map { SIMD2<Float>(transform($0)) }
+        if normalized.contains(where: { $0.x < 0 || $0.y < 0 || $0.x > 1 || $0.y > 1 }) {
+            let outline = convexHull(normalized, maxVertices: normalized.count)
+            normalized = TiledCollision.clip(outline.map { SIMD2<Double>($0) }).map { SIMD2<Float>($0) }
+        }
+        let hull = convexHull(normalized, maxVertices: LoomTiled.maxShapeVertices)
+        return hull.count >= 3 ? [LoomTilePolygon(hull)] : []
     }
 
     static func convexHull(_ input: [SIMD2<Float>], maxVertices: Int) -> [SIMD2<Float>] {
@@ -324,8 +404,8 @@ struct LoomTiledParser {
         switch compression {
         case "":
             raw = bytes
-        case "zlib":
-            let inflated = try inflateZlib(bytes, expected: expected)
+        case "zlib", "gzip":
+            let inflated = try inflateLayer(bytes, expected: expected, gzip: compression == "gzip")
             if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) {
                 let source = inflated.span
                 var result = [UInt32](repeating: 0, count: count)
@@ -333,13 +413,21 @@ struct LoomTiledParser {
                 return result
             }
             raw = Data(inflated)
-        case "gzip", "zstd":
-            throw LoomTilemapError("\(compression) compression is not supported; use zlib or uncompressed base64")
+        case "zstd":
+            throw LoomTilemapError("\(compression) compression is not supported; use zlib, gzip or uncompressed base64")
         default:
             throw LoomTilemapError("compression \(compression) is not supported")
         }
         guard raw.count == expected else { throw LoomTilemapError("tile layer data has \(raw.count) bytes, expected \(expected)") }
         return LoomWireBytes.words32(raw, in: raw.startIndex..<raw.endIndex)
+    }
+
+    private static func inflateLayer(_ data: Data, expected: Int, gzip: Bool) throws -> [UInt8] {
+        if !gzip { return try inflateZlib(data, expected: expected) }
+        guard expected <= LoomTilemap.maxCells * 4, let decoded = TiledCompression.gunzip(data, expected: expected) else {
+            throw LoomTilemapError("invalid gzip tile layer or incorrect size, expected \(expected) bytes")
+        }
+        return decoded
     }
 
     static func inflateZlib(_ data: Data, expected: Int) throws -> [UInt8] {
@@ -429,16 +517,17 @@ struct LoomTiledParser {
         return Float(double)
     }
 
-    static func int(_ object: Object, _ key: String, _ range: ClosedRange<Int>) throws -> Int? {
-        guard let value = object[key], !(value is NSNull) else { return nil }
+    static func int(_ object: Object, _ key: String, _ range: ClosedRange<Int>, strict: Bool = false) throws -> Int? {
+        guard let value = object[key], strict || !(value is NSNull) else { return nil }
         guard let double = number(value), double >= Double(range.lowerBound), double <= Double(range.upperBound) else {
             throw LoomTilemapError("\(key) must be a number in \(range.lowerBound)...\(range.upperBound)")
         }
+        guard !strict || double == double.rounded() else { throw LoomTilemapError("\(key) must be an integer") }
         return Int(double)
     }
 
-    static func requiredInt(_ object: Object, _ key: String, _ range: ClosedRange<Int>) throws -> Int {
-        guard let value = try int(object, key, range) else { throw LoomTilemapError("\(key) is missing") }
+    static func requiredInt(_ object: Object, _ key: String, _ range: ClosedRange<Int>, strict: Bool = false) throws -> Int {
+        guard let value = try int(object, key, range, strict: strict) else { throw LoomTilemapError("\(key) is missing") }
         return value
     }
 }

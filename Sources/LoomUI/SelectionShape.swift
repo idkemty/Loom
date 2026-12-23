@@ -1,73 +1,18 @@
-import CoreGraphics
+import LoomCore
+import LoomGeometry
 import Foundation
 
 public enum LoomSelectionShape {
     public static func radius(lineHeight: CGFloat) -> CGFloat {
-        guard lineHeight.isFinite, lineHeight > 0 else { return 0 }
-        return min(lineHeight * 0.25, lineHeight / 2)
+        LoomSelectionShapeModel.radius(lineHeight: lineHeight)
     }
 
     public static func groups(_ rects: [CGRect], minWidth: CGFloat = 2) -> [[CGRect]] {
-        let sorted = rects.compactMap { r -> CGRect? in
-            var s = r.standardized
-            guard !s.isNull, s.minX.isFinite, s.minY.isFinite, s.maxX.isFinite, s.maxY.isFinite, s.height > 0 else { return nil }
-            if s.width < minWidth { s.size.width = minWidth }
-            return s
-        }.sorted { $0.midY < $1.midY }
-        var groups: [[CGRect]] = []
-        for r in sorted {
-            var r = r
-            if var a = groups.last?.last, r.minY - a.maxY <= min(a.height, r.height) * 0.5,
-               r.minX < a.maxX, r.maxX > a.minX, r.midY > a.midY {
-                let m = min(max((a.maxY + r.minY) / 2, a.midY), r.midY)
-                a.size.height = m - a.minY
-                r.size.height = r.maxY - m
-                r.origin.y = m
-                let index = groups.count - 1
-                let line = groups[index].count - 1
-                groups[index][line] = a
-                groups[index].append(r)
-            } else {
-                groups.append([r])
-            }
-        }
-        return groups
+        LoomSelectionShapeModel.groups(rects, minWidth: minWidth)
     }
 
     static func outline(_ group: [CGRect]) -> [CGPoint] {
-        var raw: [CGPoint] = []
-        raw.reserveCapacity(group.count * 4)
-        for r in group {
-            raw.append(CGPoint(x: r.maxX, y: r.minY))
-            raw.append(CGPoint(x: r.maxX, y: r.maxY))
-        }
-        for r in group.reversed() {
-            raw.append(CGPoint(x: r.minX, y: r.maxY))
-            raw.append(CGPoint(x: r.minX, y: r.minY))
-        }
-        var points: [CGPoint] = []
-        for p in raw where points.last.map({ abs($0.x - p.x) > 0.001 || abs($0.y - p.y) > 0.001 }) ?? true {
-            points.append(p)
-        }
-        if points.count > 1, let f = points.first, let l = points.last, abs(f.x - l.x) <= 0.001, abs(f.y - l.y) <= 0.001 {
-            points.removeLast()
-        }
-        var changed = true
-        while changed, points.count > 3 {
-            changed = false
-            var i = 0
-            while i < points.count, points.count > 3 {
-                let a = points[(i + points.count - 1) % points.count], b = points[i], c = points[(i + 1) % points.count]
-                let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
-                if abs(cross) <= 0.0001 {
-                    points.remove(at: i)
-                    changed = true
-                } else {
-                    i += 1
-                }
-            }
-        }
-        return points
+        LoomSelectionShapeModel.outline(group)
     }
 
     public static func path(_ rects: [CGRect], radius: CGFloat) -> CGPath {
@@ -80,19 +25,7 @@ public enum LoomSelectionShape {
 
     public static func lineRects(_ lines: [(frame: CGRect, flush: CGFloat)], width: CGFloat, join: CGFloat,
                                  padding: (side: CGFloat, top: CGFloat, bottom: CGFloat) = (0, 0, 0)) -> [CGRect] {
-        var spans = lines.map { $0.frame.width }
-        for index in lines.indices.sorted(by: { spans[$0] > spans[$1] }) {
-            let span = spans[index]
-            for other in [index - 1, index + 1] where spans.indices.contains(other) && span > spans[other] && span - spans[other] < join {
-                spans[other] = span
-            }
-        }
-        return zip(lines, spans).map { line, span in
-            let centered = line.flush == 0.5
-            let x = centered ? floor((width - span) / 2) : (line.flush == 1 ? width - span : line.frame.minX) - padding.side
-            return CGRect(x: x, y: line.frame.minY - padding.top, width: span + padding.side * (centered ? 4 : 2),
-                          height: line.frame.height + padding.top + padding.bottom)
-        }
+        LoomSelectionShapeModel.lineRects(lines, width: width, join: join, padding: padding)
     }
 
     public static func blockImage(_ rects: [CGRect], color: CGColor, scale: CGFloat, space: CGColorSpace,
@@ -113,30 +46,16 @@ public enum LoomSelectionShape {
         context.setFillColor(color)
         for rect in rects { context.fill(rect) }
         let clear = CGColor(gray: 0, alpha: 0)
-        for (index, rect) in rects.enumerated() {
-            let before = index > 0 ? rects[index - 1] : nil
-            let after = index + 1 < rects.count ? rects[index + 1] : nil
-            let gap = if let before, let after { min(innerRadius, floor((after.minY - before.maxY) / 2)) } else { innerRadius }
-            for corner in 0..<4 {
-                let left = corner.isMultiple(of: 2), top = corner < 2
-                let x = left ? rect.minX : rect.maxX, y = top ? rect.minY : rect.maxY
-                let dy: CGFloat = top ? 1 : -1
-                let dx: CGFloat = left ? 1 : -1
-                if let neighbor = top ? before : after, neighbor.contains(CGPoint(x: left ? x : x - 1, y: y)) {
-                    let difference = left && top ? rect.minX - neighbor.minX : rect.maxX - neighbor.maxX
-                    guard abs(difference) >= innerRadius, gap > 0 else { continue }
-                    let center = CGPoint(x: x - dx * gap, y: (top ? neighbor.maxY : neighbor.minY) + dy * gap)
-                    context.setFillColor(color)
-                    context.fill(CGRect(x: center.x, y: center.y, width: dx * gap, height: -dy * gap).standardized)
-                    context.setFillColor(clear)
-                    context.fillEllipse(in: CGRect(origin: center, size: .zero).insetBy(dx: -gap, dy: -gap))
-                } else if outerRadius > 0 {
-                    let center = CGPoint(x: x + dx * outerRadius, y: y + dy * outerRadius)
-                    context.clear(CGRect(x: x, y: y, width: dx * outerRadius, height: dy * outerRadius).standardized)
-                    context.setFillColor(color)
-                    context.fillEllipse(in: CGRect(origin: center, size: .zero).insetBy(dx: -outerRadius, dy: -outerRadius))
-                }
+        for corner in LoomBlockCorner.all(rects, outerRadius: outerRadius, innerRadius: innerRadius) {
+            if corner.isInner {
+                context.setFillColor(color)
+                context.fill(corner.square)
+                context.setFillColor(clear)
+            } else {
+                context.clear(corner.square)
+                context.setFillColor(color)
             }
+            context.fillEllipse(in: CGRect(origin: corner.center, size: .zero).insetBy(dx: -corner.radius, dy: -corner.radius))
         }
         context.endTransparencyLayer()
         context.restoreGState()

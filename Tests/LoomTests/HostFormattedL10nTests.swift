@@ -65,6 +65,23 @@ final class HostFormattedL10nTests: XCTestCase {
         XCTAssertEqual(texts(rt.root), ["2 items"])
     }
 
+    func testPluralAndCatalogLookupPickTheSameFormForSignedCounts() throws {
+        let source = #"""
+        state change = 1
+        VStack {
+            Text(plural(change, "# point", "# points"))
+            Text(l10nPlural("Points", change))
+        }
+        """#
+        let strings = ["Points_one": "%d point", "Points_other": "%d points"]
+        let rt = LoomRuntime(document: try LoomCompiler.compile(source), environment: DefaultEnvironment(strings: strings))
+        for (change, expected) in [(1, "1 point"), (-1, "-1 point"), (0, "0 points"), (-2, "-2 points"), (21, "21 points")] {
+            rt.set("change", .int(change))
+            _ = rt.flush()
+            XCTAssertEqual(texts(rt.root), [expected, expected])
+        }
+    }
+
     func testStaticLocalizationReferencesUseTheRuntimePluralKey() throws {
         let source = #"""
         state count = 3
@@ -87,5 +104,25 @@ final class HostFormattedL10nTests: XCTestCase {
         let runtime = LoomRuntime(document: document, environment: environment)
         XCTAssertEqual(texts(runtime.root)[1], "3 files")
         XCTAssertEqual(environment.calls.first?.0, "Files_other")
+    }
+
+    func testStaticLocalizationReferencesInsideInterpolationsAreListed() throws {
+        let source = #"""
+        state count = 3
+        VStack {
+            Text("\(l10n("Title")): \(count)")
+            Text("\(tr("Done")) \("(\(l10nPlural("Files", count)))")")
+        }
+        """#
+        let references = try LoomSourceIndex.scan(source).strings
+        XCTAssertEqual(references.map(\.key), ["Title", "Done", "Files_other"])
+        XCTAssertEqual(references.map(\.line), [3, 4, 4])
+    }
+
+    func testTheEngineFillsLongIntegersAndKeepsPlainPercentSigns() {
+        XCTAssertEqual(VM.fill("%ld of %lld", ["1", "2"]), "1 of 2")
+        XCTAssertEqual(VM.fill("%2$lld after %1$ld", ["1", "2"]), "2 after 1")
+        XCTAssertEqual(VM.fill("%llld %l@ %l", ["1"]), "%llld %l@ %l")
+        XCTAssertEqual(VM.fill("100% of %@, {0}%", ["a"]), "100% of a, a%")
     }
 }

@@ -1,75 +1,6 @@
-import AppKit
-import Metal
-#if canImport(WebKit)
-import WebKit
-#endif
-
-public extension CALayer {
-    var loomContinuousCorners: Bool {
-        get {
-            if #available(macOS 10.15, *) { return cornerCurve == .continuous }
-            return false
-        }
-        set {
-            if #available(macOS 10.15, *) { cornerCurve = newValue ? .continuous : .circular }
-        }
-    }
-
-    func loomCopyCornerCurve(from other: CALayer) {
-        if #available(macOS 10.15, *) { cornerCurve = other.cornerCurve }
-    }
-}
-
-public extension CGColor {
-    static func loomSRGB(red: CGFloat, green: CGFloat, blue: CGFloat, alpha: CGFloat) -> CGColor {
-        if #available(macOS 10.15, *) { return CGColor(srgbRed: red, green: green, blue: blue, alpha: alpha) }
-        if let space = CGColorSpace(name: CGColorSpace.sRGB), let color = CGColor(colorSpace: space, components: [red, green, blue, alpha]) {
-            return color
-        }
-        return CGColor(red: red, green: green, blue: blue, alpha: alpha)
-    }
-}
-
-public extension NSAppearance {
-    static func loom(dark: Bool) -> NSAppearance? {
-        if #available(macOS 10.14, *) { return NSAppearance(named: dark ? .darkAqua : .aqua) }
-        return NSAppearance(named: dark ? .vibrantDark : .aqua)
-    }
-
-    var loomIsDark: Bool {
-        if #available(macOS 10.14, *) { return bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
-        return name == .vibrantDark
-    }
-}
-
-public extension NSFont {
-    static func loomMonospaced(ofSize size: CGFloat, weight: NSFont.Weight) -> NSFont {
-        if #available(macOS 10.15, *) { return monospacedSystemFont(ofSize: size, weight: weight) }
-        return NSFont(name: weight.rawValue >= NSFont.Weight.semibold.rawValue ? "Menlo-Bold" : "Menlo-Regular", size: size) ?? userFixedPitchFont(ofSize: size) ?? systemFont(ofSize: size, weight: weight)
-    }
-
-    func loomRounded(size: CGFloat) -> NSFont? {
-        if #available(macOS 10.15, *), let descriptor = fontDescriptor.withDesign(.rounded) { return NSFont(descriptor: descriptor, size: size) }
-        return nil
-    }
-}
-
-public extension NSColor {
-    static var loomSeparator: NSColor {
-        if #available(macOS 10.14, *) { return separatorColor }
-        return gridColor
-    }
-
-    static var loomIndigo: NSColor {
-        if #available(macOS 10.15, *) { return systemIndigo }
-        return NSColor(srgbRed: 88 / 255, green: 86 / 255, blue: 214 / 255, alpha: 1)
-    }
-
-    static var loomAccent: NSColor {
-        if #available(macOS 10.14, *) { return controlAccentColor }
-        return selectedControlColor
-    }
-}
+import Foundation
+import LoomCore
+import LoomCoreAnimationCA
 
 public extension MTLDevice {
     var loomUnifiedMemory: Bool {
@@ -85,12 +16,8 @@ public extension ProcessInfo {
     }
 }
 
-public extension NSScreen {
-    var loomMaximumFramesPerSecond: Int {
-        if let rate = LoomFrameClock.benchRate { return rate }
-        if #available(macOS 12.0, *) { return maximumFramesPerSecond }
-        return 60
-    }
+extension LoomView {
+    static var mainScreenRate: Int { LoomPlatformScreens.main.map { LoomFrameClock.benchRate ?? $0.frameRate } ?? 60 }
 }
 
 public var uiLocalizationFunc: ((String) -> String)?
@@ -101,35 +28,6 @@ public func localizedString(_ key: String) -> String {
 
 public func delay(_ delay: Double, onQueue queue: DispatchQueue = .main, closure: @escaping () -> Void) {
     queue.asyncAfter(deadline: .now() + delay, execute: closure)
-}
-
-#if canImport(WebKit)
-public final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
-    private let f: (WKScriptMessage) -> Void
-
-    public init(_ f: @escaping (WKScriptMessage) -> Void) {
-        self.f = f
-        super.init()
-    }
-
-    public func userContentController(_ controller: WKUserContentController, didReceive scriptMessage: WKScriptMessage) {
-        f(scriptMessage)
-    }
-}
-#endif
-
-public extension NSTextField {
-    func setCursorToEnd() {
-        let end = NSRange(location: stringValue.utf16.count, length: 0)
-        textView?.setSelectedRange(end)
-    }
-
-    var textView: NSTextView? {
-        let textView = window?.fieldEditor(true, for: self) as? NSTextView
-        textView?.backgroundColor = .clear
-        textView?.drawsBackground = true
-        return textView
-    }
 }
 
 public class WindowSaver: NSObject, NSCoding {
@@ -197,5 +95,12 @@ public class WindowSaver: NSObject, NSCoding {
 
     deinit {
         pendingSave?.cancel()
+    }
+}
+
+extension MTLCommandBuffer {
+    var loomGPUSeconds: Double {
+        guard #available(macOS 10.15, *) else { return 0 }
+        return gpuEndTime - gpuStartTime
     }
 }

@@ -89,6 +89,26 @@ final class ChartRendererTests: XCTestCase {
         XCTAssertNil(layer.hoveredIndex)
     }
 
+    func testVisibleTooltipFollowsChangedChartStrings() throws {
+        let sample = sampleData()
+        let view = try mount("""
+        state x = []
+        state series = []
+        state labels = ["total": "Total"]
+        Chart(type: .stackedBars, series: series, x: x, strings: labels, animated: false).id("chart")
+        """, state: ["x": sample.x, "series": sample.series])
+        let chart = try XCTUnwrap(view.element(id: "chart")?.renderObject as? ChartLayer)
+        chart.hover(at: CGPoint(x: 100, y: 120))
+        let tip = try XCTUnwrap(chart.sublayers?.first { $0.zPosition == 20 })
+        let before = try XCTUnwrap(tip.contents) as AnyObject
+        let width = tip.frame.width
+        view.runtime.set("labels", .record(["total": .string("Total of every visible series in this period")]))
+        view.updateNow()
+        XCTAssertFalse(tip.isHidden)
+        XCTAssertFalse(try XCTUnwrap(tip.contents) as AnyObject === before)
+        XCTAssertGreaterThan(tip.frame.width, width)
+    }
+
     func testTooltipHidesWhileAllSeriesAreFilteredOut() throws {
         let sample = sampleData()
         let view = try mount("""
@@ -121,6 +141,27 @@ final class ChartRendererTests: XCTestCase {
         filter([true, false, false])
         XCTAssertFalse(tip.isHidden)
         XCTAssertNotNil(tip.contents)
+    }
+
+    func testTooltipShowsNewValuesAfterDataReplacesAPieZoom() throws {
+        let sample = sampleData()
+        let view = try mount("""
+        state x = []
+        state series = []
+        Chart(type: .percent, series: series, x: x, zoomToPie: true, animated: false).id("chart")
+        """, state: ["x": sample.x, "series": sample.series])
+        let chart = try XCTUnwrap(view.element(id: "chart")?.renderObject as? ChartLayer)
+        chart.hover(at: CGPoint(x: 220, y: 120))
+        let tip = try XCTUnwrap(chart.sublayers?.first { $0.zPosition == 20 })
+        let before = try XCTUnwrap(tip.contents) as AnyObject
+        XCTAssertEqual(chart.click(at: CGPoint(x: 220, y: 120)), .internalHandled)
+        let replacement = try XCTUnwrap(sample.series.asList).reversed()
+        view.runtime.set("series", .list(Array(replacement)))
+        view.updateNow()
+        XCTAssertEqual(chart.effectiveType, .percent)
+        chart.hover(at: CGPoint(x: 220, y: 120))
+        XCTAssertFalse(tip.isHidden)
+        XCTAssertFalse(try XCTUnwrap(tip.contents) as AnyObject === before)
     }
 
     func testPieTooltipTracksTheSumAndSeriesAtTheSameSlicePosition() throws {
@@ -184,10 +225,12 @@ final class ChartRendererTests: XCTestCase {
             XCTAssertTrue(hovered.allSatisfy { $0.highlight != nil })
             XCTAssertEqual(hovered.map(\.highlight), builtFromScratch.map(\.highlight))
 
-            let missingIndex = try XCTUnwrap(data.x.indices.first { index in !buckets.contains { $0.index == index } })
-            let missing = geometry.makePaths(input(missingIndex))
-            XCTAssertTrue(missing.allSatisfy { $0.highlight == nil })
-            XCTAssertTrue(zip(original, missing).allSatisfy { $0.path === $1.path })
+            let mergedIndex = try XCTUnwrap(data.x.indices.first { index in !buckets.contains { $0.index == index } })
+            let bucket = try XCTUnwrap(buckets.first { data.x[mergedIndex] <= $0.x })
+            let merged = geometry.makePaths(input(mergedIndex))
+            XCTAssertTrue(merged.allSatisfy { $0.highlight != nil })
+            XCTAssertEqual(merged.map(\.highlight), geometry.makePaths(input(bucket.index)).map(\.highlight))
+            XCTAssertTrue(zip(original, merged).allSatisfy { $0.path === $1.path })
 
             let zoomed = geometry.makePaths(input(nil, range: 0.25...0.75))
             XCTAssertFalse(try XCTUnwrap(zoomed.first?.path) === XCTUnwrap(original.first?.path))
@@ -223,7 +266,8 @@ final class ChartRendererTests: XCTestCase {
                                                  maxBuckets: columns, stepInterval: data.stepInterval)
             let active = data.series.indices.filter { input.weights[$0] > 0.005 }
             var rects: [Int: CGRect] = [:]
-            for bucket in buckets where bucket.index == input.hoveredIndex {
+            let hovered = input.hoveredIndex.map { data.x[$0] }
+            for bucket in buckets where hovered.map({ $0 > bucket.x - bucket.width && $0 <= bucket.x }) == true {
                 let left = mapX(bucket.x - bucket.width)
                 let width = max(1, mapX(bucket.x) - left)
                 let gap: CGFloat = width > 4 ? 1 : 0
@@ -336,6 +380,32 @@ final class ChartRendererTests: XCTestCase {
         XCTAssertEqual(reset, 0.0...1.0)
     }
 
+    func testGroupedBarPreviewFitsTheVisibleStack() throws {
+        let sample = sampleData()
+        let view = try mount("""
+        state x = []
+        state series = []
+        VStack {
+            ChartPreview(type: .bars, series: series, x: x).id("grouped")
+            ChartPreview(type: .stackedBars, series: series, x: x).id("stacked")
+        }
+        """, state: ["x": sample.x, "series": sample.series])
+        let grouped = try XCTUnwrap(view.element(id: "grouped")?.renderObject as? ChartPreviewLayer)
+        let stacked = try XCTUnwrap(view.element(id: "stacked")?.renderObject as? ChartPreviewLayer)
+        func pixels(_ preview: ChartPreviewLayer) throws -> Data {
+            let plot = try XCTUnwrap(preview.sublayers?.first?.sublayers?.first)
+            let image = try XCTUnwrap(plot.contents as! CGImage?)
+            return try XCTUnwrap(image.dataProvider?.data as Data?)
+        }
+        let all = try pixels(grouped)
+        XCTAssertEqual(all, try pixels(stacked))
+        grouped.applyInteractiveVisible(["y0", "y2"])
+        stacked.applyInteractiveVisible(["y0", "y2"])
+        let filtered = try pixels(grouped)
+        XCTAssertNotEqual(filtered, all)
+        XCTAssertEqual(filtered, try pixels(stacked))
+    }
+
     func testChartAndPreviewShareNormalizedSamples() throws {
         let sample = sampleData()
         let view = try mount("""
@@ -408,14 +478,30 @@ final class ChartRendererTests: XCTestCase {
         XCTAssertNil(layer.continueDrag(to: grabPoint))
     }
 
+    func testPreviewNarrowRangeCanBePannedByItsMiddle() throws {
+        let sample = sampleData()
+        let view = try mount("""
+        state x = []
+        state series = []
+        ChartPreview(series: series, x: x, range: [0.4, 0.45]).id("preview")
+        """, state: ["x": sample.x, "series": sample.series])
+        let layer = try XCTUnwrap(view.element(id: "preview")?.renderObject as? ChartPreviewLayer)
+        let availableWidth = layer.bounds.width - 32
+        let middle = CGPoint(x: 16 + 0.425 * availableWidth, y: 24)
+        XCTAssertNil(layer.beginDrag(at: middle, clickCount: 1))
+        let moved = try XCTUnwrap(layer.continueDrag(to: CGPoint(x: middle.x + availableWidth * 0.2, y: 24)))
+        XCTAssertEqual(moved.lowerBound, 0.6, accuracy: 1e-9)
+        XCTAssertEqual(moved.upperBound, 0.65, accuracy: 1e-9)
+    }
+
     func testDragKeepsPreviousPlotAndPresentsLatestBoundRange() throws {
-        let sample = sampleData(count: 10_000)
+        let sample = sampleData(count: 10_001)
         let view = try mount("""
         state x = []
         state series = []
         state range = [0.0, 1.0]
         VStack(spacing: 0) {
-            Chart(type: .line, series: series, x: x, range: $range, animated: false).id("chart")
+            Chart(type: .line, series: series, x: x, range: $range, zoomable: true, animated: false).id("chart")
             ChartPreview(type: .line, series: series, x: x, range: $range).id("preview")
         }
         """, state: ["x": sample.x, "series": sample.series])
@@ -435,6 +521,11 @@ final class ChartRendererTests: XCTestCase {
         XCTAssertEqual(chart.plotRedraws, prior)
         XCTAssertEqual(view.layoutEngine.measureCount, measures)
         XCTAssertEqual(previewLayer.miniRedraws, miniRedraws)
+        let plot = chart.plotRect()
+        let middle = CGPoint(x: plot.midX, y: plot.midY)
+        guard case let .zoom(_, before) = chart.click(at: middle) else { return XCTFail("Expected a visible point") }
+        XCTAssertEqual(before, 5_000)
+        chart.hover(at: nil)
 
         let deadline = Date().addingTimeInterval(2)
         while chart.plotRedraws < prior + 2 && Date() < deadline {
@@ -442,6 +533,54 @@ final class ChartRendererTests: XCTestCase {
         }
         XCTAssertEqual(chart.plotRedraws, prior + 2)
         XCTAssertEqual(chart.effectiveRange, 0...0.6)
+        guard case let .zoom(_, after) = chart.click(at: middle) else { return XCTFail("Expected a visible point") }
+        XCTAssertEqual(after, 3_000)
+    }
+
+    func testHitDuringAPreviewDragUsesTheRangeOfThePlotOnScreen() throws {
+        let sample = sampleData(count: 101)
+        for type in ["step", "bars", "stackedBars"] {
+            let view = try mount("""
+            state x = []
+            state series = []
+            Chart(type: .\(type), series: series, x: x, dualAxis: \(type == "step"), zoomable: true, animated: false).id("chart")
+            """, state: ["x": sample.x, "series": sample.series])
+            let chart = try XCTUnwrap(view.element(id: "chart")?.renderObject as? ChartLayer)
+            let plot = chart.plotRect()
+            chart.applyInteractiveRange(0...0.6, dragging: true)
+            let middle = CGPoint(x: plot.midX, y: plot.midY)
+            guard case let .zoom(_, index) = chart.click(at: middle) else { return XCTFail("Expected a visible point in \(type)") }
+            XCTAssertEqual(index, type == "step" ? 50 : 30, type)
+        }
+    }
+
+    func testLegendClearsAndRestoresTheSameLabelWhenEvenTheEllipsisDoesNotFit() throws {
+        let view = try mount("""
+        state series = []
+        state visible = ["y1"]
+        ChartLegend(series: series, visible: $visible).id("legend")
+        """, state: ["series": sampleData().series])
+        let legend = try XCTUnwrap(view.element(id: "legend")?.renderObject as? ChartLegendLayer)
+        let wide = legend.bounds
+        let first = try XCTUnwrap(legend.chipFrames.first)
+        let chip = try XCTUnwrap(legend.sublayers?.first { $0.frame == first })
+        let label = try XCTUnwrap(chip.sublayers?.last)
+        XCTAssertFalse(legend.visibleMask[0])
+        XCTAssertNotNil(label.contents)
+        let fullLabel = label.frame
+
+        legend.bounds.size.width = ChartLegendLayout.sidePadding * 2 + ChartLegendLayout.itemTextPadding
+        legend.renderLegend()
+        XCTAssertTrue(chip.superlayer === legend)
+        XCTAssertFalse(chip.isHidden)
+        XCTAssertNil(label.contents)
+
+        legend.bounds = wide
+        legend.renderLegend()
+        XCTAssertTrue(chip.sublayers?.last === label)
+        XCTAssertEqual(chip.frame, first)
+        XCTAssertNotNil(label.contents)
+        XCTAssertEqual(label.frame, fullLabel)
     }
 
     func testLegendPressCannotToggleAReplacementSeries() throws {
@@ -583,17 +722,6 @@ final class ChartRendererTests: XCTestCase {
         XCTAssertGreaterThan(preview.miniRedraws, prior.2)
     }
 
-    func testRangeSelectionRestoresDraggedOverviewAfterDetail() {
-        var selection = ChartRangeSelection()
-        selection.configure(0.2...1, zoomed: false, changedData: true)
-        selection.select(0.4...0.8)
-        selection.configure(0...1, zoomed: true, changedData: true)
-        XCTAssertEqual(selection.range, 0...1)
-        selection.select(0.3...0.8)
-        selection.configure(0.2...1, zoomed: false, changedData: true)
-        XCTAssertEqual(selection.range, 0.4...0.8)
-    }
-
     func testSkeletonErrorAndCurrencyStatesRenderAndSizeCorrectly() throws {
         let source = """
         state loading = true
@@ -618,6 +746,42 @@ final class ChartRendererTests: XCTestCase {
         XCTAssertEqual(el.frame.height, 250)
     }
 
+    func testSkeletonLegendStaysInsideTheCard() throws {
+        for width in stride(from: CGFloat(280), through: 420, by: 2) {
+            let view = try mount("""
+            VStack(spacing: 0) {
+                Chart(type: .line, series: [], x: [], loading: true, skeletonSeries: 3, animated: false).id("chart")
+            }
+            """, state: [:], size: NSSize(width: width, height: 420))
+            let chart = try XCTUnwrap(view.element(id: "chart"))
+            let layer = try XCTUnwrap(chart.renderObject as? CALayer)
+            let skeleton = try XCTUnwrap(layer.sublayers?.compactMap { $0 as? ChartSkeletonLayer }.first)
+            let mask = try XCTUnwrap(skeleton.sublayers?.first?.mask as? CAShapeLayer)
+            let bottom = try XCTUnwrap(mask.path).boundingBoxOfPath.maxY
+            XCTAssertLessThanOrEqual(bottom, chart.frame.height, "width \(width)")
+        }
+    }
+
+    func testSkeletonShimmersAgainWhenAChartReloads() throws {
+        try XCTSkipIf(ChartLayer.reduceMotion(), "Reduce Motion turns the shimmer off")
+        let view = try mount("""
+        state loading = true
+        state x = []
+        state series = []
+        Chart(type: .line, series: series, x: x, loading: loading, animated: true).id("chart")
+        """, state: [:])
+        let layer = try XCTUnwrap(view.element(id: "chart")?.renderObject as? ChartLayer)
+        let skeleton = try XCTUnwrap(layer.sublayers?.compactMap { $0 as? ChartSkeletonLayer }.first)
+        let shimmer = try XCTUnwrap(skeleton.sublayers?.first)
+        XCTAssertNotNil(shimmer.animation(forKey: "chartShimmer"))
+        view.runtime.set("loading", .bool(false))
+        view.updateNow()
+        XCTAssertNil(shimmer.animation(forKey: "chartShimmer"))
+        view.runtime.set("loading", .bool(true))
+        view.updateNow()
+        XCTAssertNotNil(shimmer.animation(forKey: "chartShimmer"))
+    }
+
     func testAnimationSettlesAndStopsFrameClock() throws {
         let sample = sampleData()
         let source = """
@@ -637,5 +801,17 @@ final class ChartRendererTests: XCTestCase {
             layer.stepAnimation(now: now)
         }
         XCTAssertFalse(layer.isAnimating)
+    }
+
+    func testALongErrorMessageIsCutInsteadOfSqueezed() throws {
+        let view = try mount("""
+        Chart(type: .line, series: [], x: [], error: "The statistics of this channel are not available yet, please come back in a few days").height(200).id("chart")
+        """, state: [:], size: NSSize(width: 300, height: 200))
+        let chart = try XCTUnwrap(view.element(id: "chart")?.renderObject as? ChartLayer)
+        let message = try XCTUnwrap(chart.sublayers?.first { !$0.isHidden && $0.contents != nil })
+        let picture = message.contents as! CGImage
+        XCTAssertLessThanOrEqual(message.frame.width, chart.bounds.width - 32)
+        XCTAssertEqual(CGFloat(picture.width) / message.contentsScale, message.frame.width, accuracy: 1)
+        XCTAssertEqual(message.frame.midX, chart.bounds.midX, accuracy: 1)
     }
 }

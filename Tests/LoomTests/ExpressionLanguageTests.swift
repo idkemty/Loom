@@ -490,6 +490,23 @@ final class ExpressionLanguageTests: XCTestCase {
         XCTAssertFalse(doc.nodes.flatMap(\.props).contains { if case .expr = $0.value { return true } else { return false } })
     }
 
+    func testMutuallyRecursiveFunctionsThatReadStateAreNotFolded() throws {
+        let doc = try LoomCompiler.compile("""
+        state base = 7
+        func even(n) = n > 0 ? odd(n - 1) : base
+        func odd(n) = n > 0 ? even(n - 1) : 100
+        VStack {
+            Text("\\(even(1))")
+            Text("\\(odd(1))")
+        }
+        """)
+        let rt = LoomRuntime(document: doc)
+        XCTAssertEqual(texts(rt.root), ["100", "7"])
+        rt.set("base", .int(9))
+        _ = rt.flush()
+        XCTAssertEqual(texts(rt.root), ["100", "9"])
+    }
+
     func testFunctionErrors() {
         XCTAssertThrowsError(try LoomCompiler.compile("func sum(a) = a\nText(\"\")"))
         XCTAssertThrowsError(try LoomCompiler.compile("func f(a) = a\nText(\"\\(f(1, 2))\")"))
@@ -552,6 +569,139 @@ final class ExpressionLanguageTests: XCTestCase {
         rt.set("limit", .int(2))
         _ = rt.flush()
         XCTAssertEqual(texts(rt.root)[1], "b")
+    }
+
+    func testIntegerLiteralsKeepDigitsBeyondDoublePrecision() throws {
+        let doc = try LoomCompiler.compile("""
+        let sticker = 5368324170671202286
+        VStack {
+            Text("\\(sticker)")
+            Text(sticker == 5368324170671202287 ? "same" : "different")
+            Text(str(9000000000000001))
+            Text(str(9_000_000_000_000_001))
+        }
+        """)
+        XCTAssertEqual(texts(LoomRuntime(document: try roundTrip(doc)).root), ["5368324170671202286", "different", "9000000000000001", "9000000000000001"])
+    }
+
+    func testMinimumIntegerLiteralFormatsExactly() throws {
+        let doc = try LoomCompiler.compile(#"Text(formatUnits(-9223372036854775808, 0, 0, 0, ".", ",") ?? "nil")"#)
+        XCTAssertEqual(texts(LoomRuntime(document: try roundTrip(doc)).root), ["-9,223,372,036,854,775,808"])
+    }
+
+    func testMinimumIntegerLiteralPreservesNumericBoundariesAndOperators() throws {
+        let cases: [(String, Value)] = [
+            ("-9223372036854775808", .int(.min)),
+            ("- 0009223372036854775808", .int(.min)),
+            ("-9_223_372_036_854_775_808", .int(.min)),
+            ("-9223372036854775807", .int(Int.min + 1)),
+            ("-9223372036854775809", .double(Double(Int.min))),
+            ("9223372036854775807", .int(.max)),
+            ("9223372036854775808", .double(-Double(Int.min))),
+            ("9223372036854775809", .double(-Double(Int.min))),
+            ("-9223372036854775808.0", .double(Double(Int.min))),
+            ("-9223372036854775808.5", .double(Double(Int.min))),
+            ("--9223372036854775808", .double(-Double(Int.min))),
+            ("---9223372036854775808", .double(Double(Int.min))),
+            ("0 - 9223372036854775808", .double(Double(Int.min))),
+            ("-1 - -9223372036854775808", .int(.max)),
+            ("-(9223372036854775808)", .double(Double(Int.min)))
+        ]
+        for (expression, expected) in cases {
+            let doc = try LoomCompiler.compile("state value = \(expression)\nText(\"\")")
+            XCTAssertEqual(LoomRuntime(document: doc).value(of: "value"), expected, expression)
+        }
+        XCTAssertThrowsError(try LoomCompiler.compile(#"Text(str(-9223372036854775808e0))"#))
+
+        var lexer = Lexer("-9223372036854775808.fixed(0)")
+        var parser = Parser(try lexer.tokens())
+        guard case let .unary(.neg, .call("fixed", args, _)) = try parser.expr(), args.count == 2,
+              case .literal(.double) = args[0], case .literal(.int(0)) = args[1] else { return XCTFail() }
+        XCTAssertEqual(parser.tok.kind, .eof)
+    }
+
+    func testMinByAndMaxByIgnoreItemsWithoutKeys() throws {
+        let doc = try LoomCompiler.compile("""
+        state empty = [["id": 1], ["id": 2]]
+        state mixed = [["id": 1], ["id": 2, "readAt": 5], ["id": 3, "readAt": 2]]
+        VStack {
+            Text("\\(maxBy(empty, m => m.readAt)?.id ?? "none") \\(minBy(empty, m => m.readAt)?.id ?? "none")")
+            Text("\\(maxBy(mixed, m => m.readAt)?.id ?? "none") \\(minBy(mixed, m => m.readAt)?.id ?? "none")")
+        }
+        """)
+        XCTAssertEqual(texts(LoomRuntime(document: try roundTrip(doc)).root), ["none none", "2 3"])
+    }
+
+    func testLambdasOverTypedDictionariesReceiveEntries() throws {
+        let doc = try LoomCompiler.compile("""
+        type Ticket { label: string, votes: int }
+        state tickets: [string: Ticket] = ["a": ["label": "Review", "votes": 1], "b": ["label": "Ship", "votes": 4]]
+        VStack {
+            Text(join(map(tickets, e => "\\(e.key)=\\(e.value.label)"), ","))
+            Text(join(map(filter(tickets, e => e.value.votes > 2), e => e.value.label), ","))
+            Text(first(tickets, e => e.value.votes == 4).key)
+            Text(maxBy(tickets, e => e.value.votes).value.label)
+            Text(tickets["a"].label)
+        }
+        """)
+        XCTAssertEqual(texts(LoomRuntime(document: try roundTrip(doc)).root), ["a=Review,b=Ship", "Ship", "b", "Ship", "Review"])
+        XCTAssertThrowsError(try LoomCompiler.compile("""
+        type Ticket { label: string }
+        state tickets: [string: Ticket] = [:]
+        Text(tickets["a"].title)
+        """))
+        XCTAssertThrowsError(try LoomCompiler.compile("""
+        type Ticket { label: string }
+        state tickets: [Ticket] = []
+        Text(join(map(tickets, t => t.title), ","))
+        """))
+    }
+
+    func testCollectionFunctionsOverTypedRecordsReturnLists() throws {
+        let doc = try LoomCompiler.compile("""
+        type Votes { yes: int, no: int, blank: int? }
+        state votes: Votes = ["yes": 3, "no": 5]
+        func ranking(answers: record) -> [record] = sortBy(answers, e => -e.value)
+        func chosen(answers: Votes) -> [record] = filter(answers, e => e.value > 3)
+        VStack {
+            let ranked = sortBy(votes, e => -e.value)
+            Text("\\(ranked.count) \\(ranked[0].key) \\(ranked.first.value)")
+            Text(join(map(ranking(votes), e => e.key), ","))
+            Text(join(map(chosen(votes), e => e.key), ","))
+        }
+        """)
+        XCTAssertEqual(texts(LoomRuntime(document: try roundTrip(doc)).root), ["2 no 5", "no,yes", "no"])
+        XCTAssertThrowsError(try LoomCompiler.compile("""
+        type Votes { yes: int }
+        state polls: [Votes] = [["yes": 1]]
+        Text(sortBy(polls, p => p.yes)[0].no)
+        """)) { XCTAssertEqual(($0 as? CompileError)?.message, "unknown field no on Votes") }
+    }
+
+    func testSpreadsOfTypedRecordsKeepTheFieldsTheyAdd() throws {
+        let doc = try LoomCompiler.compile("""
+        type Message { id: int, text: string }
+        state messages: [Message] = [["id": 1, "text": "Hi"], ["id": 2, "text": "Yo"]]
+        state selected = 2
+        VStack {
+            for message in slice(messages, 0, 2) key message.id {
+                let row = [...message, "selected": message.id == selected]
+                Text(row.text + (row.selected ? " on" : " off"))
+            }
+            Text(mergeRecord(messages[0], ["draft": "later"]).draft)
+        }
+        """)
+        XCTAssertEqual(texts(LoomRuntime(document: try roundTrip(doc)).root), ["Hi off", "Yo on", "later"])
+        XCTAssertThrowsError(try LoomCompiler.compile("""
+        type Message { id: int, text: string }
+        state message: Message = ["id": 1, "text": "Hi"]
+        VStack {
+            let edited = [...message, "text": "Hello"]
+            Text(edited.body)
+        }
+        """)) { error in
+            XCTAssertTrue(String(describing: error).contains("unknown field body on Message"), "\(error)")
+        }
     }
 
     func testLambdasCaptureRowLocalsAndReactToThem() throws {

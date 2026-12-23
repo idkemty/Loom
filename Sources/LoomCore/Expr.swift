@@ -28,6 +28,9 @@ public enum Builtin: UInt8, CaseIterable {
     case percentEncode
     case placeDisc
     case luma
+    case entries
+
+    public var isInternal: Bool { self == .entries }
 
     public static func named(_ name: String) -> Builtin? {
         switch name {
@@ -72,6 +75,9 @@ public enum Builtin: UInt8, CaseIterable {
         case "pow": return .pow
         case "sqrt": return .sqrt
         case "random": return .random
+        case "$mergeRecord": return .mergeRecord
+        case "$removeAt": return .removeAt
+        case "$entries": return .entries
         default: return standardNames[name]
         }
     }
@@ -210,6 +216,7 @@ public struct Expr: Hashable {
     public var usesLocals: Bool
     public private(set) var calls = false
     public private(set) var compiles = false
+    var iterates = false
     private(set) var refinable = false
     public var code: [Instr]
     var exec: [Instr] = []
@@ -259,6 +266,7 @@ public struct Expr: Hashable {
         var usesLocals = false
         var calls = false
         var compiles = false
+        var iterates = false
         var applies = false
         for (n, i) in code.enumerated() {
             switch i {
@@ -274,7 +282,9 @@ public struct Expr: Hashable {
             case .apply:
                 calls = true
                 applies = true
-            case .each: calls = true
+            case .each:
+                calls = true
+                iterates = true
             case .makeRecord, .makeList, .index: compiles = true
             default: break
             }
@@ -283,6 +293,7 @@ public struct Expr: Hashable {
         self.fieldInfo = whole == deps && fields.isEmpty ? nil : ExprFieldDeps(whole: whole, fields: fields)
         self.usesLocals = usesLocals
         self.calls = calls
+        self.iterates = iterates
         self.compiles = calls || (compiles && code.count >= 6)
         self.refinable = applies && !whole.isEmpty
         self.fast = Expr.fastPath(code)
@@ -481,6 +492,7 @@ public protocol LoomEnvironment: AnyObject {
     func formatted(_ key: String, _ args: [Value]) -> String?
     func host(_ index: Int32, _ args: [Value]) -> Value
     func imageSize(_ name: String) -> CGSize?
+    func drawsSymbol(_ name: String) -> Bool?
 }
 
 public enum LoomEnvironmentDefaults {
@@ -501,6 +513,7 @@ extension LoomEnvironment {
     public func formatted(_ key: String, _ args: [Value]) -> String? { nil }
     public func host(_ index: Int32, _ args: [Value]) -> Value { .null }
     public func imageSize(_ name: String) -> CGSize? { nil }
+    public func drawsSymbol(_ name: String) -> Bool? { nil }
 }
 
 public final class DefaultEnvironment: LoomEnvironment {
@@ -527,10 +540,10 @@ enum ListMembership {
         }
     }
 
-    mutating func lookup(_ args: ValueBuffer, site: Int) -> Value? {
+    mutating func lookup(_ collection: Value, _ needle: Value, site: Int) -> Value? {
         if case .inactive = self { return nil }
-        guard args.count == 2, case let .list(items) = args[0], (32...512).contains(items.count),
-              let target = Self.key(args[1]) else { return nil }
+        guard case let .list(items) = collection, (32...512).contains(items.count),
+              let target = Self.key(needle) else { return nil }
         switch self {
         case .inactive: return nil
         case .first:
@@ -555,7 +568,7 @@ enum ListMembership {
         }
     }
     #else
-    func lookup(_ args: ValueBuffer, site: Int) -> Value? { nil }
+    func lookup(_ collection: Value, _ needle: Value, site: Int) -> Value? { nil }
     #endif
 }
 
@@ -628,10 +641,8 @@ public enum VM {
         case .first, .last, .isEmpty, .abs, .round, .floor, .ceil, .fixed, .hex, .compact:
             return 0
         case .regexMatches, .regexExtract, .regexFindAll:
-            guard args.count >= 2, let text = args[0].asString, let pattern = args[1].asString,
-                  text.utf8.count <= LoomRegex.inputLimit, pattern.utf8.count <= LoomRegex.patternLimit else { return 0 }
-            let work = (text.utf8.count + 1) * (pattern.utf8.count + 1)
-            return work <= LoomRegex.workLimit ? work : 0
+            guard args.count >= 2, let text = args[0].asString, let pattern = args[1].asString else { return 0 }
+            return LoomRegex.evaluationCost(inputBytes: text.utf8.count, pattern: pattern)
         case .count:
             if case let .string(s)? = args.first { return s.utf8.count >> 5 }
             return 0
@@ -641,6 +652,9 @@ public enum VM {
             guard hi > lo else { return 0 }
             let (length, overflow) = hi.subtractingReportingOverflow(lo)
             return (overflow ? collectionLimit : Swift.min(length, collectionLimit)) >> 4
+        case .entries:
+            if case let .record(r)? = args.first { return r.count }
+            return 0
         case .sort, .keys:
             let n = args.first.map { size($0) } ?? 0
             return n * Swift.max(1, Int.bitWidth - (n << 4).leadingZeroBitCount)
@@ -818,7 +832,7 @@ public enum VM {
                 switch op {
                 case .not: stack.append(.bool(!v.isTruthy))
                 case .neg:
-                    if case let .int(i) = v { stack.append(.int(0 &- i)) } else { stack.append(.double(-(v.asDouble ?? 0))) }
+                    if case let .int(i) = v, i != .min { stack.append(.int(0 &- i)) } else { stack.append(.double(-(v.asDouble ?? 0))) }
                 }
             case let .binary(op):
                 let b = pop(&stack, bottom)
@@ -859,7 +873,7 @@ public enum VM {
                     steps += cost(fn, args)
                     if steps > stepLimit {
                         r = .null
-                    } else if fn == .contains, let result = stack.membership.lookup(args, site: pc) {
+                    } else if fn == .contains, n == 2, let result = stack.membership.lookup(args[0], args[1], site: pc) {
                         r = result
                     } else {
                         r = call(fn, args, env)
@@ -1108,14 +1122,15 @@ public enum VM {
             case .find: if r.isTruthy { return item }
             case .findIndex: if r.isTruthy { return .int(i) }
             case .minBy, .maxBy:
-                if best == .null || (compare(r, best).map { op == .minBy ? $0 < 0 : $0 > 0 } ?? false) {
+                if r != .null, best == .null || (compare(r, best).map { op == .minBy ? $0 < 0 : $0 > 0 } ?? false) {
                     best = r
                     acc = item
                 }
             case .reduce: stack.set(x - 1, r)
             case .groupBy:
                 steps += cost(item)
-                guard steps <= stepLimit, !r.isCollection, !r.isNull else { return nil }
+                guard steps <= stepLimit else { return nil }
+                guard !r.isCollection, !r.isNull else { return .null }
                 grouped[r.text, default: []].append(item)
             }
         }
@@ -1141,6 +1156,11 @@ public enum VM {
     }
 
     static let entryShape = LoomShape.builder(["key", "value"])
+
+    static func entries(_ value: Value) -> Value {
+        guard case let .record(record) = value else { return value }
+        return .list(record.map { entryShape.make(.string($0.key), $0.value) })
+    }
 
     @inline(__always)
     static func field(_ base: Value, _ site: LoomFieldSite) -> Value {
@@ -1201,9 +1221,13 @@ public enum VM {
         case let (.int(x), .int(y)): return earlier ? x <= y : x < y
         case let (.string(x), .string(y)): return earlier ? x <= y : x < y
         default:
-            let order = compare(a, b) ?? 0
+            let order = sortOrder(a, b)
             return order == 0 ? earlier : order < 0
         }
+    }
+
+    static func sortOrder(_ a: Value, _ b: Value) -> Int {
+        compare(a, b) ?? (a.isNull ? 1 : 0) - (b.isNull ? 1 : 0)
     }
 
     static func compare(_ a: Value, _ b: Value) -> Int? {
@@ -1348,7 +1372,7 @@ public enum VM {
         a.utf8.count + b.utf8.count > stringLimit ? .null : .string(a + b)
     }
 
-    static func fill(_ format: String, _ values: [String]) -> String? {
+    public static func fill(_ format: String, _ values: [String]) -> String? {
         guard format.utf8.count <= stringLimit else { return nil }
         let bytes = Array(format.utf8)
         var out: [UInt8] = []
@@ -1363,21 +1387,24 @@ public enum VM {
             return j > from ? (n, j) : nil
         }
 
-        func isConversion(_ j: Int) -> Bool {
-            j < bytes.count && (bytes[j] == UInt8(ascii: "@") || bytes[j] == UInt8(ascii: "d"))
+        func conversion(_ from: Int) -> Int? {
+            var j = from
+            while j < bytes.count, j - from < 2, bytes[j] == UInt8(ascii: "l") { j += 1 }
+            guard j < bytes.count, bytes[j] == UInt8(ascii: "d") || j == from && bytes[j] == UInt8(ascii: "@") else { return nil }
+            return j + 1
         }
 
         func replacement(at i: Int) -> (text: String, end: Int)? {
             if bytes[i] == UInt8(ascii: "%"), i + 1 < bytes.count {
                 if bytes[i + 1] == UInt8(ascii: "%") { return ("%", i + 2) }
-                if isConversion(i + 1), next < values.count {
+                if next < values.count, let end = conversion(i + 1) {
                     let value = values[next]
                     next += 1
-                    return (value, i + 2)
+                    return (value, end)
                 }
-                if let (n, end) = number(i + 1), end < bytes.count, bytes[end] == UInt8(ascii: "$"),
-                   isConversion(end + 1), n >= 1, n <= values.count {
-                    return (values[n - 1], end + 2)
+                if let (n, dollar) = number(i + 1), dollar < bytes.count, bytes[dollar] == UInt8(ascii: "$"),
+                   let end = conversion(dollar + 1), n >= 1, n <= values.count {
+                    return (values[n - 1], end)
                 }
             } else if bytes[i] == UInt8(ascii: "{"), let (n, end) = number(i + 1),
                       end < bytes.count, bytes[end] == UInt8(ascii: "}"), n < values.count {
@@ -1427,7 +1454,17 @@ public enum VM {
 
     static func contains(_ a0: Value, _ a1: Value) -> Value {
         switch a0 {
-        case let .list(l): return .bool(l.contains { equal($0, a1) })
+        case let .list(items):
+            if case let .int(target) = a1 {
+                return .bool(items.contains { item in
+                    switch item {
+                    case let .int(value): return value == target
+                    case let .double(value): return Int(exactly: value) == target
+                    default: return false
+                    }
+                })
+            }
+            return .bool(items.contains { equal($0, a1) })
         case let .string(s):
             return .bool(LoomText.contains(s, a1.text))
         case let .record(r): return .bool(r[a1.text] != nil)
@@ -1456,10 +1493,10 @@ public enum VM {
         case .upper: return LoomText.upper(a0)
         case .lower: return LoomText.lower(a0)
         case .min:
-            let vs = args.count == 1 ? (a0.asList ?? []) : Array(args)
+            let vs = (args.count == 1 ? (a0.asList ?? []) : Array(args)).filter { !$0.isNull }
             return vs.min { (compare($0, $1) ?? 0) < 0 } ?? .null
         case .max:
-            let vs = args.count == 1 ? (a0.asList ?? []) : Array(args)
+            let vs = (args.count == 1 ? (a0.asList ?? []) : Array(args)).filter { !$0.isNull }
             return vs.max { (compare($0, $1) ?? 0) < 0 } ?? .null
         case .abs:
             if case let .int(i) = a0, i != .min { return .int(Swift.abs(i)) }
@@ -1506,7 +1543,7 @@ public enum VM {
             if forms.count >= 3 {
                 idx = n10 == 1 && n100 != 11 ? 0 : (n10 >= 2 && n10 <= 4 && !(n100 >= 12 && n100 <= 14) ? 1 : 2)
             } else {
-                idx = n == 1 ? 0 : forms.count - 1
+                idx = n.magnitude == 1 ? 0 : forms.count - 1
             }
             let form = forms[idx].text
             let formBytes = form.utf8.count
@@ -1526,13 +1563,19 @@ public enum VM {
         case .first: return a0.asList?.first ?? .null
         case .last: return a0.asList?.last ?? .null
         case .sum:
-            guard let list = a0.asList else { return .int(0) }
             if args.count > 1 {
+                let items: [Value]
+                switch a0 {
+                case let .list(values): items = values
+                case let .record(entries): items = entries.map { entryShape.make(.string($0.key), $0.value) }
+                default: return .int(0)
+                }
                 let site = LoomFieldSite.make(a1.text)
                 var result: Value = .int(0)
-                for value in list { result = binary(.add, result, field(value, site)) }
+                for value in items { result = binary(.add, result, field(value, site)) }
                 return result
             }
+            guard let list = a0.asList else { return .int(0) }
             var total = 0
             for index in list.indices {
                 if case let .int(integer) = list[index] {
@@ -1561,7 +1604,7 @@ public enum VM {
             return .int(total)
         case .sort:
             guard let l = a0.asList else { return .null }
-            guard args.count > 1 else { return .list(l.sorted { (compare($0, $1) ?? 0) < 0 }) }
+            guard args.count > 1 else { return .list(l.sorted { sortOrder($0, $1) < 0 }) }
             let site = LoomFieldSite.make(a1.text)
             if (site.name == "upper" || site.name == "lower"), l.contains(where: { $0.asString != nil }) {
                 if l.allSatisfy({ value in
@@ -1574,10 +1617,10 @@ public enum VM {
                         return precedesASCII(lhs, rhs, upper: upper)
                     })
                 }
-                return .list(l.sorted { (compare(field($0, site), field($1, site)) ?? 0) < 0 })
+                return .list(l.sorted { sortOrder(field($0, site), field($1, site)) < 0 })
             }
             let keys = l.map { field($0, site) }
-            let order = l.indices.sorted { (compare(keys[$0], keys[$1]) ?? 0) < 0 }
+            let order = l.indices.sorted { sortOrder(keys[$0], keys[$1]) < 0 }
             return .list(order.map { l[$0] })
         case .reverse:
             if case let .string(s) = a0 { return string(String(s.reversed())) }
@@ -1603,8 +1646,8 @@ public enum VM {
         case .compact:
             let n = a0.asDouble ?? 0
             let absn = Swift.abs(n)
-            if absn >= 1_000_000_000 { return .string(String(format: "%.1fB", n / 1_000_000_000)) }
-            if absn >= 1_000_000 { return .string(String(format: "%.1fM", n / 1_000_000)) }
+            if absn >= 999_950_000 { return .string(String(format: "%.1fB", n / 1_000_000_000)) }
+            if absn >= 999_950 { return .string(String(format: "%.1fM", n / 1_000_000)) }
             if absn >= 10_000 { return .string(String(format: "%.1fK", n / 1000)) }
             return .string(Value.double(n).text)
         case .color:
@@ -1614,17 +1657,7 @@ public enum VM {
             guard n.count >= 3 else { return .null }
             return .string(ColorRef.rgba(ColorRef.hsl(n[0], n[1], n[2], n.count > 3 ? n[3] : 1)).string)
         case .substring:
-            let text = a0.text
-            let from = Swift.max(0, a1.asInt ?? 0)
-            guard let start = text.index(text.startIndex, offsetBy: from, limitedBy: text.endIndex) else {
-                return .string("")
-            }
-            guard args.count > 2, let to = args[2].asInt else {
-                return .string(String(text[start...]))
-            }
-            let length = Swift.max(from, to) - from
-            let end = text.index(start, offsetBy: length, limitedBy: text.endIndex) ?? text.endIndex
-            return .string(String(text[start..<end]))
+            return .string(LoomText.substring(a0.text, from: Swift.max(0, a1.asInt ?? 0), to: args.count > 2 ? args[2].asInt : nil))
         case .padStart, .padEnd:
             let s = a0.text
             let pad = args.count > 2 ? args[2].text : " "
@@ -1647,9 +1680,9 @@ public enum VM {
             guard let x = a0.asDouble, x >= 0 else { return .null }
             return .double(x.squareRoot())
         case .pow:
+            if case let .int(base) = a0, case let .int(exponent) = a1, let power = integerPower(base, exponent) { return .int(power) }
             guard let x = a0.asDouble, let y = a1.asDouble else { return .null }
             let r = Foundation.pow(x, y)
-            if case .int = a0, case let .int(e) = a1, e >= 0, r.magnitude < 9e15 { return .int(Int(r)) }
             return r.isFinite ? .double(r) : .null
         case .random:
             (env as? LoomSeedObserver)?.seed(a0.asInt ?? 0)
@@ -1665,12 +1698,15 @@ public enum VM {
     }
 
     static func colorValue(_ args: ValueBuffer) -> Value {
-        guard let first = args.first, let base = ColorRef(first) else { return .null }
+        guard let first = args.first, let base = ColorRef.operand(first) else { return .null }
         var c = base
         var rest = args.dropFirst()
         if let second = rest.first, case .string = second {
-            guard let dark = ColorRef(second) else { return .null }
-            c = .themed(base, dark)
+            guard var dark = ColorRef.operand(second) else { return .null }
+            var light = base
+            if case let .themed(side, _) = light { light = side }
+            if case let .themed(_, side) = dark { dark = side }
+            c = .themed(light, dark)
             rest = rest.dropFirst()
         }
         if case let .list(fixed)? = rest.first {
@@ -1680,6 +1716,6 @@ public enum VM {
             c = ColorRef.withOpacity(c, o)
         }
         let s = c.string
-        return s.utf8.count <= ColorRef.maxLength ? .string(s) : .null
+        return ColorRef.fits(s) ? .string(s) : .null
     }
 }

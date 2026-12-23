@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCompiler
 import LoomCore
 import LoomUI
@@ -106,6 +106,18 @@ public struct LoomDeveloperCommand {
         } ?? .app
         lazy var tools = LoomDeveloperTools(root: root, libraries: libraries, profile: profile, trust: trust)
         let scenario = values["--scenario"]
+        func number(_ name: String) throws -> Double? {
+            try values[name].map { value in
+                guard let number = Double(value) else { throw LoomToolError("\(name) takes a number") }
+                return number
+            }
+        }
+        func integer(_ name: String) throws -> Int? {
+            try values[name].map { value in
+                guard let number = Int(value) else { throw LoomToolError("\(name) takes an integer") }
+                return number
+            }
+        }
         func result(_ message: String, _ payload: [String: Any], ok: Bool = true) -> Result {
             Result(ok: ok, message: message, payload: payload)
         }
@@ -121,15 +133,8 @@ public struct LoomDeveloperCommand {
         switch command {
         case "new":
             try require(1...2)
-            let target = local(positionals.count == 2 ? positionals[1] : "example.\(positionals[0])")
-            var isDirectory: ObjCBool = false
-            let folder = target.deletingLastPathComponent()
-            if !FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory) {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                isDirectory = true
-            }
-            guard isDirectory.boolValue else { throw LoomToolError("not a folder: \(folder.path)") }
-            let paths = try scaffold(positionals[0], name: target.lastPathComponent, in: folder)
+            let paths = try LoomScaffold.create(kind: positionals[0], path: positionals.count == 2 ? positionals[1] : nil, in: currentDirectory)
+            let folder = paths[0].deletingLastPathComponent()
             let shown = folder.standardizedFileURL.path == currentDirectory.path ? paths.map(\.lastPathComponent) : paths.map(\.path)
             return result("Created \(shown.joined(separator: ", "))", ["files": paths.map(\.path)])
         case "check":
@@ -210,7 +215,7 @@ public struct LoomDeveloperCommand {
         case "record":
             try require(1...1)
             guard let anonymize = Bool(values["--anonymize"] ?? "false") else { throw LoomToolError("--anonymize takes true or false") }
-            let report = try tools.record(screen(positionals[0]), scenario: scenario, width: values["--width"].flatMap(Double.init), step: values["--step"].flatMap(Int.init) ?? -1, element: values["--element"], anonymize: anonymize)
+            let report = try tools.record(screen(positionals[0]), scenario: scenario, width: number("--width"), step: integer("--step") ?? -1, element: values["--element"], anonymize: anonymize)
             return result(String(decoding: try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]), as: UTF8.self), report)
         case "graph":
             try require(1...1)
@@ -240,12 +245,12 @@ public struct LoomDeveloperCommand {
             return result((["\(report.screens.count) screens, \(report.failed.count) failed"] + failures).joined(separator: "\n"), values["--output"] == nil ? try object(report) : ["screens": report.screens.count, "failed": report.failed])
         case "validate":
             try require(1...1)
-            let issues = try tools.validateLayout(screen(positionals[0]), scenario: scenario, width: values["--width"].flatMap(Double.init), inset: values["--inset"].flatMap(Double.init) ?? 0)
+            let issues = try tools.validateLayout(screen(positionals[0]), scenario: scenario, width: number("--width"), inset: number("--inset") ?? 0)
             return result(String(decoding: try JSONSerialization.data(withJSONObject: issues, options: [.sortedKeys]), as: UTF8.self), ["findings": issues])
         case "query":
             try require(2...2)
-            let rows = try tools.tree(screen(positionals[0]), scenario: scenario, width: values["--width"].flatMap(Double.init), analysis: true)
-            let payload = try LoomElementIndex(rows).query(positionals[1], tokens: values["--tokens"].flatMap(Int.init) ?? 2000)
+            let rows = try tools.tree(screen(positionals[0]), scenario: scenario, width: number("--width"), analysis: true)
+            let payload = try LoomElementIndex(rows).query(positionals[1], tokens: integer("--tokens") ?? 2000)
             return result(String(decoding: try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), as: UTF8.self), payload)
         case "diff":
             try require(2...2)
@@ -265,7 +270,7 @@ public struct LoomDeveloperCommand {
             return result(String(decoding: try JSONSerialization.data(withJSONObject: changes, options: [.sortedKeys]), as: UTF8.self), ["changes": changes])
         case "tree":
             try require(1...1)
-            let elements = try tools.tree(screen(positionals[0]), scenario: scenario, element: values["--element"], question: values["--question"], tokens: values["--tokens"].flatMap(Int.init), width: values["--width"].flatMap(Double.init))
+            let elements = try tools.tree(screen(positionals[0]), scenario: scenario, element: values["--element"], question: values["--question"], tokens: integer("--tokens"), width: number("--width"))
             if values["--question"] != nil {
                 return result(String(decoding: try JSONSerialization.data(withJSONObject: elements, options: [.sortedKeys]), as: UTF8.self), ["elements": elements])
             }
@@ -329,117 +334,8 @@ public struct LoomDeveloperCommand {
         LoomHostProfile.current.tooling.repositoryRoot(from: currentDirectory)
     }
 
-    private func checkFiles(_ path: URL?, root: URL?) throws -> [URL] {
-        func withSidecars(_ screen: URL) -> [URL] {
-            let stem = screen.deletingPathExtension()
-            let companions = ["test.loom", "mock.loom", "mock.json"].map(stem.appendingPathExtension)
-            return [screen] + companions.filter { FileManager.default.fileExists(atPath: $0.path) }
-        }
-        var directory: ObjCBool = false
-        if let path, FileManager.default.fileExists(atPath: path.path, isDirectory: &directory), !directory.boolValue {
-            return path.pathExtension == "loom" && !path.deletingPathExtension().lastPathComponent.hasSuffix(".test") &&
-                !path.deletingPathExtension().lastPathComponent.hasSuffix(".mock") ? withSidecars(path) : [path]
-        }
-        if path == nil, let root {
-            let screens = LoomDirectoryHost.repositoryScreens(root: root)
-            guard !screens.isEmpty else { throw LoomToolError("no Loom screens in \(root.path)") }
-            return screens.values.flatMap(withSidecars).sorted { $0.path < $1.path }
-        }
-        let folder = path ?? currentDirectory
-        let files = walk(folder) { $0.pathExtension == "loom" || $0.lastPathComponent.hasSuffix(".mock.json") }
-        guard !files.isEmpty else { throw LoomToolError("no Loom sources in \(folder.path)") }
-        return files
-    }
-
     private func walk(_ folder: URL, matching: (URL) -> Bool) -> [URL] {
-        let walker = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [], options: [.skipsHiddenFiles, .skipsPackageDescendants])
-        var urls: [URL] = []
-        while let url = walker?.nextObject() as? URL {
-            if ["submodules", "third-party", "node_modules"].contains(url.lastPathComponent) { walker?.skipDescendants() }
-            if matching(url) { urls.append(url) }
-        }
-        return urls.sorted { $0.path < $1.path }
-    }
-
-    private func scaffold(_ kind: String, name: String, in folder: URL) throws -> [URL] {
-        guard ["screen", "component", "plugin"].contains(kind) else { throw LoomToolError("choose screen, component or plugin") }
-        guard LoomAgentTools.isValidScreenId(name), !["test", "mock", "default"].contains(name.split(separator: ".").last.map(String.init) ?? "") else {
-            throw LoomToolError("use a file name with letters, digits, dots, underscores or hyphens")
-        }
-        let type = name.split(whereSeparator: { ".-_".contains($0) }).map { $0.prefix(1).uppercased() + String($0.dropFirst()) }.joined()
-        let symbol = type.first?.isNumber == true ? "Loom" + type : type
-        let componentName = LoomSyntax.views.contains(symbol) ? "\(symbol)Component" : symbol
-        let body = "Text(label).id(\"title\")"
-        let view = kind == "component" ? "component \(componentName)(label) { \(body) }\n\(componentName)(label: label)" : "VStack { \(body) }.id(\"root\")"
-        var files = [
-            ("\(name).loom", "state label = \"Preview\"\n\(kind == "plugin" ? "meta plugin = \"\(name)\"\n" : "")\(view)\n"),
-            ("\(name).test.loom", "test \"renders the fixture\" { expect(element(\"title\").visible); expect(element(\"title\").text == \"Example\") }\n"),
-            ("\(name).mock.json", "{\n  \"state\": {\"label\": \"Example\"},\n  \"scenarios\": {\"dark\": {\"theme\": \"dark\"}}\n}\n")
-        ]
-        if kind == "plugin" {
-            files.append(("\(symbol)Plugin.swift", """
-            import AppKit
-            import LoomCore
-            import LoomUI
-
-            final class \(symbol)Plugin: LoomViewPlugin {
-                static let install: Void = LoomPlugins.register { _, document in
-                    document.meta["plugin"]?.asString == "\(name)" ? \(symbol)Plugin() : nil
-                }
-
-                func didRender(_ view: LoomView) {}
-                func transform(for element: Element) -> CATransform3D? { nil }
-                func mouseDown(_ view: LoomView, at point: CGPoint, event: NSEvent) -> Bool { false }
-                func mouseDragged(_ view: LoomView, at point: CGPoint) -> Bool { false }
-                func mouseUp(_ view: LoomView, at point: CGPoint) -> Bool { false }
-                func detach(_ view: LoomView) {}
-            }
-
-            """))
-        }
-        let paths = files.map { folder.appendingPathComponent($0.0) }
-        if let existing = paths.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
-            throw LoomToolError("already exists: \(existing.path)")
-        }
-        var created: [URL] = []
-        do {
-            for (path, file) in zip(paths, files) {
-                try Data(file.1.utf8).write(to: path, options: .withoutOverwriting)
-                created.append(path)
-            }
-        } catch {
-            for path in created { try? FileManager.default.removeItem(at: path) }
-            throw error
-        }
-        return paths
-    }
-
-    private struct CheckIssue {
-        let file: String
-        let line: Int?
-        let column: Int?
-        let severity: String
-        let message: String
-
-        init(file: String, line: Int? = nil, column: Int? = nil, severity: String, message: String) {
-            self.file = file
-            self.line = line
-            self.column = column
-            self.severity = severity
-            self.message = message
-        }
-
-        var formattedLine: String {
-            let location = line.map { ":\($0)" + (column.map { $0 > 0 ? ":\($0)" : "" } ?? "") } ?? ""
-            return "\(file)\(location) \(message)"
-        }
-
-        var dictionary: [String: Any] {
-            var dict: [String: Any] = ["file": file, "severity": severity, "message": message]
-            if let line { dict["line"] = line }
-            if let column { dict["column"] = column }
-            return dict
-        }
+        LoomPortableCheck.walk(folder, matching: matching)
     }
 
     private struct FindReferences {
@@ -518,104 +414,17 @@ public struct LoomDeveloperCommand {
     }
 
     private func runCheck(_ path: URL?, root: URL?, tools: LoomDeveloperTools) throws -> Result {
-        let files = try checkFiles(path, root: root)
-        var issues: [CheckIssue] = []
-        var nodes = 0
-        var checked = 0
-        var skipped = 0
-        var previousScreen: (url: URL, document: Document)?
-        for file in files {
-            do {
-                if file.lastPathComponent.hasSuffix(".test.loom") {
-                    let source = try String(contentsOf: file, encoding: .utf8)
-                    let tests = try LoomFixtureBlock.parse(source, keyword: "test")
-                    guard !tests.isEmpty else { throw LoomToolError("expected at least one test") }
-                    let testIssues = checkTestCommands(tests, file: file)
-                    if !testIssues.isEmpty {
-                        issues += testIssues
-                        continue
-                    }
-                } else if file.lastPathComponent.hasSuffix(".mock.loom") || file.lastPathComponent.hasSuffix(".mock.json") {
-                    let screen = file.deletingPathExtension().deletingPathExtension().appendingPathExtension("loom")
-                    let doc: Document
-                    do {
-                        if let previousScreen, previousScreen.url == screen.standardizedFileURL {
-                            doc = previousScreen.document
-                        } else {
-                            doc = try tools.compile(screen)
-                        }
-                    } catch let error as CompileError {
-                        if files.contains(where: { $0.standardizedFileURL.path == screen.standardizedFileURL.path }) {
-                            skipped += 1
-                            issues.append(CheckIssue(file: file.path, severity: "skipped", message: "skipped: \(screen.lastPathComponent) does not compile"))
-                        } else {
-                            issues.append(CheckIssue(file: error.file ?? screen.path, line: error.line, column: error.column, severity: "error", message: error.message))
-                        }
-                        continue
-                    }
-                    let scenarios = try LoomScenarioFile.load(beside: screen)
-                    for name in scenarios.names {
-                        do {
-                            try scenarios.resolve(name).validate(document: doc, registry: tools.registry)
-                        } catch {
-                            throw LoomToolError("\(name): \(error)")
-                        }
-                    }
-                } else {
-                    previousScreen = nil
-                    func checkLocalization(_ references: [(key: String, line: Int)]) {
-                        for reference in references where tools.strings[reference.key] == nil {
-                            issues.append(CheckIssue(file: file.path, line: reference.line, severity: "error", message: "unknown localization key \(reference.key)"))
-                        }
-                    }
-                    do {
-                        let doc = try tools.compile(file, localizationReferences: tools.strings.isEmpty ? nil : checkLocalization) { warning in
-                            issues.append(CheckIssue(file: warning.file ?? file.path, line: warning.line, column: warning.column, severity: warning.strict ? "error" : "warning", message: warning.message))
-                        }
-                        previousScreen = (file.standardizedFileURL, doc)
-                        nodes += doc.nodes.count
-                    } catch let error as CompileError where error.isViewlessModule {}
-                }
-                checked += 1
-            } catch let error as CompileError {
-                issues.append(CheckIssue(file: error.file ?? file.path, line: error.line, column: error.column, severity: "error", message: error.message))
-            } catch {
-                issues.append(CheckIssue(file: file.path, severity: "error", message: String(describing: error)))
-            }
-        }
-        var sources: [String: String] = [:]
-        func excerpt(_ issue: CheckIssue) -> String? {
-            guard let line = issue.line, let column = issue.column, column > 0 else { return nil }
-            if sources[issue.file] == nil { sources[issue.file] = (try? String(contentsOfFile: issue.file, encoding: .utf8)) ?? "" }
-            return sources[issue.file].flatMap { CompileError.excerpt($0, line: line, column: column) }
-        }
-        let lines = issues.prefix(12).map { issue in
-            excerpt(issue).map { issue.formattedLine + "\n" + $0.split(separator: "\n").map { "    " + $0 }.joined(separator: "\n") } ?? issue.formattedLine
-        }
-        let errors = issues.filter { $0.severity == "error" }.count
-        let sidecars = files.filter { file in [".test.loom", ".mock.loom", ".mock.json"].contains { file.lastPathComponent.hasSuffix($0) } }.count
-        let counts = sidecars > 0 ? " (\(files.count - sidecars) screens, \(sidecars) sidecars)" : ""
-        let summary = "Checked \(checked)/\(files.count) files\(counts), \(errors) errors, \(issues.count - errors - skipped) warnings" + (skipped > 0 ? ", \(skipped) skipped" : "")
-        return Result(ok: errors == 0, message: ([summary] + lines).joined(separator: "\n"),
-                      payload: ["files": files.count, "checked": checked, "nodes": nodes, "issues": issues.map(\.dictionary)])
-    }
-
-    private func checkTestCommands(_ tests: [LoomFixtureBlock], file: URL) -> [CheckIssue] {
-        var issues: [CheckIssue] = []
-        for test in tests {
-            for (index, step) in test.steps.enumerated() {
-                let message: String
-                if LoomScenario.testSetupCommands.contains(step.name) {
-                    guard index != 0 else { continue }
-                    message = "\(step.name) must be the first step of a test"
-                } else {
-                    guard !LoomScenario.actionCommands.contains(step.name) else { continue }
-                    message = LoomScenario.unknownTestCommand(step.name)
-                }
-                issues.append(CheckIssue(file: file.path, line: step.line, severity: "error", message: message))
-            }
-        }
-        return issues
+        let report = try LoomPortableCheck.check(
+            path: path,
+            root: root,
+            currentDirectory: currentDirectory,
+            profile: tools.profile,
+            registry: tools.registry,
+            trust: tools.trust,
+            strings: tools.strings,
+            theme: tools.themeVocabulary
+        )
+        return Result(ok: report.ok, message: report.message, payload: report.payload)
     }
 
     private func runShotAll(_ file: URL, folder: URL, rightToLeft: Bool, tools: LoomDeveloperTools) throws -> Result {

@@ -67,6 +67,33 @@ final class BoxModelRenderTests: XCTestCase {
         _ = window
     }
 
+    func testDrawnBorderFollowsTheInsetCornersAndDisappearsAtZeroWidth() throws {
+        let (view, window) = try render("""
+        state width = 1
+        state ink = "#ff0000"
+        VStack {
+            Rect().frame(width: 31, height: 15).cornerRadius(2.5, curve: "drawn").border(ink, width: width).id("badge")
+        }
+        """)
+        let layer = try XCTUnwrap(element(view, id: "badge").renderObject as? LoomLayer)
+        let border = try XCTUnwrap(layer.sublayers?.first { $0 is LoomBorderLayer } as? LoomBorderLayer)
+        let path = try XCTUnwrap(border.path)
+        XCTAssertEqual(layer.borderWidth, 0)
+        XCTAssertEqual(border.lineWidth, 1)
+        XCTAssertEqual(path.boundingBoxOfPath, CGRect(x: 0.5, y: 0.5, width: 30, height: 14))
+        XCTAssertFalse(path.contains(CGPoint(x: 0.6, y: 0.6)))
+        XCTAssertTrue(path.contains(CGPoint(x: 0.6, y: 7.5)))
+        view.runtime.set("ink", .string("#0000ff"))
+        view.runtime.set("width", .double(0.25))
+        view.updateNow()
+        XCTAssertEqual(border.strokeColor?.components?.prefix(3), [0, 0, 1])
+        XCTAssertEqual(border.lineWidth, view.renderer.grid.stroke(0.25))
+        view.runtime.set("width", .int(0))
+        view.updateNow()
+        XCTAssertNil(border.superlayer)
+        _ = window
+    }
+
     func testCornersBordersAndDash() throws {
         let (view, window) = try render("""
         VStack {
@@ -147,5 +174,26 @@ final class BoxModelRenderTests: XCTestCase {
         app.runtime.set("clamp", .bool(true))
         app.updateNow()
         XCTAssertEqual(layer.cornerRadius, 9.5)
+    }
+
+    func testADashedBorderFollowsACircle() throws {
+        let (view, window) = try render("""
+        state dashed = true
+        VStack { Circle().fill(.yellow).border(.blue, 2, dash: dashed ? [4, 2] : []).frame(width: 40, height: 40).id("ring") }
+        """)
+        let layer = try XCTUnwrap(element(view, id: "ring").renderObject as? LoomLayer)
+        let border = try XCTUnwrap(layer.sublayers?.first { $0 is LoomBorderLayer } as? LoomBorderLayer)
+        XCTAssertEqual(border.lineDashPattern, [4, 2])
+        XCTAssertEqual(border.lineWidth, 2)
+        XCTAssertEqual(layer.borderWidth, 0)
+        let path = try XCTUnwrap(border.path)
+        XCTAssertEqual(path.boundingBoxOfPath, CGRect(x: 1, y: 1, width: 38, height: 38))
+        XCTAssertFalse(path.contains(CGPoint(x: 5, y: 5)))
+        XCTAssertEqual(layer.cornerRadius, 20)
+        view.runtime.set("dashed", .bool(false))
+        view.updateNow()
+        XCTAssertNil(border.superlayer)
+        XCTAssertEqual(layer.borderWidth, 2)
+        _ = window
     }
 }

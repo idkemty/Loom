@@ -63,6 +63,37 @@ final class ViewThatFitsTests: XCTestCase {
         XCTAssertFalse(tile.isInactiveAlternative)
     }
 
+    func testSwitchingGroupedAlternativesReleasesTheFieldEditor() throws {
+        let view = try make("""
+        state draft = "Sample"
+        ViewThatFits {
+            Group {
+                TextField("Message", text: $draft).frame(minWidth: 480).id("editor")
+                TextField("Compact", text: $draft).id("editor")
+            }
+        }
+        """, width: 600, height: 100)
+        let window = try XCTUnwrap(view.window)
+        let wide = try XCTUnwrap(view.element(id: "editor"))
+        XCTAssertTrue(view.focusField(id: "editor"))
+        XCTAssertEqual(view.focusedFieldId, "editor")
+        let editor = try XCTUnwrap(window.firstResponder)
+
+        window.setContentSize(CGSize(width: 350, height: 100))
+        view.updateNow()
+        XCTAssertFalse(window.firstResponder === editor)
+        XCTAssertNil(view.focusedFieldId)
+        XCTAssertFalse(view.element(id: "editor") === wide)
+        XCTAssertTrue(view.focusField(id: "editor"))
+
+        window.setContentSize(CGSize(width: 600, height: 100))
+        view.updateNow()
+        XCTAssertNil(view.focusedFieldId)
+        XCTAssertTrue(view.element(id: "editor") === wide)
+        XCTAssertTrue(view.focusField(id: "editor"))
+        XCTAssertEqual(view.runtime.value(of: "draft"), .string("Sample"))
+    }
+
     func testWideViewChoosesTheFirstAlternative() throws {
         let view = try make(buttons, width: 700, height: 300)
         XCTAssertNotNil(view.element(id: "only-wide"))
@@ -157,5 +188,16 @@ final class ViewThatFitsTests: XCTestCase {
         XCTAssertNil(view.element(id: "wide"))
         let column = try XCTUnwrap(view.element(id: "column"))
         XCTAssertEqual(column.frame.height, 72, accuracy: 0.5)
+    }
+
+    func testFindTappableSkipsTransparentViews() throws {
+        let view = try make("""
+        VStack {
+            VStack { Button("Continue") { }.id("faded") }.opacity(0)
+            Button("Continue") { }.id("shown")
+        }
+        """, width: 300, height: 200)
+        XCTAssertEqual(view.findTappable("Continue")?.style.id, "shown")
+        XCTAssertNil(view.findTappable("faded"))
     }
 }

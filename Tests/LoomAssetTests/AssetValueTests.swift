@@ -4,6 +4,14 @@ import LoomAssetWire
 import XCTest
 
 final class AssetValueTests: XCTestCase {
+    func testUTF16InputCannotHideDuplicateKeys() throws {
+        let text = "{\"x\":\"\u{0122}\",\"a\":1,\"a\":2,\"y\":\"\u{0122}\"}"
+        for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+            let data = try XCTUnwrap(text.data(using: encoding))
+            XCTAssertThrowsError(try LoomAssetJSONParser.parse(data, limits: .json, requiresRecord: false, uniqueKeys: true))
+        }
+    }
+
     func testMetadataParserRejectsDuplicateKeysLikeTheAppReader() throws {
         let limits = LoomAssetValuePayload.Limits.pluginMetadata
         for text in [#"{"a":1,"a":2}"#, #"{"a":1,"\u0061":2}"#, #"{"x":{"b":[],"b":null}}"#, #"[{"k":1,"k":1}]"#, #"{"a":[}"#] {
@@ -100,6 +108,40 @@ final class AssetValueTests: XCTestCase {
                 XCTAssertEqual(try LoomAssetValuePayload.decode(reply, limits: .storeBlob), value)
             }
         }
+    }
+
+    func testStringsKeepALeadingByteOrderMark() throws {
+        let marked: LoomAssetValue = .record(["a": .int(1), "\u{feff}a": .string("\u{feff}hello")])
+        XCTAssertEqual(try LoomAssetValuePayload.decode(LoomAssetValuePayload.encode(marked, limits: .json), limits: .json), marked)
+        let stored = Data([5, 5, 0xef, 0xbb, 0xbf, 104, 105])
+        XCTAssertEqual(try LoomAssetLegacyStoreParser.parse(stored, blob: false, limits: .storeRegistry), .string("\u{feff}hi"))
+        for bytes: [UInt8] in [[0xff], [0xf0, 0x9f, 0x98], [0xed, 0xa0, 0x80], [0xef, 0xbb, 0xbf, 0x80]] {
+            let invalid = Data([5, UInt8(bytes.count)] + bytes)
+            XCTAssertThrowsError(try LoomAssetLegacyStoreParser.parse(invalid, blob: false, limits: .storeRegistry))
+        }
+    }
+
+    func testFractionsKeepEveryDigit() throws {
+        let numbers = [0.1 + 0.2, 0.8414709848078965, 55.755826000000006, -122.41941550000001, 0.9999999999999999]
+        let input = try JSONEncoder().encode(numbers)
+        XCTAssertEqual(try LoomAssetJSONParser.parse(input, limits: .json, requiresRecord: false),
+                       .list(numbers.map(LoomAssetValue.double)))
+    }
+
+    func testStoreBlobHoldsSeveralLongLists() throws {
+        let list = Data([6, 0xe0, 0xd4, 3]) + Data(count: 60_000)
+        let blob = Data("LST1".utf8) + Data([2, 1, 97]) + list + Data([1, 98]) + list
+        let nulls = LoomAssetValue.list(Array(repeating: .null, count: 60_000))
+        let value = try LoomAssetLegacyStoreParser.parse(blob, blob: true, limits: .storeBlob)
+        XCTAssertEqual(value, .record(["a": nulls, "b": nulls]))
+        let reply = try LoomAssetValuePayload.encode(value, limits: .storeBlob)
+        XCTAssertEqual(try LoomAssetValuePayload.decode(reply, limits: .storeBlob), value)
+        let operation = LoomAssetServiceInterface.Operation.storeBlob
+        XCTAssertLessThanOrEqual(reply.count, operation.replyBytes(forInput: blob.count))
+        XCTAssertEqual(operation.replyBytes(forInput: operation.maxInputBytes), operation.maxReplyBytes)
+        let ordinary = 200_000
+        XCTAssertLessThanOrEqual(LoomAssetServiceInterface.maxRequests * (ordinary + operation.replyBytes(forInput: ordinary)),
+                                 LoomAssetServiceInterface.maxPendingBytes)
     }
 
     private func mutate(_ source: Data, seed: UInt64, mode: Int) -> Data {

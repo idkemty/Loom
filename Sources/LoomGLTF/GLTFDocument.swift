@@ -15,6 +15,7 @@ struct GLTFNode {
     var r: GF4
     var s: GF3
     var weights: [Float]?
+    var instances: GLTFInstances?
 }
 
 struct GLTFSkin {
@@ -24,7 +25,7 @@ struct GLTFSkin {
 
 struct GLTFJointEntry {
     let node: Int
-    let inverseBind: GM4
+    var inverseBind: GM4
     let name: String
     let parent: Int32
 }
@@ -50,6 +51,7 @@ struct GLTFDocument {
     var skinJointMap: [[UInt16]] = []
     var textures: [ModelPreviewPayload.Texture] = []
     var textureForImage: [Int: Int32] = [:]
+    private var baseColorUV: [Int: GLTFTextureCoordinates] = [:]
     private var metalRoughAverages: [Int: (Float, Float)] = [:]
     var textureBytes = 0
     var vertexTotal = 0
@@ -82,8 +84,13 @@ struct GLTFDocument {
         for n in order where inScene[n] {
             guard let meshIndex = nodes[n].mesh else { continue }
             let primitives = try J.list(meshesJSON[meshIndex], "primitives", max: limits.maxMeshes, what: "primitives")
+            let instances = nodes[n].instances
+            let copies = instances?.count ?? 1
+            var transforms: [GM4] = []
             for (pi, p) in primitives.enumerated() {
-                guard var mesh = try primitive(p, node: n, meshIndex: meshIndex, primitiveIndex: pi) else { continue }
+                let what = "mesh \(meshIndex) primitive \(pi)"
+                guard var mesh = try primitive(p, node: n, meshIndex: meshIndex, what: what, copies: copies) else { continue }
+                guard copies <= limits.maxMeshes - meshes.count else { throw GLTFError.limitExceeded("more than \(limits.maxMeshes) primitives") }
                 if mesh.material < 0 {
                     if defaultMaterial < 0 {
                         defaultMaterial = Int32(materials.count)
@@ -91,8 +98,16 @@ struct GLTFDocument {
                     }
                     mesh.material = defaultMaterial
                 }
-                meshes.append(mesh)
-                guard meshes.count <= limits.maxMeshes else { throw GLTFError.limitExceeded("more than \(limits.maxMeshes) primitives") }
+                if let instances {
+                    if transforms.isEmpty { transforms = try instances.transforms(store: store, world: bindTransform(for: n)) }
+                    for transform in transforms {
+                        var copy = mesh
+                        try bake(&copy, transform: transform, what: what)
+                        meshes.append(copy)
+                    }
+                } else {
+                    meshes.append(mesh)
+                }
             }
         }
         guard !meshes.isEmpty else { throw GLTFError.malformed("model has no triangle meshes") }
@@ -153,7 +168,8 @@ struct GLTFDocument {
             }
             let mesh = try J.optionalIndex(o, "mesh", below: Int.max, what: "node \(i)")
             let skin = try J.optionalIndex(o, "skin", below: Int.max, what: "node \(i)")
-            nodes.append(GLTFNode(name: GLTFNames.sanitize(J.string(o["name"]), fallback: "node\(i)", maxBytes: limits.maxNameBytes), children: children, mesh: mesh, skin: skin, t: t, r: r, s: s, weights: weights))
+            let instances = try GLTFInstances(node: o, index: i, store: store)
+            nodes.append(GLTFNode(name: GLTFNames.sanitize(J.string(o["name"]), fallback: "node\(i)", maxBytes: limits.maxNameBytes), children: children, mesh: mesh, skin: skin, t: t, r: r, s: s, weights: weights, instances: instances))
         }
         let meshCount = (J.array(json["meshes"]))?.count ?? 0
         let skinCount = (J.array(json["skins"]))?.count ?? 0
@@ -255,19 +271,30 @@ struct GLTFDocument {
             joints.append(GLTFJointEntry(node: n, inverseBind: GLTFMath.safeInverse(global[n]), name: nodes[n].name, parent: p))
             guard joints.count <= limits.maxJoints else { throw GLTFError.limitExceeded("more than \(limits.maxJoints) joints") }
         }
+        var claimed = Set<Int>()
+        for n in order where inScene[n] {
+            guard let mesh = nodes[n].mesh else { continue }
+            let primitives = try J.list(meshesJSON[mesh], "primitives", max: limits.maxMeshes, what: "primitives")
+            let isSkinned = nodes[n].skin != nil && primitives.allSatisfy {
+                let attributes = J.object($0["attributes"])
+                return attributes?["JOINTS_0"] != nil && attributes?["WEIGHTS_0"] != nil
+            }
+            if !isSkinned { claimed.insert(rigidJoint(for: n)) }
+        }
         skinJointMap = [[UInt16]](repeating: [], count: skins.count)
         for s in usedSkins.sorted() {
             var map = [UInt16](repeating: 0, count: skins[s].joints.count)
             for (k, node) in skins[s].joints.enumerated() {
                 let ibm = skins[s].inverseBind[k]
                 guard GLTFMath.isFinite(ibm) else { throw GLTFError.malformed("skin \(s) inverse bind matrix is not finite") }
+                if claimed.insert(canonical[node]).inserted { joints[canonical[node]].inverseBind = ibm }
                 if let found = nodeJoints[node].first(where: { GLTFMath.close(joints[$0].inverseBind, ibm) }) {
                     map[k] = UInt16(found)
                     continue
                 }
                 let base = joints[canonical[node]]
                 let suffix = "~\(s)"
-                let name = GLTFNames.sanitize(String(base.name.prefix(max(1, limits.maxNameBytes / 2))) + suffix, fallback: "joint\(joints.count)", maxBytes: limits.maxNameBytes)
+                let name = GLTFNames.sanitize(base.name, fallback: "joint\(joints.count)", maxBytes: max(1, limits.maxNameBytes / 2)) + suffix
                 nodeJoints[node].append(joints.count)
                 map[k] = UInt16(joints.count)
                 joints.append(GLTFJointEntry(node: node, inverseBind: ibm, name: name, parent: base.parent))
@@ -286,33 +313,44 @@ struct GLTFDocument {
         return -1
     }
 
-    private mutating func primitive(_ p: JObject, node: Int, meshIndex: Int, primitiveIndex: Int) throws -> ModelPreviewPayload.Mesh? {
-        let what = "mesh \(meshIndex) primitive \(primitiveIndex)"
+    private func bindTransform(for node: Int) -> GM4 {
+        let rigid = rigidJoint(for: node)
+        guard rigid >= 0 else { return global[node] }
+        let joint = joints[rigid].node
+        guard GLTFMath.finiteInverse(global[joint]) == nil else { return global[node] }
+        var transform = matrix_identity_float4x4
+        var n = node
+        while n != joint {
+            transform = GLTFMath.tqs(nodes[n].t, nodes[n].r, nodes[n].s) * transform
+            n = parent[n]
+        }
+        return GLTFMath.translation(global[joint].columns.3) * transform
+    }
+
+    private mutating func primitive(_ p: JObject, node: Int, meshIndex: Int, what: String, copies: Int) throws -> ModelPreviewPayload.Mesh? {
         let mode = p["mode"] == nil ? 4 : try J.index(p["mode"]).orThrow("\(what) mode")
         guard mode <= 6 else { throw GLTFError.malformed("\(what) mode is invalid") }
         guard mode >= 4 else { return nil }
         guard let attributes = J.object(p["attributes"]) else { throw GLTFError.malformed("\(what) has no attributes") }
         let accessorCount = store.accessors.count
         let posIndex = try J.requiredIndex(attributes, "POSITION", below: accessorCount, what: what)
-        var positions = try store.floats(posIndex, [.vec3], what: "\(what) POSITION")
         let vc = store.count(posIndex)
-        vertexTotal += vc
-        guard vertexTotal <= limits.maxVertices else { throw GLTFError.limitExceeded("more than \(limits.maxVertices) vertices") }
+        guard vc <= (limits.maxVertices - vertexTotal) / copies else { throw GLTFError.limitExceeded("more than \(limits.maxVertices) vertices") }
+        let indexAccessor = try J.optionalIndex(p, "indices", below: accessorCount, what: what)
+        let indexCount = indexAccessor.map { store.count($0) } ?? vc
+        let triangles = mode == 4 ? indexCount / 3 : max(0, indexCount - 2)
+        guard triangles <= (limits.maxTriangles - triangleTotal) / copies else { throw GLTFError.limitExceeded("more than \(limits.maxTriangles) triangles") }
+        vertexTotal += vc * copies
+        triangleTotal += triangles * copies
+        var positions = try store.floats(posIndex, [.vec3], what: "\(what) POSITION")
         var normals: [Float] = []
         if let ni = try J.optionalIndex(attributes, "NORMAL", below: accessorCount, what: what) {
             guard store.count(ni) == vc else { throw GLTFError.malformed("\(what) NORMAL count differs from POSITION") }
             normals = try store.floats(ni, [.vec3], what: "\(what) NORMAL")
         }
-        var uvs: [Float] = []
-        if let ti = try J.optionalIndex(attributes, "TEXCOORD_0", below: accessorCount, what: what) {
-            guard store.count(ti) == vc else { throw GLTFError.malformed("\(what) TEXCOORD_0 count differs from POSITION") }
-            uvs = try store.floats(ti, [.vec2], what: "\(what) TEXCOORD_0")
-            var k = 1
-            while k < uvs.count {
-                uvs[k] = 1 - uvs[k]
-                k += 2
-            }
-        }
+        let material = try J.optionalIndex(p, "material", below: materialsJSON.count, what: what)
+        let mapping = material.flatMap { baseColorUV[$0] }
+        let uvs = try GLTFTextureCoordinates.read(mapping, attributes: attributes, store: store, vertexCount: vc, what: what)
         var cards: [Float] = []
         if let ci = try J.optionalIndex(attributes, "_CARD", below: accessorCount, what: what) {
             guard store.count(ci) == vc else { throw GLTFError.malformed("\(what) _CARD count differs from POSITION") }
@@ -321,7 +359,7 @@ struct GLTFDocument {
         try applyMorphs(p, node: node, meshIndex: meshIndex, vertexCount: vc, positions: &positions, normals: &normals, what: what)
 
         var indices: [UInt32]
-        if let ii = try J.optionalIndex(p, "indices", below: accessorCount, what: what) {
+        if let ii = indexAccessor {
             guard store.element(ii) == .scalar else { throw GLTFError.malformed("\(what) indices are not scalars") }
             indices = try store.uints(ii, [.scalar], what: "\(what) indices")
             let bound = UInt32(vc)
@@ -331,14 +369,14 @@ struct GLTFDocument {
         }
         indices = GLTFMath.triangles(indices, mode: mode)
         guard !indices.isEmpty else { return nil }
-        triangleTotal += indices.count / 3
-        guard triangleTotal <= limits.maxTriangles else { throw GLTFError.limitExceeded("more than \(limits.maxTriangles) triangles") }
 
         var jointIndices: [UInt16] = []
         var jointWeights: [Float] = []
+        let transform: GM4?
         if let skin = nodes[node].skin, !skinJointMap[skin].isEmpty,
            let j0 = try J.optionalIndex(attributes, "JOINTS_0", below: accessorCount, what: what),
            let w0 = try J.optionalIndex(attributes, "WEIGHTS_0", below: accessorCount, what: what) {
+            transform = nil
             var sets = [(j0, w0)]
             if let j1 = try J.optionalIndex(attributes, "JOINTS_1", below: accessorCount, what: what),
                let w1 = try J.optionalIndex(attributes, "WEIGHTS_1", below: accessorCount, what: what) {
@@ -346,13 +384,8 @@ struct GLTFDocument {
             }
             (jointIndices, jointWeights) = try skinWeights(sets, map: skinJointMap[skin], vertexCount: vc, what: what)
         } else {
+            transform = bindTransform(for: node)
             let rigid = rigidJoint(for: node)
-            GLTFMath.bake(global[node], positions: &positions, normals: &normals, indices: &indices)
-            if !cards.isEmpty {
-                let m = global[node]
-                let scale = Float(pow(Double(abs(simd_determinant(simd_float3x3(SIMD3(m.columns.0.x, m.columns.0.y, m.columns.0.z), SIMD3(m.columns.1.x, m.columns.1.y, m.columns.1.z), SIMD3(m.columns.2.x, m.columns.2.y, m.columns.2.z))))), 1.0 / 3.0))
-                cards = cards.map { $0 * scale }
-            }
             if rigid >= 0 {
                 jointIndices = [UInt16](repeating: 0, count: vc * 4)
                 jointWeights = [Float](repeating: 0, count: vc * 4)
@@ -365,13 +398,35 @@ struct GLTFDocument {
                 }
             }
         }
-        for v in positions where !(abs(v) <= ModelPreviewPayload.maxPositionMagnitude) {
+        let materialIndex = Int32(material ?? -1)
+        var mesh = ModelPreviewPayload.Mesh(positions: positions, normals: normals, texcoords: uvs, indices: indices, material: materialIndex, jointIndices: jointIndices, jointWeights: jointWeights, name: nodes[node].name, cards: cards)
+        if nodes[node].instances == nil {
+            try bake(&mesh, transform: transform, what: what)
+        }
+        return mesh
+    }
+
+    private static func cardScale(_ m: GM4) -> Double {
+        let a0 = Double(m.columns.0.x), a1 = Double(m.columns.0.y), a2 = Double(m.columns.0.z)
+        let b0 = Double(m.columns.1.x), b1 = Double(m.columns.1.y), b2 = Double(m.columns.1.z)
+        let c0 = Double(m.columns.2.x), c1 = Double(m.columns.2.y), c2 = Double(m.columns.2.z)
+        let det = a0 * (b1 * c2 - b2 * c1) - b0 * (a1 * c2 - a2 * c1) + c0 * (a1 * b2 - a2 * b1)
+        return pow(abs(det), 1.0 / 3.0)
+    }
+
+    private func bake(_ mesh: inout ModelPreviewPayload.Mesh, transform: GM4?, what: String) throws {
+        if let m = transform {
+            GLTFMath.bake(m, positions: &mesh.positions, normals: &mesh.normals, indices: &mesh.indices)
+        }
+        if !mesh.cards.isEmpty {
+            let scale = transform.map(Self.cardScale) ?? 1.0
+            let limit = Double(ModelPreviewPayload.maxCardOffset)
+            mesh.cards = mesh.cards.map { Float(min(max(Double($0) * scale, -limit), limit)) }
+        }
+        for v in mesh.positions where !(abs(v) <= ModelPreviewPayload.maxPositionMagnitude) {
             guard v.isFinite else { throw GLTFError.malformed("\(what) positions are not finite") }
             throw GLTFError.limitExceeded("\(what) positions are beyond ±\(ModelPreviewPayload.maxPositionMagnitude)")
         }
-        var materialIndex: Int32 = -1
-        if let mi = try J.optionalIndex(p, "material", below: materialsJSON.count, what: what) { materialIndex = Int32(mi) }
-        return ModelPreviewPayload.Mesh(positions: positions, normals: normals, texcoords: uvs, indices: indices, material: materialIndex, jointIndices: jointIndices, jointWeights: jointWeights, name: nodes[node].name, cards: cards.map { min(max($0, -ModelPreviewPayload.maxCardOffset), ModelPreviewPayload.maxCardOffset) })
     }
 
     private func applyMorphs(_ p: JObject, node: Int, meshIndex: Int, vertexCount vc: Int, positions: inout [Float], normals: inout [Float], what: String) throws {
@@ -461,7 +516,11 @@ struct GLTFDocument {
         var metal = Float(J.number(pbr["metallicFactor"]) ?? 1)
         var rough = Float(J.number(pbr["roughnessFactor"]) ?? 1)
         var texture: Int32 = -1
-        if let info = J.object(pbr["baseColorTexture"]), let ti = J.index(info["index"]), ti < texturesJSON.count {
+        if let raw = pbr["baseColorTexture"] {
+            let what = "material \(index) baseColorTexture"
+            guard let info = J.object(raw) else { throw GLTFError.malformed("\(what) is invalid") }
+            let ti = try J.requiredIndex(info, "index", below: texturesJSON.count, what: what)
+            baseColorUV[index] = try GLTFTextureCoordinates(info: info, material: index)
             texture = try loadTexture(ti)
         }
         if let info = J.object(pbr["metallicRoughnessTexture"]), let ti = J.index(info["index"]), ti < texturesJSON.count,

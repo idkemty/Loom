@@ -23,7 +23,11 @@ final class AudioLiveStartTests: XCTestCase {
     }
 
     func tone() -> LoomAudioClip {
-        .mono(name: "tone", samples: (0..<24000).map { Float(sin(Double($0) * 2 * .pi * 440 / 48000)) * 0.2 })
+        let samples = (0..<24000).map { index -> Float in
+            let phase = Double(index) * 2 * Double.pi * 440 / 48000
+            return Float(sin(phase)) * 0.2
+        }
+        return .mono(name: "tone", samples: samples)
     }
 
     func wait(timeout: Double, until condition: () -> Bool) -> Bool {
@@ -47,6 +51,22 @@ final class AudioLiveStartTests: XCTestCase {
         XCTAssertTrue(wait(timeout: 2) { self.session.voices.contains { $0.active && $0.player.isPlaying } })
     }
 
+    func testTheMainThreadStaysFreeUntilTheFirstSoundAfterARestartPlays() {
+        var longest = 0.0
+        func timed<T>(_ work: () -> T) -> T {
+            let began = CACurrentMediaTime()
+            defer { longest = max(longest, CACurrentMediaTime() - began) }
+            return work()
+        }
+        XCTAssertTrue(timed { session.play(tone(), loop: true) })
+        let deadline = CACurrentMediaTime() + 3
+        while !timed({ session.voices.contains { $0.player.isPlaying } }), CACurrentMediaTime() < deadline {
+            timed { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.002)) }
+        }
+        XCTAssertTrue(session.voices.contains { $0.player.isPlaying })
+        XCTAssertLessThan(longest, 0.1, "the main thread waited \(Int(longest * 1000)) ms")
+    }
+
     func testStartWithdrawnBeforeTheOutputRendersNeverPlays() {
         XCTAssertTrue(session.play(tone(), key: "a"))
         session.stop(key: "a", fade: 0)
@@ -57,7 +77,7 @@ final class AudioLiveStartTests: XCTestCase {
 
     func testPendingStartIsDroppedWhenTheEngineStops() {
         XCTAssertTrue(session.play(tone()))
-        engine.engine.pause()
+        engine.driver.pause()
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
         XCTAssertEqual(engine.droppedStarts, 1)
         XCTAssertFalse(session.voices.contains { $0.player.isPlaying })

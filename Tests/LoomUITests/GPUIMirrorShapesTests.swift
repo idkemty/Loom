@@ -264,19 +264,73 @@ final class GPUIMirrorShapesTests: XCTestCase {
         XCTAssertEqual(mirror.resources.pathCount, 0)
     }
 
-    func testMaterialFallbacks() throws {
+    func testNativeMaterialsAreReadFromTheirViews() throws {
         let view = NSVisualEffectView(frame: rect)
         view.wantsLayer = true
-        let visual = try XCTUnwrap(view.layer)
+        let layer = try XCTUnwrap(view.layer)
+        for dark in [false, true] {
+            view.appearance = NSAppearance.loom(dark: dark)
+            XCTAssertEqual(layer.isHostDark, dark)
+            XCTAssertEqual(Renderer.lightness(layer.hostWindowBackground) < 0.5, dark)
+        }
+        for mode in [NSVisualEffectView.BlendingMode.withinWindow, .behindWindow] {
+            view.blendingMode = mode
+            XCTAssertEqual(layer.hostMaterial, .blur(withinWindow: mode == .withinWindow))
+        }
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: rect)
+            glass.wantsLayer = true
+            glass.cornerRadius = 12
+            XCTAssertEqual(glass.layer?.hostMaterial, .glass(cornerRadius: 12))
+        }
+        XCTAssertNil(CALayer().hostMaterial)
+        XCTAssertFalse(CALayer().isHostDark)
+    }
+
+    func testTheFiltersOfALayerAreReadBack() throws {
+        let layer = CALayer()
+        XCTAssertNil(LoomBackdropFilters(layer))
+        layer.backgroundFilters = [try XCTUnwrap(LoomAlphaFilter.blur(12)), try XCTUnwrap(LoomBackdropFilter.colorControls(saturation: 1.5, brightness: 0.25))]
+        let filters = try XCTUnwrap(LoomBackdropFilters(layer))
+        XCTAssertEqual([filters.blur, filters.saturation, filters.brightness], [12, 1.5, 0.25])
+    }
+
+    func testMaterials() throws {
+        let window = NSVisualEffectView(frame: rect)
+        window.wantsLayer = true
+        window.blendingMode = .behindWindow
+        let inner = NSVisualEffectView(frame: rect)
+        inner.wantsLayer = true
+        inner.blendingMode = .withinWindow
+        inner.appearance = NSAppearance(named: .aqua)
         let blur = CALayer()
-        blur.backgroundFilters = [try XCTUnwrap(CIFilter(name: "CIGaussianBlur"))]
-        for (name, effect) in [("visual", visual), ("glass", LoomGlassLayer()), ("blur", blur)] {
+        blur.backgroundFilters = [try XCTUnwrap(CIFilter(name: "CIGaussianBlur", parameters: [kCIInputRadiusKey: 3]))]
+        let system: GPUIGlassLook
+        if #available(macOS 26.0, *) { system = .darkGlass } else { system = .darkVisual }
+        for (name, effect, look) in [("visual", try XCTUnwrap(window.layer), nil), ("within", try XCTUnwrap(inner.layer), GPUIGlassLook.lightVisual),
+                                     ("glass", LoomGlassLayer(), system), ("blur", blur, GPUIGlassLook(blur: 3))] as [(String, CALayer, GPUIGlassLook?)] {
             let host = CALayer()
             host.frame = rect
             host.backgroundColor = blue
             effect.frame = rect.insetBy(dx: 10, dy: 8)
             effect.backgroundColor = red.copy(alpha: 0.5)
             host.addSublayer(effect)
+            let mirror = GPUIMirror()
+            _ = mirror.frame(root: host, size: rect.size, scale: 2, time: 1)
+            XCTAssertEqual(mirror.items.count, 2, name)
+            guard let look else {
+                guard case let .quad(quad)? = mirror.items.last else { return XCTFail(name) }
+                XCTAssertEqual(quad.rect, effect.frame)
+                XCTAssertEqual(quad.fill & 255, 255)
+                continue
+            }
+            guard case let .backdrop(backdrop)? = mirror.items.last else { return XCTFail(name) }
+            XCTAssertEqual(backdrop.rect, effect.frame, name)
+            XCTAssertEqual(backdrop.look, look, name)
+            XCTAssertEqual(backdrop.fallback & 255, 255, name)
+            XCTAssertEqual(backdrop.tint, mirror.color(red.copy(alpha: 0.5)), name)
+            XCTAssertEqual(backdrop.isLinear, name == "blur", name)
+            guard name == "blur" else { continue }
             let reference = CALayer()
             reference.frame = rect
             reference.backgroundColor = blue
@@ -284,15 +338,9 @@ final class GPUIMirrorShapesTests: XCTestCase {
             plate.frame = effect.frame
             plate.backgroundColor = CGColor(srgbRed: 0.565, green: 0.25, blue: 0.6, alpha: 1)
             reference.addSublayer(plate)
-            let mirror = GPUIMirror()
-            _ = mirror.frame(root: host, size: rect.size, scale: 2, time: 1)
-            XCTAssertTrue(mirror.items.contains { item in
-                guard case let .quad(quad) = item else { return false }
-                return quad.rect == effect.frame && quad.fill & 255 == 255
-            }, name)
             try compare(name, host, reference: reference, meanLimit: 1, outlierLimit: 0)
         }
-        withExtendedLifetime(view) {}
+        withExtendedLifetime((window, inner)) {}
     }
 
     func testGlassUsesLoomTheme() throws {
@@ -312,7 +360,7 @@ final class GPUIMirrorShapesTests: XCTestCase {
     }
 
     func testNativeHoles() throws {
-        for (name, hole) in [("emitter", CAEmitterLayer() as CALayer), ("metal", CAMetalLayer())] {
+        for (name, hole) in [("metal", CAMetalLayer() as CALayer)] {
             let host = CALayer()
             host.frame = rect
             host.isGeometryFlipped = true

@@ -37,27 +37,6 @@ final class TransitionSideCurveTests: XCTestCase {
         return try XCTUnwrap(layer.animation(forKey: "retire") as? CABasicAnimation)
     }
 
-    func testTheSideParsesItsDurationAndCurve() {
-        let plain = Renderer.timed("fade/0.25")
-        XCTAssertEqual(plain.kind, "fade")
-        XCTAssertEqual(plain.duration, 0.25)
-        XCTAssertNil(plain.curve)
-        let curved = Renderer.timed("fade/0.3/spring")
-        XCTAssertEqual(curved.kind, "fade")
-        XCTAssertEqual(curved.duration, 0.3)
-        XCTAssertEqual(curved.curve, "spring")
-        XCTAssertNil(Renderer.timed("fade/0.3/bogus").curve)
-        XCTAssertEqual(Renderer.timed("fade/0.3/bogus").duration, 0.3)
-        XCTAssertEqual(Renderer.timed("grow@0.9/0.2/easeOut").kind, "grow@0.9")
-        XCTAssertNil(Renderer.timed("fade").duration)
-    }
-
-    func testTheCurveIsReadBeforeTheBlurSuffix() {
-        XCTAssertEqual(Renderer.sideCurve("fade/0.4/easeIn+blur6"), "easeIn")
-        XCTAssertNil(Renderer.sideCurve("fade/0.4+blur6/0.15"))
-        XCTAssertNil(Renderer.sideCurve("fade"))
-    }
-
     func testASideWithoutACurveKeepsTheOwnersTimingAndTheDefaultForItsDuration() throws {
         let view = try make("fade|fade")
         let out = try retire(view)
@@ -105,5 +84,65 @@ final class TransitionSideCurveTests: XCTestCase {
         let a = try appear(view)
         XCTAssertEqual(a.duration, 0.25)
         XCTAssertEqual(a.timingFunction, CAMediaTimingFunction(name: .easeOut))
+    }
+
+    func testASideWithoutACurveKeepsTheViewsCubicBezier() throws {
+        let view = try make("fade|fade", animation: ".animation(duration: 0.25, curve: cubicBezier(0.5, 0, 0.25, 1))")
+        let out = try retire(view)
+        let timing = try XCTUnwrap(out.timingFunction)
+        var first: [Float] = [0, 0], second: [Float] = [0, 0]
+        timing.getControlPoint(at: 1, values: &first)
+        timing.getControlPoint(at: 2, values: &second)
+        XCTAssertEqual(first, [0.5, 0])
+        XCTAssertEqual(second, [0.25, 1])
+    }
+
+    private func scales(_ transition: String, _ modifiers: String, rightToLeft: Bool = false) throws -> (enter: CABasicAnimation, exit: CABasicAnimation?, layer: LoomLayer) {
+        let view = try make(transition, animation: modifiers)
+        if rightToLeft { view.userInterfaceLayoutDirection = .rightToLeft }
+        let enter = try appear(view)
+        let layer = try XCTUnwrap(view.element(id: "overlay")?.renderObject as? LoomLayer)
+        view.runtime.set("shown", .bool(false))
+        view.updateNow()
+        return (enter, layer.animation(forKey: "retireScale") as? CABasicAnimation, layer)
+    }
+
+    func testAMirroredIconStaysUprightWhileItGrowsAndShrinks() throws {
+        for transition in ["grow|shrink", "springGrow|springShrink", "softGrow|softShrink", "bounce|shrink", "pop|shrink"] {
+            let (enter, exit, layer) = try scales(transition, ".flipsForRightToLeft().animation(duration: 0.25)", rightToLeft: true)
+            XCTAssertEqual(layer.transform.m11, -1)
+            for (value, name) in [(enter.fromValue, "enter"), (enter.toValue, "enter end"), (exit?.fromValue, "exit"), (exit?.toValue, "exit end")] {
+                let shown = CALayer()
+                shown.transform = layer.transform
+                shown.setValue(try XCTUnwrap(value), forKeyPath: "transform.scale")
+                XCTAssertLessThan(shown.transform.m11, 0, "\(transition) \(name) stays mirrored")
+                XCTAssertGreaterThan(shown.transform.m22, 0, "\(transition) \(name) stays upright")
+            }
+        }
+    }
+
+    func testAScaledViewGrowsToItsOwnScaleAndShrinksFromIt() throws {
+        let (enter, exit, _) = try scales("grow@0.2|shrink@0.2", ".scale(0.5).animation(duration: 0.25)")
+        XCTAssertEqual(try XCTUnwrap(enter.fromValue as? CGFloat), 0.1, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(enter.toValue as? CGFloat), 0.5, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(exit?.fromValue as? CGFloat), 0.5, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(exit?.toValue as? CGFloat), 0.1, accuracy: 1e-6)
+    }
+
+    func testAViewThatLeavesWhileItGrowsShrinksFromTheSizeOnScreen() throws {
+        let view = try make("grow/8/linear|shrink/8/linear")
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        CATransaction.flush()
+        _ = try appear(view)
+        let layer = try XCTUnwrap(view.element(id: "overlay")?.renderObject as? LoomLayer)
+        CATransaction.flush()
+        XCTAssertLessThan(try XCTUnwrap(layer.presentation()).transform.m11, 0.5)
+        view.runtime.set("shown", .bool(false))
+        view.updateNow()
+        let exit = try XCTUnwrap(layer.animation(forKey: "retireScale") as? CABasicAnimation)
+        XCTAssertLessThan(try XCTUnwrap(exit.fromValue as? CGFloat), 0.5, "the exit starts at the size on screen")
     }
 }

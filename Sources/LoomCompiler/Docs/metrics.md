@@ -1,6 +1,6 @@
 # Exact metrics
 
-Sizes, timings, spring constants, formulas and formats of the built-in controls, scroll views, lists, text and images. Not needed to write a screen; read it when a view must match another renderer pixel for pixel or when you need the exact behaviour of a control. Each entry names the reference topic that documents the view or modifier itself.
+Sizes, timings, spring constants, formulas and formats of the built-in controls, scroll views, lists, text and images. Not needed to write a screen; read it to match another renderer pixel for pixel or for the exact behaviour of a control. Each entry names the reference topic that documents the view or modifier itself.
 
 [Controls](#controls) · [Lists and scroll](#lists-and-scroll) · [Text](#text) · [Images and SVG](#images-and-svg) · [Layout](#layout). Animation and surface effects are in the `effect-metrics` topic.
 
@@ -28,7 +28,7 @@ the scroll wheel over it moves it by `scrollingDeltaY`/track. Only vertical slid
 **Progress and seek bars:** `.linear([...])` on a `lineWidth` slider: `align` ("bottom" default, "center", "top"), `round`, `radius` (progress corner;
 the view's own `.cornerRadius` clips it and the hover fill), `minimum` (at least `lineWidth` wide), `fetching` + `fetchingColor` (default `disabledTrack`), `ranges: [[from, to]]` (buffered ranges, shown while they contain the value), `preview` + `previewColor`, `scrubber: "image"`, `live: false` (the bar follows the drag, `onChange` on release),
 `scrubUsesControlWidth: true` (hover and drag previews use the full-precision fraction across the control, while the progress value uses the inset track);
-`.playback(["duration", "begin", "offset", "speed", "seek"])` beside it is one render-server run of the width and scrubber, kept while the new position is within 0.2 s of the running one, and a run that has already ended draws its end state without adding an animation (a separate modifier, so a player tick reads one slot instead of rebuilding the `.linear` record);
+`.playback(["duration", "begin", "offset", "speed", "seek"])` beside it is one render-server run of the width and scrubber, kept while the new position is within 0.2 s of the running one, and a run that has already ended draws its end state without adding an animation;
 `.tint` is the progress, `.background` the container (clear by default), `.padding` the insets, `.hoverColor` the hover fill, `.animation(duration:, curve:)` animates value changes.
 
 ### onScrub phases
@@ -167,17 +167,20 @@ The scale pivots on the checkmark's bottom-right corner (translate(w/2, h/2) · 
 
 ### SVG support
 
-`Svg(…)` takes constant SVG text (starting with `<`) or a file name. The compiler looks next to the `.loom` source (`loomc`) or uses the host resolver (main bundle by default). Names must be relative and contain no `..`.
-Compilation parses and validates SVG, storing vector data in the `.loomb` once per identical drawing. There is no runtime parsing. Only documents using `Svg` carry this section. A one-axis `frame` (including a percentage) preserves the drawing's aspect ratio.
+`Svg(…)` takes literal SVG (`<…>`) or a relative path without `..`, resolved beside the `.loom` file by `loomc` or by the host (default: main bundle).
+Each drawing is validated and compiled once per `.loomb`. A one-axis `frame`, even in percent, keeps its aspect ratio.
 
-- **Drawn:** `path` (the whole path grammar;
-  arcs become cubic curves), `rect` (with `rx`/`ry`), `circle`, `ellipse`, `line`, `polyline`, `polygon`, `g`, nested `svg` and `symbol` through `use`, `use`/`defs` (local `#id` references), `transform` (`matrix`, `translate`, `scale`, `rotate`, `skewX`, `skewY`), `viewBox`, `preserveAspectRatio`, `fill`, `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`,
-  `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, `fill-rule`, `clip-rule`, `opacity`, `fill-opacity`, `stroke-opacity`, `color`/`currentColor`, `display`, `visibility`, `linearGradient` and `radialGradient` (`gradientUnits`, `gradientTransform`, `spreadMethod`, focal points, stops with `stop-opacity`, `href` inheritance),
-  `clipPath` (both units) and the same properties inside `style="…"`. Colours: hex, `rgb()`/`rgba()`, `hsl()`/`hsla()` and the CSS names. Lengths take `px`, `pt`, `mm`, `cm`, `in`, `em` and `%`.
-- **Ignored with a compile warning:** `script` (never run), `on…` event attributes, external references (`href`/`url()` outside the document), `foreignObject`, `image`, `filter`, `mask`, `pattern`, `marker`, `text`, `<style>` sheets and CSS variables, SMIL animations. Entities other than the XML ones and character references are not expanded.
-- **Limits.** App and user documents: 50,000 elements, 1,000,000 path points, 256 stops per gradient, nesting 48, `use` depth 8, 8 MB of SVG. Untrusted documents: 2,000 elements, 40,000 points, 32 stops, nesting 24, `use` depth 4, 256 KB. Expanded `use` copies count as elements. Decoding a `.loomb` checks the same limits and every index, range, number and nesting again.
-- **Rendering.** A layer-mode drawing is one CAShapeLayer per fill or stroke and a masked CAGradientLayer per gradient paint, built once per size and colours. A bitmap is drawn with Core Graphics once per size, backing scale, `currentColor` and tint, and shared by every view showing the same drawing (a bounded cache, purged on memory pressure); a theme switch draws it again.
-  Inside a flattened list row an `Svg` is drawn into the row's bitmap. `tint(.token)` recolours the whole drawing (a template icon).
+- **Drawn:** `path` (the whole grammar;
+  arcs become cubics), `rect` (with `rx`/`ry`), `circle`, `ellipse`, `line`, `polyline`, `polygon`, `g`, nested `svg` and `symbol` through `use`, `use`/`defs` (local `#id` references), `transform` (`matrix`, `translate`, `scale`, `rotate`, `skewX`, `skewY`), `transform-origin`, `viewBox`, `preserveAspectRatio`, `fill`, `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`,
+  `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, `pathLength`, `paint-order`, `fill-rule`, `clip-rule`, `opacity`, `fill-opacity`, `stroke-opacity`, `color`/`currentColor`, `display`, `visibility`, `linearGradient` and `radialGradient` (`gradientUnits`, `gradientTransform`, `spreadMethod`, focal points, stops with `stop-opacity`, `href` inheritance),
+  `clipPath` (both units, also clipped itself) and the same properties inside `style="…"` and `<style>` sheets. Colours: hex, `rgb()`/`rgba()`, `hsl()`/`hsla()` and the CSS names. Lengths take `px`, `pt`, `mm`, `cm`, `in`, `em` and `%`.
+- **Markers.** Set `marker-start`, `marker-mid`, `marker-end` or `marker` to `url(#id)`. `orient` accepts angles, `auto` and `auto-start-reverse`. Only solid `context-fill` and `context-stroke` work. Gradient context paints and markers under `objectBoundingBox` clips are skipped with a warning.
+- **Ignored with a compile warning:** `script` (never run), `on…` event attributes, external references (`href`/`url()` outside the document), `foreignObject`, `image`, `filter`, `mask`, `pattern`, `text`, CSS variables, SMIL animations, `clip-path` on one of several clip shapes. Only XML entities and character references are expanded.
+- **`<style>` selectors:** type, `*`, `.class`, `#id`, `[name]`, `[name=value]` and `:root`, joined by a space or `>`. Others, `transform` and `@media` conditions warn.
+- **`switch`:** draws the first supported child with no `requiredExtensions`.
+- **Limits.** App and user documents: 50,000 elements, 1,000,000 path points, 256 stops per gradient, nesting 48, `use` depth 8, 8 MB of SVG. Untrusted: 2,000 elements, 40,000 points, 32 stops, nesting 24, `use` depth 4, 256 KB. Expanded `use` copies count as elements. Decoding a `.loomb` checks these limits and every index, range and number again.
+- **Rendering.** Layer mode uses one CAShapeLayer per fill or stroke and a masked CAGradientLayer per gradient. Views share a bounded Core Graphics bitmap cache keyed by size, scale, `currentColor` and tint. Memory pressure purges it.
+  Flattened rows draw `Svg` into their bitmap. `tint(.token)` recolours the whole drawing.
 
 ## Layout
 

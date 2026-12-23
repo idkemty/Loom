@@ -27,9 +27,10 @@ final class HorizontalReorderTests: XCTestCase {
     }.background(.background)
     """
 
-    private func makeView(width: CGFloat = 400) throws -> LoomView {
-        let doc = try LoomCompiler.compile(HorizontalReorderTests.source)
+    private func makeView(_ source: String = HorizontalReorderTests.source, width: CGFloat = 400, rtl: Bool = false) throws -> LoomView {
+        let doc = try LoomCompiler.compile(source)
         let view = LoomView(document: try Document(data: doc.encoded()), context: LoomUIContext(theme: .light, localize: { $0 }), frame: NSRect(x: 0, y: 0, width: width, height: 100))
+        if rtl { view.userInterfaceLayoutDirection = .rightToLeft }
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 100), styleMask: [.borderless], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
         view.onEmit = { [weak self] name, args in self?.events.append(name + ":" + args.map { $0.text }.joined(separator: ",")) }
@@ -65,6 +66,43 @@ final class HorizontalReorderTests: XCTestCase {
         }
     }
 
+    func testATapWhileADroppedRowSettlesStillRuns() throws {
+        let view = try makeView("""
+        state rows = ["a", "b", "c"]
+        VStack(spacing: 0) {
+            for row in rows key row {
+                Rect().frame(height: 20).fillWidth().background(.accent).id(row)
+            }.onMove { emit("move", from, to) }
+            Rect().frame(height: 20).fillWidth().background(.accent).id("button").onTap { emit("tap") }
+        }
+        """)
+        let first = try center(view, "a")
+        let second = try center(view, "b")
+        let third = try center(view, "c")
+        let button = try center(view, "button")
+        view.mouseDown(with: event(.leftMouseDown, first, in: view))
+        view.mouseDragged(with: event(.leftMouseDragged, second, in: view))
+        view.mouseDragged(with: event(.leftMouseDragged, NSPoint(x: third.x, y: third.y + 5), in: view))
+        view.mouseUp(with: event(.leftMouseUp, NSPoint(x: third.x, y: third.y + 5), in: view))
+        XCTAssertTrue(view.reorder?.landing == true)
+        view.mouseDown(with: event(.leftMouseDown, button, in: view))
+        view.mouseUp(with: event(.leftMouseUp, button, in: view))
+        XCTAssertEqual(events, ["move:0,2", "tap:"])
+    }
+
+    func testAChipFixedInsideAnIfDoesNotLift() throws {
+        let view = try makeView(HorizontalReorderTests.source.replacingOccurrences(of: """
+        Text(chip.id).frame(width: 60, height: 30).background(.accent).cornerRadius(15).id(chip.id).moveDisabled(chip.fixed)
+        """, with: """
+        if chip.fixed { Text(chip.id).frame(width: 60, height: 30).id(chip.id).moveDisabled(true) } else { Text(chip.id).frame(width: 60, height: 30).id(chip.id) }
+        """))
+        let start = try center(view, "all")
+        view.mouseDown(with: event(.leftMouseDown, start, in: view))
+        view.mouseDragged(with: event(.leftMouseDragged, NSPoint(x: start.x + 35, y: start.y), in: view))
+        XCTAssertNil(lift(view))
+        view.mouseUp(with: event(.leftMouseUp, NSPoint(x: start.x + 35, y: start.y), in: view))
+    }
+
     func testAChipDragsAlongXWithAClearPlateAndNoGap() throws {
         let view = try makeView()
         let a = try chip(view, "a")
@@ -96,6 +134,27 @@ final class HorizontalReorderTests: XCTestCase {
         XCTAssertNil(lift(view))
         XCTAssertEqual(events, ["move:1,3"])
         XCTAssertEqual(view.rect(of: a).minX, view.rect(of: try chip(view, "c")).maxX + 8)
+    }
+
+    func testAChipDragsToTheLeftInARightToLeftStrip() throws {
+        let list = HorizontalReorderTests.source.replacingOccurrences(of: "HStack(spacing: 8)", with: "List(.horizontal, spacing: 8)")
+        for source in [HorizontalReorderTests.source, list] {
+            events = []
+            let view = try makeView(source, rtl: true)
+            let start = try center(view, "a")
+            let b = try center(view, "b")
+            let c = try center(view, "c")
+            XCTAssertLessThan(c.x, start.x)
+            view.mouseDown(with: event(.leftMouseDown, start, in: view))
+            view.mouseDragged(with: event(.leftMouseDragged, NSPoint(x: start.x - 35, y: start.y), in: view))
+            view.mouseDragged(with: event(.leftMouseDragged, b, in: view))
+            XCTAssertEqual(view.reorder?.hole, 2)
+            view.mouseDragged(with: event(.leftMouseDragged, c, in: view))
+            XCTAssertEqual(view.reorder?.hole, 3)
+            view.mouseUp(with: event(.leftMouseUp, c, in: view))
+            waitUntil { self.lift(view) == nil }
+            XCTAssertEqual(events, ["move:1,3"])
+        }
     }
 
     func testTheFixedChipsNeitherLiftNorTakeTheHole() throws {
@@ -138,7 +197,7 @@ final class HorizontalReorderTests: XCTestCase {
         XCTAssertEqual(view.moveActions(for: try chip(view, "b")).map(\.name), ["Move Earlier", "Move Later"])
         XCTAssertEqual(view.moveActions(for: try chip(view, "c")).map(\.name), ["Move Earlier"])
         XCTAssertEqual(view.moveActions(for: try chip(view, "all")).map(\.name), [])
-        XCTAssertTrue(view.moveActions(for: try chip(view, "b")).last?.handler?() ?? false)
+        XCTAssertTrue(view.moveActions(for: try chip(view, "b")).last?.handler() ?? false)
         XCTAssertEqual(events, ["move:2,3"])
         XCTAssertEqual(try keys(view), ["all", "a", "c", "b", "add"])
     }

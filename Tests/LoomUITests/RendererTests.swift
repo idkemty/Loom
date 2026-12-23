@@ -411,6 +411,31 @@ final class StructuralAnimationTests: XCTestCase {
         }
     }
 
+    func testFlatRowDrawsAnOversizedCornerRadiusAsACapsule() throws {
+        let doc = try LoomCompiler.compile("""
+        ScrollView {
+            List {
+                for i in [1] key i {
+                    HStack(spacing: 0) {
+                        Rect().frame(width: 100, height: 30).fill(.red).cornerRadius(999)
+                        Rect().frame(width: 100, height: 30).border(.blue, 4).cornerRadius(999)
+                        Spacer()
+                    }.id("row")
+                }
+            }
+        }
+        """)
+        let view = LoomView(document: doc, frame: NSRect(x: 0, y: 0, width: 300, height: 80))
+        view.updateNow()
+        let row = try XCTUnwrap(view.element(id: "row")?.renderObject as? FlatLayer)
+        let pixels = NSBitmapImageRep(cgImage: try XCTUnwrap(row.contents as! CGImage?))
+        func alpha(_ x: CGFloat, _ y: CGFloat) throws -> CGFloat {
+            try XCTUnwrap(pixels.colorAt(x: Int(x * row.contentsScale), y: Int(y * row.contentsScale))).alphaComponent
+        }
+        XCTAssertEqual(try alpha(8, 4), 1, accuracy: 0.01)
+        XCTAssertEqual(try alpha(118, 2), 1, accuracy: 0.01)
+    }
+
     func testDimmedBadgeKeepsItsLocalOriginOverALiftedAvatar() throws {
         let images = FakeImageSource()
         let doc = try LoomCompiler.compile("""
@@ -489,6 +514,16 @@ final class StructuralAnimationTests: XCTestCase {
         view.updateNow()
         XCTAssertEqual(flat.opacity, 1)
         XCTAssertTrue(avatar.contents as AnyObject? === FakeImageSource.image("peer:2"))
+    }
+
+    func testAWideCircleIsACapsuleInAFlatRow() throws {
+        let view = LoomView(document: try LoomCompiler.compile("VStack { Circle().fill(.accent).frame(width: 40, height: 10).id(\"c\") }"), frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        view.updateNow()
+        let circle = try XCTUnwrap(view.element(id: "c"))
+        XCTAssertEqual(circle.frame.size, CGSize(width: 40, height: 10))
+        guard case let .fill(_, _, radius, ellipse) = Flattener.ops(circle, theme: .light, scale: 2).first else { return XCTFail() }
+        XCTAssertFalse(ellipse)
+        XCTAssertEqual(radius, 5)
     }
 
     func testFlatRowOpacityFollowsExplicitAnimationOnly() throws {
@@ -630,11 +665,49 @@ final class DrawnTextBoxTests: XCTestCase {
         XCTAssertGreaterThan(wider.bounds.width, 20)
     }
 
+    func testSharedBitmapFollowsTheSpanColorsOfItsTheme() throws {
+        FlatImageKey.cache.removeAll()
+        let source = """
+        VStack {
+            HStack(spacing: 0) { Text(spans: [["text": "new", "background": "accent"]]).color("#ffffff") }.frame(minWidth: 40, height: 20).background("#222222").cornerRadius(10, curve: "drawn").id("a")
+        }
+        """
+        let document = try Document(data: LoomCompiler.compile(source).encoded())
+        func bitmap(_ accent: CGColor) throws -> AnyObject {
+            var theme = LoomTheme.light
+            theme.colors["accent"] = accent
+            let view = LoomView(document: document, theme: theme, frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+            view.updateNow()
+            let row = try XCTUnwrap(view.element(id: "a")?.renderObject as? FlatLayer)
+            return try XCTUnwrap(row.contents) as AnyObject
+        }
+        let red = try bitmap(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+        let green = try bitmap(CGColor(srgbRed: 0, green: 1, blue: 0, alpha: 1))
+        XCTAssertFalse(red === green)
+    }
+
     func testAnimatedDrawnBoxKeepsItsLayers() throws {
         let view = try make(animated: true)
         let box = try XCTUnwrap(view.element(id: "a"))
         XCTAssertFalse(box.renderObject is FlatLayer)
         XCTAssertNotNil(box.children.first?.renderObject as? TextLayer)
+    }
+
+    func testShadowFollowsCornersSetWithLabelledArguments() throws {
+        let source = """
+        VStack(spacing: 4) {
+            Rect().background("#ff0000").frame(width: 40, height: 40).cornerRadius(16, curve: "continuous").shadow(8).id("number")
+            Rect().background("#ff0000").frame(width: 40, height: 40).cornerRadius(topLeading: 16, topTrailing: 16).shadow(radius: 8).id("record")
+        }
+        """
+        let view = LoomView(document: try Document(data: LoomCompiler.compile(source).encoded()), frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        view.updateNow()
+        for (id, roundsBottom) in [("number", true), ("record", false)] {
+            let layer = try XCTUnwrap(view.element(id: id)?.renderObject as? LoomLayer)
+            let path = try XCTUnwrap(layer.shadowPath)
+            XCTAssertFalse(path.contains(CGPoint(x: 1, y: 1)), id)
+            XCTAssertEqual(path.contains(CGPoint(x: 1, y: 39)), !roundsBottom, id)
+        }
     }
 
     func testDrawnBoxKeepsItsCornersWhenItsColourArrivesOrChangesLater() throws {
@@ -728,5 +801,46 @@ final class DrawnTextBoxTests: XCTestCase {
         if let nextIndex = order.firstIndex(where: { $0 === nextTop }) {
             XCTAssertLessThan(plateIndex, nextIndex)
         }
+    }
+}
+
+final class ExtremeNumberTests: XCTestCase {
+    private static let fields = """
+    alpha amount angle at begin birthRate blur bounce brightness cap clearance cornerRadius damping delay duration edge end enter first from gap grow head height hold \
+    intensity keep length lifetime limit line lineWidth margin mass max maxAngle min mode offset opacity origin overlap padding peak period perspective phase progress \
+    radius reach repeat response rotation sampleAt samples saturation scale seenWidth size spacing speed spring springDuration start stiffness step strength stroke \
+    target threshold tick tintAlpha to top travel turns unseen upload value velocity width x xAcceleration y yAcceleration z
+    """.split(separator: " ").map(String.init)
+
+    private static let words: [String: Value] = [
+        "axis": "x", "color": "accent", "colors": ["accent", "red"], "curve": "linear", "fill": "accent", "image": "plus", "shape": "circle", "text": "abc", "type": "linear"
+    ]
+
+    func testNoNumberInAnyPropertyStopsTheRenderer() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let handled: Set<PropKey> = [.onTap, .onChange, .binding, .condition, .items, .key, .onMenu, .onLink, .onDrag, .onMove, .onLongPress, .onAccessibilityAction, .onReveal, .onSwipe, .onHover, .onRemove, .onScrub, .onDrop, .onDropHover, .onPage]
+        let numbers: [Double] = [.nan, .infinity, -1e300, 1e300]
+        for key in PropKey.allCases where !handled.contains(key) {
+            for kind in [NodeKind.vstack, .text, .rect, .slider] {
+                autoreleasepool {
+                    let fixed: [Prop] = [Prop(.width, .constant(80)), Prop(.height, .constant(40)), Prop(.background, .constant("accent")), Prop(.text, .constant("abc"))]
+                    let node = Node(kind: kind, props: fixed.filter { $0.key != key } + [Prop(key, .expr(0))], children: [1])
+                    let child = Node(kind: .rect, props: [Prop(.background, .constant("red"))])
+                    let document = Document(state: [StateSlot(name: "v", initial: .null)], exprs: [Expr(code: [.slot(0)])], nodes: [node, child])
+                    let view = LoomView(document: document, frame: NSRect(x: 0, y: 0, width: 200, height: 120))
+                    window.contentView = view
+                    for number in numbers {
+                        let record = Value.record(LoomRecord(Dictionary(uniqueKeysWithValues: Self.fields.map { ($0, Value.double(number)) }).merging(Self.words) { $1 }))
+                        for value in [Value.double(number), [.double(number), .double(number), .double(number), .double(number)], record] {
+                            view.runtime.set("v", value)
+                            view.updateNow()
+                            CATransaction.flush()
+                        }
+                    }
+                }
+            }
+        }
+        window.contentView = nil
     }
 }

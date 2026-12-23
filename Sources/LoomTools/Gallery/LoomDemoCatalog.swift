@@ -1,9 +1,8 @@
-import AppKit
-import CryptoKit
 import Foundation
-import ImageIO
 import LoomAssetClient
 import LoomAssetWire
+import LoomCore
+import LoomUI
 
 public final class LoomDemoCatalog {
     public struct Snapshot {
@@ -21,7 +20,7 @@ public final class LoomDemoCatalog {
     public static let shared = LoomDemoCatalog()
 
     public static var parsesInServices = false
-    public static var decodeImage: ((Data) -> CGImage?)?
+    public static var decodeImage: ((Data) -> LoomPixelImage?)?
 
     struct Manifest: Decodable {
         struct Page: Decodable {
@@ -152,7 +151,7 @@ public final class LoomDemoCatalog {
         var inventory = Data(revision?.utf8 ?? "".utf8)
         let complete = transferFiles(progress: report, fetch: { fetch($0, from: source, limit: $1) }) { path, data in
             if #available(macOS 10.15, *), revision != nil {
-                inventory.append(contentsOf: SHA256.hash(data: data))
+                inventory.append(contentsOf: LoomSHA256.digest(Array(data)))
             }
             return store(data, at: path, in: staging)
         }
@@ -173,13 +172,13 @@ public final class LoomDemoCatalog {
 
     private func canReuse(_ target: URL, revision: String) -> Bool {
         guard #available(macOS 10.15, *) else { return false }
-        let digestLength = SHA256.Digest.byteCount
+        let digestLength = LoomSHA256.digestLength
         let limit = Self.revisionLength + (Self.manifests.count + Self.maximumFiles) * digestLength
         guard let inventory = Self.bytes(target, Self.revisionFile, limit: limit),
               inventory.starts(with: revision.utf8) else { return false }
         var digests = inventory.dropFirst(Self.revisionLength)
         let matches = transferFiles(fetch: { Self.bytes(target, $0, limit: $1) }) { _, data in
-            guard SHA256.hash(data: data).elementsEqual(digests.prefix(digestLength)) else { return false }
+            guard LoomSHA256.digest(Array(data)).elementsEqual(digests.prefix(digestLength)) else { return false }
             digests = digests.dropFirst(digestLength)
             return true
         }
@@ -329,7 +328,7 @@ public final class LoomDemoCatalog {
                 guard isSafe(path), let text = text(folder, path) else { return nil }
                 modules[module.import] = text
             }
-            var images: [String: CGImage] = [:]
+            var images: [String: LoomPixelImage] = [:]
             for (key, path) in entry.images ?? [:] {
                 guard isSafe(path), let data = bytes(folder, path, limit: maximumFileSize), let image = image(data) else { continue }
                 images[key] = image
@@ -338,12 +337,11 @@ public final class LoomDemoCatalog {
         }
     }
 
-    private static func image(_ data: Data) -> CGImage? {
+    private static func image(_ data: Data) -> LoomPixelImage? {
         if parsesInServices {
             return decodeImage?(data)
         }
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        return LoomImage(data: data)?.cgImage
     }
 
     private static func bytes(_ folder: URL, _ path: String, limit: Int) -> Data? {

@@ -40,6 +40,10 @@ final class StepSliderTests: XCTestCase {
             StepSlider(value: v, steps: \(steps), markers: \(markers)).padding(h: 14, v: 12).fillWidth().onChange { v = newValue; changes = changes + 1 }.id("slider")\(extra)
         }.frame(width: 400)
         """
+        return try makeView(source: source)
+    }
+
+    private func makeView(source: String) throws -> (LoomView, Element, StepSliderLayer) {
         let doc = try Document(data: LoomCompiler.compile(source).encoded())
         let view = LoomView(document: doc, frame: NSRect(x: 0, y: 0, width: 400, height: 200))
         let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -83,6 +87,22 @@ final class StepSliderTests: XCTestCase {
         XCTAssertEqual(layer.thumb.borderColor, view.theme.color(nil, default: "separator"))
     }
 
+    func testTitlesAreDrawnAgainWhenStepsReturnAfterBeingEmpty() throws {
+        let (view, _, layer) = try makeView(source: """
+        state items = ["1h", "1d"]
+        VStack {
+            StepSlider(value: 0, steps: items).fillWidth().id("slider")
+        }.frame(width: 400)
+        """)
+        XCTAssertEqual(layer.titleLayers.count, 2)
+        view.runtime.set("items", .list([]))
+        view.updateNow()
+        view.runtime.set("items", .list([.string("1h"), .string("1d")]))
+        view.updateNow()
+        XCTAssertEqual(layer.titleLayers.count, 2)
+        XCTAssertTrue(layer.titleLayers.allSatisfy { $0.contents != nil })
+    }
+
     func testUntitledStepsAreFortyPointsAndMarkersInsetTheLine() throws {
         let (_, e, layer) = try makeView(value: 0, steps: "[[\"label\": \"11\"], [\"label\": \"12\"], [\"label\": \"13\"]]", markers: "[11, 15]")
         XCTAssertEqual(e.frame.height, 40)
@@ -99,6 +119,51 @@ final class StepSliderTests: XCTestCase {
         XCTAssertEqual(layer.accentLine.frame.minY, 19)
     }
 
+    private func makeLockable() throws -> (LoomView, Element, StepSliderLayer) {
+        try makeView(source: """
+        state v = 0
+        state locked = false
+        VStack {
+            StepSlider(value: v, steps: ["A", "B", "C"]).padding(h: 14, v: 12).fillWidth().onChange { v = newValue }.disabled(locked).id("slider")
+        }.frame(width: 400)
+        """)
+    }
+
+    func testDisablingDuringAPressLeavesTheValue() throws {
+        let (view, e, layer) = try makeLockable()
+        var pending: [DispatchWorkItem] = []
+        layer.schedule = { pending.append($1) }
+        let g = try XCTUnwrap(layer.geometry)
+        let point = CGPoint(x: g.center(2), y: 47)
+        view.mouseDown(with: mouse(.leftMouseDown, view, e, local: point))
+        XCTAssertTrue(layer.tracking)
+        view.runtime.set("locked", .bool(true))
+        view.updateNow()
+        XCTAssertFalse(layer.tracking)
+        view.mouseUp(with: mouse(.leftMouseUp, view, e, local: point))
+        for work in pending where !work.isCancelled { work.perform() }
+        view.updateNow()
+        XCTAssertEqual(view.runtime.value(of: "v"), .int(0))
+        XCTAssertEqual(layer.current, 0)
+    }
+
+    func testDisablingBeforeTheDelayedCommitLeavesTheValue() throws {
+        let (view, e, layer) = try makeLockable()
+        var pending: [DispatchWorkItem] = []
+        layer.schedule = { pending.append($1) }
+        let g = try XCTUnwrap(layer.geometry)
+        let point = CGPoint(x: g.center(2), y: 47)
+        view.mouseDown(with: mouse(.leftMouseDown, view, e, local: point))
+        view.mouseUp(with: mouse(.leftMouseUp, view, e, local: point))
+        XCTAssertEqual(pending.count, 1)
+        view.runtime.set("locked", .bool(true))
+        view.updateNow()
+        for work in pending where !work.isCancelled { work.perform() }
+        view.updateNow()
+        XCTAssertEqual(view.runtime.value(of: "v"), .int(0))
+        XCTAssertEqual(layer.current, 0)
+    }
+
     func testClickSettlesWithTheOvershootCurveAndCommitsAfterTheDelay() throws {
         let (view, e, layer) = try makeView(value: 1)
         var pending: [(TimeInterval, DispatchWorkItem)] = []
@@ -108,12 +173,12 @@ final class StepSliderTests: XCTestCase {
         XCTAssertTrue(layer.tracking)
         XCTAssertEqual(layer.current, 3)
         let move = try XCTUnwrap(layer.thumb.animation(forKey: "stepSettle") as? CAKeyframeAnimation)
-        XCTAssertEqual(move.duration, LoomStepSliderMotion.settleDuration, accuracy: 1e-9)
+        XCTAssertEqual(move.duration, LoomStepSliderMotion.settle.duration, accuracy: 1e-9)
         let values = try XCTUnwrap(move.values as? [CGFloat])
         XCTAssertEqual(values.first ?? 0, g.center(1), accuracy: 0.001)
         XCTAssertEqual(values.last ?? 0, g.centerX(at: 3 - 2 / g.per), accuracy: 0.001, "a press moves the thumb to the pointer, as SelectSizeControl's dragPosition")
         let gray = try XCTUnwrap(layer.grayLine.animation(forKey: "stepSettle") as? CABasicAnimation)
-        XCTAssertEqual(gray.timingFunction.map { String(describing: $0) }, String(describing: LoomStepSliderMotion.timing))
+        XCTAssertEqual(gray.timingFunction.map { String(describing: $0) }, String(describing: CAMediaTimingFunction(controlPoints: 0.5, Float(1 + 0.4 / 3), 1, 1)))
         let dot = try XCTUnwrap(layer.dots[2].animation(forKey: "stepSettle") as? CAKeyframeAnimation)
         XCTAssertEqual(dot.calculationMode, .discrete)
         XCTAssertEqual(dot.keyTimes?.count, 3)
@@ -193,12 +258,58 @@ final class StepSliderTests: XCTestCase {
         XCTAssertEqual(view.runtime.value(of: "v"), .int(2))
     }
 
+    func testAResizeDuringTheSettleKeepsTheThumbOnItsWayToTheStep() throws {
+        let (view, _, layer) = try makeView(source: """
+        state v = 0
+        VStack { StepSlider(value: v, steps: ["A", "B", "C", "D"]).padding(h: 14, v: 12).fillWidth().onChange { v = newValue }.id("slider") }.fillWidth()
+        """)
+        var clock: CFTimeInterval = 10
+        layer.now = { clock }
+        layer.schedule = { _, _ in }
+        layer.press(at: CGPoint(x: try XCTUnwrap(layer.geometry).center(3), y: 47))
+        layer.release { _ in }
+        clock += 0.1
+        view.setFrameSize(NSSize(width: 300, height: 200))
+        view.updateNow()
+        let narrow = try XCTUnwrap(layer.geometry)
+        XCTAssertEqual(narrow.size.width, 300)
+        XCTAssertEqual(layer.thumb.frame.midX, narrow.center(3), accuracy: 0.001)
+        let move = try XCTUnwrap(layer.thumb.animation(forKey: "stepSettle") as? CAKeyframeAnimation)
+        XCTAssertEqual(move.beginTime, layer.convertTime(10, from: nil), accuracy: 0.001)
+        XCTAssertEqual((move.values as? [CGFloat])?.first ?? 0, narrow.center(0), accuracy: 0.001)
+        clock += 1
+        view.setFrameSize(NSSize(width: 350, height: 200))
+        view.updateNow()
+        XCTAssertEqual(layer.thumb.frame.midX, try XCTUnwrap(layer.geometry).center(3), accuracy: 0.001)
+        XCTAssertNil(layer.thumb.animation(forKey: "stepSettle"))
+    }
+
     func testPressOutsideTheTrackDoesNothing() throws {
         let (view, e, layer) = try makeView(value: 0)
         view.mouseDown(with: mouse(.leftMouseDown, view, e, local: CGPoint(x: 200, y: 8)))
         XCTAssertFalse(layer.tracking)
         view.mouseUp(with: mouse(.leftMouseUp, view, e, local: CGPoint(x: 200, y: 8)))
         XCTAssertNil(layer.pendingSelect)
+    }
+
+    func testReleasingAfterTheStepsWentAwayFreesTheThumb() throws {
+        let (view, e, layer) = try makeView(source: """
+        state v = 0
+        state steps = ["A", "B", "C"]
+        VStack { StepSlider(value: v, steps: steps).padding(h: 14, v: 12).fillWidth().onChange { v = newValue }.id("slider") }.frame(width: 400)
+        """)
+        let point = CGPoint(x: try XCTUnwrap(layer.geometry).center(2), y: 47)
+        let steps = try XCTUnwrap(view.runtime.value(of: "steps"))
+        view.mouseDown(with: mouse(.leftMouseDown, view, e, local: point))
+        view.runtime.set("steps", .list([]))
+        view.updateNow()
+        view.mouseUp(with: mouse(.leftMouseUp, view, e, local: point))
+        view.runtime.set("steps", steps)
+        view.runtime.set("v", .int(1))
+        view.updateNow()
+        XCTAssertFalse(layer.tracking)
+        XCTAssertEqual(layer.current, 1)
+        XCTAssertEqual(layer.thumb.frame.midX, try XCTUnwrap(layer.geometry).center(1), accuracy: 0.001)
     }
 
     func testReleasingOnTheCurrentStepCommitsNothing() throws {
@@ -243,16 +354,60 @@ final class StepSliderTests: XCTestCase {
         XCTAssertEqual(layer.thumb.frame.midX, g.center(3))
     }
 
+    func testReducingMotionDuringADragRemovesTheLensAndKeepsTracking() throws {
+        try XCTSkipIf(LoomLensRuntime.shared == nil, "no liquid glass lens on this system")
+        LoomControlLens.enabled = { true }
+        let (_, _, layer) = try makeView(value: 0)
+        let g = try XCTUnwrap(layer.geometry)
+        XCTAssertTrue(layer.press(at: CGPoint(x: g.center(1), y: 47)))
+        XCTAssertNotNil(layer.lens)
+        LoomStepSliderMotion.reduceMotion = { true }
+        for index in [2, 3] {
+            layer.drag(to: CGPoint(x: g.center(index), y: 47))
+            XCTAssertNil(layer.lens)
+            XCTAssertNil(layer.thumb.animation(forKey: "stepFade"))
+            XCTAssertEqual(layer.thumb.opacity, 1)
+            XCTAssertEqual(layer.current, index)
+            XCTAssertTrue(layer.tracking)
+        }
+    }
+
+    func testReducingMotionOnReleaseStopsAnUnfinishedThumbFade() throws {
+        let (_, _, layer) = try makeView(value: 0)
+        layer.schedule = { _, _ in }
+        let g = try XCTUnwrap(layer.geometry)
+        XCTAssertTrue(layer.press(at: CGPoint(x: g.center(2), y: 47)))
+        XCTAssertNotNil(layer.thumb.animation(forKey: "stepSettle"))
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.toValue = 1
+        fade.duration = 1
+        layer.thumb.add(fade, forKey: "stepFade")
+        layer.thumb.add(fade, forKey: "other")
+        XCTAssertEqual(layer.thumb.opacity, 1)
+        XCTAssertNotNil(layer.thumb.animation(forKey: "stepFade"))
+        LoomStepSliderMotion.reduceMotion = { true }
+        layer.release { _ in }
+        XCTAssertNil(layer.thumb.animation(forKey: "stepFade"))
+        XCTAssertNil(layer.thumb.animation(forKey: "stepSettle"))
+        XCTAssertNotNil(layer.thumb.animation(forKey: "other"))
+        XCTAssertEqual(layer.thumb.opacity, 1)
+        XCTAssertEqual(layer.current, 2)
+        XCTAssertNotNil(layer.pendingSelect)
+        layer.reset()
+        XCTAssertNotNil(layer.thumb.animation(forKey: "other"))
+    }
+
     func testVoiceOverSeesASliderThatStepsAtOnce() throws {
         let (view, e, _) = try makeView(value: 1, steps: "[[\"title\": \"1h\", \"label\": \"1 hour\"], [\"title\": \"1d\", \"label\": \"1 day\"], [\"title\": \"1w\", \"label\": \"1 week\"]]")
         XCTAssertEqual(view.accessibilityRole(for: e), .slider)
         let info = view.accessibilityInfo(for: e, prefix: "")
         XCTAssertEqual(info.label, "1 hour \u{2013} 1 week")
-        XCTAssertEqual(info.value as? String, "1 day")
+        XCTAssertEqual(info.value, .text("1 day"))
         XCTAssertTrue(view.step(e, up: true))
         view.updateNow()
         XCTAssertEqual(view.runtime.value(of: "v"), .int(2))
-        XCTAssertEqual(view.accessibilityInfo(for: e, prefix: "").value as? String, "1 week")
+        XCTAssertEqual(view.accessibilityInfo(for: e, prefix: "").value, .text("1 week"))
         XCTAssertFalse(view.step(e, up: true))
         XCTAssertTrue(view.step(e, up: false))
         view.updateNow()
@@ -306,14 +461,6 @@ final class StepSliderTests: XCTestCase {
         XCTAssertNil(layer.lens)
     }
 
-    func testSettleProgressFollowsTheLegacyBezier() {
-        XCTAssertEqual(LoomStepSliderMotion.progress(0), 0, accuracy: 1e-9)
-        XCTAssertEqual(LoomStepSliderMotion.progress(1), 1, accuracy: 1e-9)
-        let peak = (0...100).map { LoomStepSliderMotion.progress(Double($0) / 100) }.max() ?? 0
-        XCTAssertGreaterThan(peak, 1.001)
-        XCTAssertLessThan(peak, 1.01)
-    }
-
     func testOutOfRangeHostValuesClampToTheSteps() {
         XCTAssertEqual(LoomStepSliderGeometry.index(of: 1e300, count: 4), 3)
         XCTAssertEqual(LoomStepSliderGeometry.index(of: -1e300, count: 4), 0)
@@ -321,5 +468,15 @@ final class StepSliderTests: XCTestCase {
         XCTAssertEqual(LoomStepSliderGeometry.index(of: .infinity, count: 4), 0)
         XCTAssertEqual(LoomStepSliderGeometry.index(of: 2.4, count: 4), 2)
         XCTAssertEqual(LoomStepSliderGeometry.index(of: 7, count: 0), 0)
+    }
+
+    func testCancelTrackingRestoresHostCurrentAndThumbPosition() throws {
+        let (_, _, layer) = try makeView(value: 0)
+        let geometry = try XCTUnwrap(layer.geometry)
+        layer.press(at: CGPoint(x: geometry.center(2), y: 47))
+        XCTAssertEqual(layer.current, 2)
+        layer.cancelTracking()
+        XCTAssertEqual(layer.current, 0)
+        XCTAssertEqual(layer.thumb.frame.midX, geometry.center(0), accuracy: 0.5)
     }
 }

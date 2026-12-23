@@ -47,6 +47,35 @@ final class DocsUTF8LimitTests: XCTestCase {
         }
     }
 
+    func testDocsLookupPrintsANestedMatchingSectionOnce() throws {
+        let markdown = "## Stack layout\nRows.\n### Stack layout rules\nRules.\n## Other\nText."
+        let found = try XCTUnwrap(LoomDocs.section("guide", "layout", markdown: markdown))
+        XCTAssertEqual(found.components(separatedBy: "Rules.").count - 1, 1)
+        XCTAssertTrue(found.contains("Rows."))
+        XCTAssertFalse(found.contains("Other"))
+    }
+
+    func testDocsSearchTreatsTabsAndCRLFAsSeparators() throws {
+        let grep = try XCTUnwrap(LoomDocs.search("scroll bottom"))
+        let ranked = try XCTUnwrap(LoomDocs.lookup("search scroll bottom"))
+        XCTAssertTrue(grep.contains("docs search scroll bottom"))
+        XCTAssertEqual(LoomDocs.lookup("grep scroll bottom"), grep)
+        for separator in ["\t", "\r\n"] {
+            XCTAssertEqual(LoomDocs.search("scroll\(separator)bottom"), grep)
+            XCTAssertEqual(LoomDocs.lookup("grep scroll\(separator)bottom"), grep)
+            XCTAssertEqual(LoomDocs.lookup("grep\(separator)scroll bottom"), grep)
+            XCTAssertEqual(LoomDocs.lookup("search\(separator)scroll\(separator)bottom"), ranked)
+        }
+    }
+
+    func testDocsSearchKeepsSynonymsOfWordsThatAreStemmed() {
+        for (query, synonym) in [("spacing", "padding"), ("morning", "every"), ("texted", "message")] {
+            let terms = LoomDocText.queryTerms(query).map(\.text)
+            XCTAssertTrue(terms.contains(LoomDocText.stem(synonym)), query)
+        }
+        XCTAssertFalse(LoomDocText.queryTerms("text").map(\.text).contains("message"))
+    }
+
     func testEmbeddedGrepResultsFitTheAdvertisedByteLimit() throws {
         let output = try XCTUnwrap(LoomDocs.lookup("grep to"))
         XCTAssertLessThanOrEqual(output.utf8.count, 4000)
@@ -106,5 +135,22 @@ final class DocsUTF8LimitTests: XCTestCase {
         XCTAssertEqual(LoomDocs.clip(emoji, width), emoji)
         XCTAssertEqual(LoomDocs.clip("ééééé", 9), "éééé")
         XCTAssertEqual(LoomDocs.clip("é", 0), "")
+    }
+
+    func testSymbolsIgnoreATrailingPeriod() {
+        XCTAssertEqual(LoomDocText.symbols("How do I use Slider. Or format.bytes."), LoomDocText.symbols("How do I use Slider Or format.bytes"))
+        XCTAssertTrue(LoomDocText.symbols("Open the Drawer.").contains("drawer"))
+    }
+
+    func testSymbolsIgnoreAPeriodAfterAQuotedName() {
+        XCTAssertEqual(LoomDocText.symbols("What does `Slider`. or (`format.bytes`). do"), ["what", "does", "slider", "or", "format.bytes", "do"])
+    }
+
+    func testHeadingsThatShareASlugKeepSeparateSections() {
+        let text = "Explains one of the steps in enough words to be kept."
+        let markdown = "# Guide\n\n" + ["Step", "Step", "Step 2"].map { "## \($0)\n\n\($0) \(text)" }.joined(separator: "\n\n")
+        let sections = LoomDocs.markdownSections(markdown, id: "guide", topic: "guide", kind: "topic")
+        XCTAssertEqual(sections.map(\.id), ["guide", "guide/step", "guide/step-2", "guide/step-2-2"])
+        XCTAssertEqual(LoomDocIndex(sections).sections.count, 4)
     }
 }

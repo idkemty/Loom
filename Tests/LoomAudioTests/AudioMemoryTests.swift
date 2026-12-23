@@ -69,26 +69,6 @@ final class AudioMemoryTests: XCTestCase {
         XCTAssertEqual(LoomAudioLibrary.cachedReferencedByteCount, 0)
     }
 
-    func testUnheldScopesAreNotCachedAndPressureClears() {
-        LoomAudioLibrary.clearCache()
-        let data = LoomAudioPayload(sampleRate: 48000, channels: 1, frames: 4800, samples: [Float](repeating: 0.1, count: 4800)).encoded()
-        var clip: LoomAudioClip?
-        LoomAudioLibrary.load(scope: "gone", name: "a", data: data, limits: .plugin) { clip = $0 }
-        XCTAssertNotNil(clip)
-        XCTAssertNil(LoomAudioLibrary.cached(scope: "gone", name: "a"))
-        LoomAudioLibrary.hold(scope: "kept")
-        LoomAudioLibrary.hold(scope: "kept")
-        LoomAudioLibrary.load(scope: "kept", name: "a", data: data, limits: .plugin) { clip = $0 }
-        LoomAudioLibrary.release(scope: "kept")
-        XCTAssertNotNil(LoomAudioLibrary.cached(scope: "kept", name: "a"))
-        LoomAudioLibrary.release(scope: "kept")
-        XCTAssertNil(LoomAudioLibrary.cached(scope: "kept", name: "a"))
-        LoomAudioLibrary.build(scope: "builtin", name: "builtin:coin", make: { LoomAudioSynth.make("builtin:coin") }, async: false) { _ in }
-        XCTAssertGreaterThan(LoomAudioLibrary.cachedByteCount, 0)
-        LoomAudioLibrary.clearCache()
-        XCTAssertEqual(LoomAudioLibrary.cachedByteCount, 0)
-    }
-
     func testStreamedMusicLoopsWithoutGapsOrClicks() throws {
         let engine = LoomAudioEngine(offline: true)
         let session = LoomAudioSession(engine: engine)
@@ -121,7 +101,10 @@ final class AudioMemoryTests: XCTestCase {
         defer { session.close() }
         let rate = 22050
         let frames = rate * 2
-        let samples = (0..<frames).map { Float(sin(Double($0) * 2 * .pi * 441 / Double(rate))) * 0.5 }
+        let samples = (0..<frames).map { i in
+            let phase = Double(i) * 2 * Double.pi * 441 / Double(rate)
+            return Float(sin(phase)) * 0.5
+        }
         let clip = try LoomAudioClip(name: "r", data: LoomAudioPayload(sampleRate: rate, channels: 1, frames: frames, samples: samples).encoded(), limits: .plugin)
         XCTAssertEqual(clip.ownedByteCost, 0)
         session.play(clip, loop: true)

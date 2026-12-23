@@ -5,15 +5,17 @@ use gpui::{
 };
 use safer_ffi::prelude::*;
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     ops::Range,
 };
 
 const NONE: u32 = u32::MAX;
+const MAX_IDLE_FIELD_TEXT: usize = 4096;
 
 #[derive_ReprC]
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct LoomHostRect {
     x: f32,
     y: f32,
@@ -29,7 +31,7 @@ struct Hooks {
     index: extern "C" fn(u32, f32, f32) -> u32,
 }
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Default, PartialEq)]
 struct Field {
     session: u32,
     text: String,
@@ -38,6 +40,35 @@ struct Field {
     caret: usize,
     marked: Option<Range<usize>>,
     rect: Bounds<Pixels>,
+}
+
+impl Field {
+    fn sync_from(&mut self, other: &Self) -> bool {
+        let text_changed = self.text != other.text;
+        if text_changed {
+            self.text.clone_from(&other.text);
+        }
+        if other.text.is_empty() && self.text.capacity() > MAX_IDLE_FIELD_TEXT {
+            self.text.shrink_to_fit();
+        }
+        self.session = other.session;
+        self.secure = other.secure;
+        self.anchor = other.anchor;
+        self.caret = other.caret;
+        self.marked.clone_from(&other.marked);
+        self.rect = other.rect;
+        text_changed
+    }
+}
+
+enum Attend {
+    None,
+    Session {
+        active: bool,
+        root: Option<FocusHandle>,
+    },
+    TextChanged(FocusHandle),
+    SelectionChanged(FocusHandle),
 }
 
 #[derive(Default)]
@@ -63,24 +94,58 @@ fn ends(range: Option<Range<usize>>) -> (u32, u32) {
     range.map_or((NONE, NONE), |r| (unit(r.start), unit(r.end)))
 }
 
+pub(super) fn sanitized_text(text: &str) -> Cow<'_, str> {
+    if text.as_bytes().contains(&0) {
+        Cow::Owned(text.replace('\0', ""))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+pub(super) fn sanitized_c_box(text: &str) -> Option<char_p::Box> {
+    let clean = sanitized_text(text);
+    std::ffi::CString::new(clean.as_bytes()).ok().map(char_p::Box::from)
+}
+
 fn edit(kind: u32, session: u32, range: Option<Range<usize>>, text: &str, selected: Option<Range<usize>>) {
     let Some(hooks) = HOOKS.get().filter(|_| session != 0) else { return };
-    let Ok(text) = char_p::Box::try_from(text.replace('\0', "")) else { return };
     let ((start, end), (from, to)) = (ends(range), ends(selected));
+    if text.is_empty() {
+        (hooks.edit)(kind, session, start, end, char_p::Ref::from(c"").into(), from, to);
+        return;
+    }
+    let Some(text) = sanitized_c_box(text) else { return };
     (hooks.edit)(kind, session, start, end, text.as_ref().into(), from, to);
 }
 
 pub fn slice(text: &str, range: Range<usize>) -> (Range<usize>, String) {
+    if range.start >= range.end {
+        let mut at = 0;
+        for c in text.chars() {
+            let next = at + c.len_utf16();
+            if range.start < next {
+                return (at..at, String::new());
+            }
+            at = next;
+        }
+        return (at..at, String::new());
+    }
     let (mut at, mut from, mut to) = (0, None, 0);
     let mut out = String::new();
-    for c in text.chars() {
+    for (byte_at, c) in text.char_indices() {
         let next = at + c.len_utf16();
         if next > range.start && at < range.end {
+            if from.is_none() {
+                out.reserve((range.end - range.start).min(text.len() - byte_at));
+            }
             from.get_or_insert(at);
             to = next;
             out.push(c);
         }
         at = next;
+        if at >= range.end {
+            break;
+        }
     }
     let from = from.unwrap_or(range.start.min(at));
     (from..to.max(from), out)
@@ -104,26 +169,61 @@ pub fn track(div: Div) -> Stateful<Div> {
 }
 
 pub fn paste(text: &str) {
-    edit(0, FIELD.with_borrow(|f| f.session), None, text, None);
+    edit(4, FIELD.with_borrow(|f| f.session), None, text, None);
+}
+
+pub fn type_without_field(text: &str) {
+    if let (Some(hooks), Some(text)) = (HOOKS.get(), sanitized_c_box(text)) {
+        (hooks.edit)(0, 0, NONE, NONE, text.as_ref().into(), NONE, NONE);
+    }
 }
 
 pub fn attend(window: &mut Window, cx: &mut App) {
-    let now = FIELD.with_borrow(Field::clone);
-    let (seen, focus, root) = NATIVE.with_borrow_mut(|n| (std::mem::replace(&mut n.seen, now.clone()), n.focus.clone(), n.root.clone()));
-    if seen.session != now.session {
-        let focus = (now.session != 0).then(|| cx.focus_handle());
-        NATIVE.with_borrow_mut(|n| n.focus = focus.clone());
-        if let Some(target) = focus.or(root) {
-            window.focus(&target, cx);
+    let action = FIELD.with_borrow(|now| {
+        NATIVE.with_borrow_mut(|n| {
+            let session_changed = n.seen.session != now.session;
+            let selection_changed = (n.seen.anchor, n.seen.caret, &n.seen.marked)
+                != (now.anchor, now.caret, &now.marked);
+            let text_changed = n.seen.sync_from(now);
+            if session_changed {
+                Attend::Session {
+                    active: now.session != 0,
+                    root: n.root.clone(),
+                }
+            } else if let Some(focus) = &n.focus {
+                if text_changed {
+                    Attend::TextChanged(focus.clone())
+                } else if selection_changed {
+                    Attend::SelectionChanged(focus.clone())
+                } else {
+                    Attend::None
+                }
+            } else {
+                Attend::None
+            }
+        })
+    });
+    match action {
+        Attend::None => {}
+        Attend::Session { active, root } => {
+            let focus = active.then(|| cx.focus_handle());
+            NATIVE.with_borrow_mut(|n| n.focus = focus.clone());
+            if let Some(target) = focus.or(root) {
+                window.focus(&target, cx);
+            }
+            window.refresh();
         }
-        window.refresh();
-    } else if let Some(focus) = focus {
-        if seen.text != now.text {
-            window.notify_text_input_changed(&focus);
-        } else if (seen.anchor, seen.caret, &seen.marked) != (now.anchor, now.caret, &now.marked) {
-            window.notify_text_selection_changed(&focus);
-        }
+        Attend::TextChanged(focus) => window.notify_text_input_changed(&focus),
+        Attend::SelectionChanged(focus) => window.notify_text_selection_changed(&focus),
     }
+}
+
+pub fn active() -> bool {
+    FIELD.with_borrow(|f| f.session != 0)
+}
+
+pub fn moved() -> bool {
+    FIELD.with_borrow(|f| NATIVE.with_borrow(|n| f.session != n.seen.session || f.session != 0 && f.rect != n.placed))
 }
 
 pub fn install(window: &mut Window, cx: &mut App) {
@@ -157,13 +257,15 @@ impl Session {
             return;
         }
         edit(kind, self.0, range, text, selected);
-        if let Some(now) = self.read(Field::clone) {
-            NATIVE.with_borrow_mut(|n| {
-                if n.seen.session == self.0 {
-                    n.seen = now;
-                }
-            });
-        }
+        FIELD.with_borrow(|now| {
+            if now.session == self.0 {
+                NATIVE.with_borrow_mut(|n| {
+                    if n.seen.session == self.0 {
+                        let _ = n.seen.sync_from(now);
+                    }
+                });
+            }
+        });
         settle(window, cx);
     }
 }
@@ -184,6 +286,7 @@ impl InputHandler for Session {
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut App) {
+        super::idle::received();
         self.apply(0, range, text, None, window, cx);
     }
 
@@ -195,6 +298,7 @@ impl InputHandler for Session {
         window: &mut Window,
         cx: &mut App,
     ) {
+        super::idle::received();
         self.apply(1, range, text, selected, window, cx);
     }
 
@@ -256,13 +360,106 @@ pub fn loom_host_field(
 ) {
     let rect = bounds(point(px(x), px(y)), size(px(w), px(h)));
     let marked = range(marked_start, marked_end);
-    let text = text.to_str().to_owned();
-    FIELD.set(Field { session, text, secure, anchor: anchor as usize, caret: caret as usize, marked, rect });
+    let text = text.to_str();
+    FIELD.with_borrow_mut(|f| {
+        if f.text != text {
+            f.text.clear();
+            f.text.push_str(text);
+        }
+        if text.is_empty() && f.text.capacity() > MAX_IDLE_FIELD_TEXT {
+            f.text.shrink_to_fit();
+        }
+        f.session = session;
+        f.secure = secure;
+        f.anchor = anchor as usize;
+        f.caret = caret as usize;
+        f.marked = marked;
+        f.rect = rect;
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn paste_without_text_does_not_send_a_composition_cancel() {
+        use gpui::{ClipboardItem, Image, TestAppContext, TestDispatcher};
+
+        thread_local! {
+            static EDITS: Cell<u32> = const { Cell::new(0) };
+            static KIND: Cell<Option<u32>> = const { Cell::new(None) };
+        }
+        extern "C" fn edited(kind: u32, _: u32, _: u32, _: u32, _: char_p::Raw, _: u32, _: u32) {
+            KIND.set(Some(kind));
+            EDITS.set(EDITS.get() + 1);
+        }
+        extern "C" fn rect(_: u32, _: u32, _: u32) -> LoomHostRect {
+            LoomHostRect { x: 0., y: 0., w: 1., h: 16., found: true }
+        }
+        extern "C" fn index(_: u32, _: f32, _: f32) -> u32 { NONE }
+
+        let _guard = super::super::media::tests::exclusive();
+        let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, gpui_platform::current_text_system());
+        loom_host_text_input(edited, rect, index);
+        loom_host_field(1, c"aにほんb".into(), false, 2, 2, 1, 4, 0., 0., 1., 16.);
+        let window = cx.open_window(size(px(420.), px(560.)), super::super::window::screen_view);
+        cx.run_until_parked();
+        let paste = if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" };
+        cx.simulate_keystrokes(window.into(), paste);
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image::empty()));
+        cx.simulate_keystrokes(window.into(), paste);
+        assert_eq!(EDITS.get(), 0);
+        cx.write_to_clipboard(ClipboardItem::new_string("日本".into()));
+        cx.simulate_keystrokes(window.into(), paste);
+        assert_eq!(EDITS.get(), 1);
+        assert_eq!(KIND.get(), Some(4));
+    }
+
+    #[cfg(all(feature = "capture", target_os = "linux"))]
+    #[test]
+    fn a_selection_leaves_the_clipboard_alone_and_a_middle_click_pastes_it() {
+        use super::super::window;
+        use gpui::{AppContext, ClipboardItem, MouseButton, MouseDownEvent, PlatformInput, TestAppContext, TestDispatcher};
+
+        thread_local! {
+            static PASTES: RefCell<Vec<u32>> = RefCell::default();
+        }
+        extern "C" fn frame(_: f32, _: f32, _: f32, _: f64) {}
+        extern "C" fn mouse(kind: u32, _: f32, _: f32, button: u32, _: u32, _: u32) {
+            match (kind, button) {
+                (1, 0) => window::loom_host_select(c"picked".into()),
+                (1, 2) => window::loom_host_paste_selection(),
+                _ => {}
+            }
+        }
+        extern "C" fn scroll(_: f32, _: f32, _: f32, _: f32, _: bool) {}
+        extern "C" fn key(_: u32, _: u32, _: u32) {}
+        extern "C" fn edited(kind: u32, _: u32, _: u32, _: u32, _: char_p::Raw, _: u32, _: u32) {
+            PASTES.with_borrow_mut(|pastes| pastes.push(kind));
+        }
+        extern "C" fn rect(_: u32, _: u32, _: u32) -> LoomHostRect {
+            LoomHostRect { x: 0., y: 0., w: 1., h: 16., found: true }
+        }
+        extern "C" fn index(_: u32, _: f32, _: f32) -> u32 { NONE }
+
+        window::install_hooks(frame, mouse, scroll, key);
+        loom_host_text_input(edited, rect, index);
+        loom_host_field(1, c"a".into(), false, 1, 1, NONE, NONE, 0., 0., 1., 16.);
+        let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, gpui_platform::current_text_system());
+        let handle = cx.open_window(size(px(480.), px(320.)), window::screen_view);
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+        cx.write_to_clipboard(ClipboardItem::new_string("copied".into()));
+        for button in [MouseButton::Left, MouseButton::Middle] {
+            let event = MouseDownEvent { button, position: gpui::point(px(5.), px(5.)), modifiers: Default::default(), click_count: 1, first_mouse: false };
+            cx.update_window(handle.into(), |_, window, cx| window.dispatch_event(PlatformInput::MouseDown(event), cx)).unwrap();
+        }
+        assert_eq!(PASTES.take(), [4]);
+        assert_eq!(cx.update(|cx| cx.read_from_primary()).and_then(|item| item.text()).as_deref(), Some("picked"));
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("copied"));
+        reset();
+    }
 
     #[test]
     fn slices_by_utf16_units_without_splitting_characters() {
@@ -275,6 +472,19 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::reversed_empty_ranges)]
+    fn empty_ranges_stay_empty_and_align_to_character_boundaries() {
+        let text = "a😀e\u{301}日";
+        assert_eq!(slice(text, 0..0), (0..0, String::new()));
+        assert_eq!(slice(text, 1..1), (1..1, String::new()));
+        assert_eq!(slice(text, 2..2), (1..1, String::new()));
+        assert_eq!(slice(text, 3..3), (3..3, String::new()));
+        assert_eq!(slice(text, 2..1), (1..1, String::new()));
+        assert_eq!(slice(text, 6..6), (6..6, String::new()));
+        assert_eq!(slice(text, 99..99), (6..6, String::new()));
+    }
+
+    #[test]
     fn ranges_round_trip_through_the_c_interface() {
         assert_eq!(ends(None), (NONE, NONE));
         assert_eq!(range(NONE, NONE), None);
@@ -282,5 +492,67 @@ mod tests {
         assert_eq!(range(2, 5), Some(2..5));
         assert_eq!(ends(Some(2..5)), (2, 5));
         assert_eq!(ends(Some(0..usize::MAX)), (0, NONE - 1));
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn unchanged_redraws_reuse_seen_text_and_clearing_shrinks_oversized_buffers() {
+        use gpui::{AppContext, TestAppContext, TestDispatcher};
+        use std::ffi::CString;
+
+        let _guard = super::super::media::tests::exclusive();
+        reset();
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            gpui_platform::current_text_system(),
+        );
+        let handle = cx.open_window(size(px(420.), px(560.)), super::super::window::screen_view);
+        let draft = CString::new("Draft line with UTF-8 content. ".repeat(200)).unwrap();
+        assert!(draft.as_bytes().len() > MAX_IDLE_FIELD_TEXT);
+        loom_host_field(1, draft.as_c_str().into(), false, 10, 10, NONE, NONE, 0., 0., 200., 24.);
+        cx.update_window(handle.into(), |_, window, cx| attend(window, cx)).unwrap();
+
+        let (field_ptr, field_cap) = FIELD.with_borrow(|f| (f.text.as_ptr(), f.text.capacity()));
+        let (seen_ptr, seen_cap) = NATIVE.with_borrow(|n| (n.seen.text.as_ptr(), n.seen.text.capacity()));
+        assert!(field_cap > MAX_IDLE_FIELD_TEXT && seen_cap > MAX_IDLE_FIELD_TEXT);
+
+        for caret in [10_u32, 24, 24, 40] {
+            loom_host_field(1, draft.as_c_str().into(), false, 8, caret, 8, caret, 0., 0., 200., 24.);
+            cx.update_window(handle.into(), |_, window, cx| attend(window, cx)).unwrap();
+            assert_eq!(FIELD.with_borrow(|f| f.text.as_ptr()), field_ptr);
+            assert_eq!(NATIVE.with_borrow(|n| n.seen.text.as_ptr()), seen_ptr);
+            assert_eq!(NATIVE.with_borrow(|n| (n.seen.anchor, n.seen.caret, n.seen.marked.clone())), (8, caret as usize, Some(8..caret as usize)));
+        }
+
+        loom_host_field(1, c"short reply".into(), false, 5, 5, NONE, NONE, 0., 0., 200., 24.);
+        cx.update_window(handle.into(), |_, window, cx| attend(window, cx)).unwrap();
+        assert_eq!(FIELD.with_borrow(|f| f.text.as_ptr()), field_ptr);
+        assert_eq!(NATIVE.with_borrow(|n| n.seen.text.as_ptr()), seen_ptr);
+        assert!(NATIVE.with_borrow(|n| n.seen.text == "short reply"));
+
+        loom_host_field(1, c"".into(), false, 0, 0, NONE, NONE, 0., 0., 200., 24.);
+        cx.update_window(handle.into(), |_, window, cx| attend(window, cx)).unwrap();
+        assert!(FIELD.with_borrow(|f| f.text.capacity()) <= MAX_IDLE_FIELD_TEXT);
+        assert!(NATIVE.with_borrow(|n| n.seen.text.capacity()) <= MAX_IDLE_FIELD_TEXT);
+
+        loom_host_field(0, c"".into(), false, 0, 0, NONE, NONE, 0., 0., 0., 0.);
+        cx.update_window(handle.into(), |_, window, cx| attend(window, cx)).unwrap();
+        assert!(NATIVE.with_borrow(|n| n.focus.is_none()));
+        drop(cx);
+        super::super::surface::recycle();
+    }
+
+    #[test]
+    fn sanitized_text_borrows_clean_input_and_strips_nul_bytes() {
+        assert!(matches!(sanitized_text("hello"), Cow::Borrowed("hello")));
+        let stripped = sanitized_text("a\0b\0c");
+        assert!(matches!(stripped, Cow::Owned(_)));
+        assert_eq!(stripped.as_ref(), "abc");
+        assert_eq!(sanitized_c_box("plain").unwrap().as_ref().to_str(), "plain");
+        assert_eq!(sanitized_c_box("a\0b").unwrap().as_ref().to_str(), "ab");
+        let (_, empty) = slice("abcdef", 10..20);
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
     }
 }

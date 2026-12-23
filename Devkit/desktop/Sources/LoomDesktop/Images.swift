@@ -3,6 +3,11 @@ import Foundation
 import LoomCompiler
 import LoomCore
 
+struct HostPicture {
+    let id: UInt32
+    var next: Double?
+}
+
 final class Images {
     enum Art {
         case vector(LoomVector, Icon)
@@ -38,20 +43,60 @@ final class Images {
     private let mediaFolder: URL?
     private let media: [String: String]
     private var arts: [String: Art?] = [:]
-    private var handles: [String: UInt32] = [:]
+    private(set) var handles: [String: UInt32] = [:]
     private var paths: [String: LoomVector?] = [:]
+    private var registeredImages: [String: (revision: Int, image: LoomLottieImage)] = [:]
+    private var registryObserver: NSObjectProtocol?
+    private let iconSet: LoomIconCatalog?
+    private let grays = GrayImages()
+    let samples = SampledImages()
     let bitmapScale = 2.0
+    var probe: (UInt32) -> (state: UInt32, size: CGSize) = { (loom_image_state($0), CGSize(width: Double(loom_image_width($0)), height: Double(loom_image_height($0)))) }
 
-    init(icons folder: URL?, media: URL?) throws {
+    init(icons: URL?, media: URL?) throws {
+        let isSet = icons?.pathExtension.lowercased() == "lvt"
+        iconSet = isSet ? try icons.map(LoomIconCatalog.init(file:)) : nil
+        let folder = isSet ? nil : icons
         self.folder = folder
         let index = folder?.appendingPathComponent("icons.json")
         if let index, FileManager.default.fileExists(atPath: index.path) {
-            icons = try JSONDecoder().decode([String: Icon].self, from: Data(contentsOf: index))
+            self.icons = try JSONDecoder().decode([String: Icon].self, from: Data(contentsOf: index))
         } else {
-            icons = [:]
+            self.icons = [:]
         }
         mediaFolder = media?.deletingLastPathComponent()
         self.media = try media.map { try JSONDecoder().decode([String: String].self, from: Data(contentsOf: $0)) } ?? [:]
+        registryObserver = NotificationCenter.default.addObserver(forName: LoomMediaData.didChange, object: nil, queue: nil) { [weak self] notification in
+            guard let self, let id = notification.userInfo?[LoomMediaData.changedIDKey] as? String else { return }
+            self.closeRegisteredImage(id)
+            loom_host_redraw()
+        }
+    }
+
+    deinit {
+        if let registryObserver { NotificationCenter.default.removeObserver(registryObserver) }
+        for item in registeredImages.values { loom_image_close_lottie(item.image) }
+    }
+
+    private func closeRegisteredImage(_ id: String) {
+        if let item = registeredImages.removeValue(forKey: id) {
+            samples.discard(item.image.id)
+            loom_image_close_lottie(item.image)
+        }
+    }
+
+    func registeredPicture(_ source: LoomMediaSource) -> (image: LoomLottieImage, revision: Int)? {
+        guard source.kind == "lottie", let id = source.dataID, let payload = source.payload else { return nil }
+        if let known = registeredImages[id], known.revision == payload.revision, loom_image_lottie_exists(known.image) {
+            return known
+        }
+        closeRegisteredImage(id)
+        guard !payload.data.isEmpty, payload.data.count <= loom_image_lottie_limit() else { return nil }
+        let bytes = [UInt8](payload.data)
+        let image = loom_image_load_lottie(bytes, bytes.count)
+        guard image.id != 0 else { return nil }
+        registeredImages[id] = (payload.revision, image)
+        return (image, payload.revision)
     }
 
     private func open(_ url: URL) -> UInt32 {
@@ -63,19 +108,57 @@ final class Images {
 
     func art(_ name: String) -> Art? {
         if let known = arts[name] { return known }
-        let made = load(name)
+        let made = packed(name).map { .vector($0, Icon(file: name)) } ?? load(name)
         if made == nil { Log.missing("image", name) }
         arts[name] = .some(made)
         return made
     }
 
-    private func load(_ name: String) -> Art? {
-        if let file = lookup(name) { return .bitmap(open(file), scale: 1) }
+    func holds(_ name: String) -> Bool {
+        if let known = arts[name] { return known != nil }
+        return lookup(name) != nil || packed(name) != nil || icon(name) != nil
+    }
+
+    private func packed(_ name: String) -> LoomVector? {
+        lookup(name) == nil ? iconSet?.vector(named: name) : nil
+    }
+
+    func takesInk(_ name: String) -> Bool { iconSet != nil && packed(name) != nil }
+
+    func gray(_ name: String) -> Art? {
+        switch art(name) {
+        case let .vector(vector, icon)?: return .vector(grays.vector(name, vector), icon)
+        case let .bitmap(id, scale)?: return grays.picture(id).map { .bitmap($0, scale: scale) }
+        case nil: return nil
+        }
+    }
+
+    static func isSymbol(_ name: String) -> Bool { !name.isEmpty && name.utf8.allSatisfy { 97...122 ~= $0 || 48...57 ~= $0 || $0 == 46 } }
+
+    func prepare(_ names: [String]) {
+        for name in names where arts[name] == nil {
+            if let file = lookup(name) {
+                _ = open(file)
+            } else if let (file, _) = icon(name), !Self.isDrawing(file) {
+                _ = open(file)
+            }
+        }
+    }
+
+    private static func isDrawing(_ file: URL) -> Bool { file.pathExtension.lowercased() == "svg" }
+
+    private func icon(_ name: String) -> (file: URL, entry: Icon)? {
         guard let folder else { return nil }
         let entry = icons[name] ?? Self.named(name)
         let file = folder.appendingPathComponent(entry.file).standardizedFileURL
         guard file.path.hasPrefix(folder.standardizedFileURL.path + "/"), FileManager.default.fileExists(atPath: file.path) else { return nil }
-        guard file.pathExtension == "svg" else { return .bitmap(open(file), scale: bitmapScale) }
+        return (file, entry)
+    }
+
+    private func load(_ name: String) -> Art? {
+        if let file = lookup(name) { return .bitmap(open(file), scale: 1) }
+        guard let (file, entry) = icon(name) else { return nil }
+        guard Self.isDrawing(file) else { return .bitmap(open(file), scale: bitmapScale) }
         do {
             return .vector(try LoomSVG.compile(String(contentsOf: file, encoding: .utf8)).vector, entry)
         } catch {
@@ -99,7 +182,13 @@ final class Images {
         return file.map { mediaFolder.appendingPathComponent($0) }
     }
 
+    var host: ((String, CGSize) -> HostPicture?)?
+
     func picture(_ name: String) -> UInt32? { lookup(name).map(open) }
+
+    func kind(_ name: String) -> LoomContentTransition.Picture {
+        name.isEmpty ? .none : lookup(name) != nil || art(name) == nil ? .hosted : .plain
+    }
 
     func size(_ name: String) -> CGSize? {
         switch art(name) {
@@ -108,16 +197,26 @@ final class Images {
             let zoom = CGFloat(icon.zoom ?? 1)
             return CGSize(width: vector.size.width * zoom, height: vector.size.height * zoom)
         case let .bitmap(id, scale)?:
-            guard loom_image_state(id) == 1 else { return nil }
-            return CGSize(width: Double(loom_image_width(id)) / scale, height: Double(loom_image_height(id)) / scale)
+            let bitmap = probe(id)
+            guard bitmap.state == 1 else { return nil }
+            return CGSize(width: bitmap.size.width / scale, height: bitmap.size.height / scale)
         case nil: return nil
         }
     }
 
+    func loading(_ name: String) -> Bool {
+        guard case let .bitmap(id, _)? = art(name) else { return false }
+        return probe(id).state == 0
+    }
+
+    static func compilePath(_ data: String) -> LoomVector? {
+        let clean = data.filter { $0 != "\"" && $0 != "<" && $0 != "&" }
+        return try? LoomSVG.compile("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\" viewBox=\"0 0 100 100\"><path d=\"\(clean)\"/></svg>").vector
+    }
+
     func path(_ data: String) -> LoomVector? {
         if let known = paths[data] { return known }
-        let clean = data.filter { $0 != "\"" && $0 != "<" && $0 != "&" }
-        let made = try? LoomSVG.compile("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\" viewBox=\"0 0 100 100\"><path d=\"\(clean)\"/></svg>").vector
+        let made = Self.compilePath(data)
         if paths.count > 512 { paths.removeAll() }
         paths[data] = .some(made)
         return made

@@ -1,8 +1,13 @@
 use super::*;
 
 impl State {
-    pub(super) fn gradient(self, scene: &mut Scene, p: &[u8]) -> Result<()> {
-        let (bounds, corner_radii) = self.shape(p);
+    pub(super) fn gradient(self, scene: &mut Scene, item: &Record) -> Result<()> {
+        let p = item.p;
+        let Shape {
+            bounds,
+            radii: corner_radii,
+            curve: corner_curve,
+        } = self.shape(item);
         let visible = bounds.intersect(&self.clip);
         if visible.is_empty() {
             return Ok(());
@@ -34,6 +39,7 @@ impl State {
                     order: 0,
                     bounds,
                     corner_radii,
+                    corner_curve,
                     content_mask,
                     background,
                     border_style: Default::default(),
@@ -52,6 +58,10 @@ impl State {
                 (max_y - min_y) as usize * count <= 500_000,
                 "too many gradient segments"
             );
+        }
+        let batch = count > 2;
+        if batch {
+            scene.push_layer();
         }
         for i in 0..count - 1 {
             let pair = &stops[i * 8..];
@@ -103,6 +113,9 @@ impl State {
                     }
                 }
             }
+        }
+        if batch {
+            scene.pop_layer();
         }
         Ok(())
     }

@@ -37,6 +37,40 @@ final class LoomTextEditTests: XCTestCase {
         XCTAssertEqual(words.word(from: 3, forward: true), 7)
     }
 
+    func testWordMovementFromInsideACombiningCharacter() {
+        var shortWord = LoomTextEdit("one \u{301}")
+        shortWord.place(4)
+        shortWord.replace(with: "e")
+        XCTAssertEqual(shortWord.caret, 5)
+        XCTAssertEqual(shortWord.word(from: shortWord.caret, forward: false), 4)
+        XCTAssertEqual(shortWord.word(from: shortWord.caret, forward: true), 6)
+        shortWord.place(4)
+        XCTAssertEqual(shortWord.word(from: shortWord.caret, forward: false), 0)
+
+        var longerWord = LoomTextEdit("one cafe\u{301}teria")
+        longerWord.place(8)
+        XCTAssertEqual(longerWord.caret, 8)
+        XCTAssertEqual(longerWord.word(from: longerWord.caret, forward: false), 4)
+        XCTAssertEqual(longerWord.word(from: longerWord.caret, forward: true), 14)
+    }
+
+    func testWordAtOffsetHoldsTheCharacterAfterIt() {
+        let words = LoomTextEdit("one two, три")
+        XCTAssertEqual([0, 2, 3, 4, 6, 7, 9, 11].map(words.word(at:)), [0..<3, 0..<3, 3..<4, 4..<7, 4..<7, 7..<8, 9..<12, 9..<12])
+        XCTAssertEqual([12, 99].map(words.word(at:)), [9..<12, 9..<12])
+        XCTAssertEqual(LoomTextEdit("a   b").word(at: 2), 1..<4)
+        XCTAssertEqual(LoomTextEdit("a ... b").word(at: 3), 2..<5)
+        XCTAssertEqual(LoomTextEdit("").word(at: 0), 0..<0)
+    }
+
+    func testWordAtOffsetStaysOnItsLineAndKeepsCharactersWhole() {
+        let lines = LoomTextEdit("one\ntwo\n\n")
+        XCTAssertEqual([3, 4, 7, 8, 9].map(lines.word(at:)), [0..<3, 4..<7, 4..<7, 8..<8, 9..<9])
+        XCTAssertEqual(LoomTextEdit("\none").word(at: 0), 0..<0)
+        XCTAssertEqual(LoomTextEdit("go \(family) e\u{301}t").word(at: 12), 12..<15)
+        XCTAssertEqual(LoomTextEdit("go \(family)").word(at: 3), 3..<11)
+    }
+
     func testCombiningMarkCommittedAfterItsBase() {
         var edit = LoomTextEdit("e")
         edit.replace(with: "\u{301}")
@@ -179,6 +213,70 @@ final class LoomTextEditTests: XCTestCase {
         XCTAssertEqual(several.text, "a\nb\nc\n\t")
     }
 
+    func testFilteredPastePreservesSelectionAndRedo() {
+        var edit = LoomTextEdit("hello world")
+        edit.replace(with: "!")
+        edit.revert()
+        edit.select(6..<11, reversed: true)
+
+        edit.replace(with: "\r\n")
+
+        XCTAssertEqual(edit.text, "hello world")
+        XCTAssertEqual(edit.anchor, 11)
+        XCTAssertEqual(edit.caret, 6)
+        XCTAssertEqual(edit.undoDepth, 0)
+        edit.redo()
+        XCTAssertEqual(edit.text, "hello world!")
+    }
+
+    func testFilteredMarkPreservesPreeditButEmptyMarkClearsIt() {
+        var edit = LoomTextEdit("abc")
+        edit.compose(1..<2)
+        let before = edit
+
+        edit.mark(with: "\r\n")
+        XCTAssertEqual(edit, before)
+
+        edit.mark(with: "")
+        XCTAssertEqual(edit.text, "ac")
+        XCTAssertNil(edit.marked)
+        XCTAssertEqual(edit.selection, 1..<1)
+        XCTAssertEqual(edit.undoDepth, 1)
+        edit.revert()
+        XCTAssertEqual(edit.text, "abc")
+    }
+
+    func testUnicodeLineBreaksAreNormalizedInBothFieldModes() {
+        var single = LoomTextEdit()
+        single.replace(with: "a\u{85}b\u{2028}c\u{2029}d")
+        XCTAssertEqual(single.text, "abcd")
+        XCTAssertEqual(single.caret, 4)
+        XCTAssertEqual(single.selection, 4..<4)
+        XCTAssertNil(single.marked)
+
+        var several = LoomTextEdit(multiline: true)
+        several.replace(with: "a\u{85}b\u{2028}c\u{2029}d")
+        XCTAssertEqual(several.text, "a\nb\nc\nd")
+        XCTAssertEqual(several.caret, 7)
+
+        several.replace(with: "\r\u{85}\n\u{2028}\u{2029}")
+        XCTAssertEqual(several.text, "a\nb\nc\nd\n\n\n\n\n")
+
+        var composing = LoomTextEdit()
+        composing.mark(with: "p\u{2028}q\u{85}r")
+        XCTAssertEqual(composing.text, "pqr")
+        XCTAssertEqual(composing.marked, 0..<3)
+        composing.replace(with: "p\u{85}q")
+        XCTAssertEqual(composing.text, "pq")
+        XCTAssertNil(composing.marked)
+        XCTAssertEqual(composing.selection, 2..<2)
+
+        var markedMultiline = LoomTextEdit(multiline: true)
+        markedMultiline.mark(with: "x\u{2029}y")
+        XCTAssertEqual(markedMultiline.text, "x\ny")
+        XCTAssertEqual(markedMultiline.marked, 0..<3)
+    }
+
     func testExternalChangeEndsComposition() {
         var edit = LoomTextEdit("a😀")
         edit.mark(with: "に")
@@ -240,5 +338,99 @@ final class LoomTextEditTests: XCTestCase {
         XCTAssertTrue(field.revert().committed)
         XCTAssertEqual(field.text, "xe\u{301}b")
         XCTAssertEqual(field.utf16Selection, LoomUTF16Range(start: 3, end: 3))
+    }
+
+    func testReplacingAPartOfTheDraftKeepsTheLimitAndTheFilter() {
+        var limited = LoomTextEdit("12", limit: 3)
+        limited.mark(with: "abcd")
+        XCTAssertTrue(limited.replace(2..<3, with: "x"))
+        XCTAssertNil(limited.marked)
+        XCTAssertEqual(limited.text, "12x")
+
+        var digits = LoomTextEdit("")
+        digits.allow = "[0-9]"
+        digits.mark(with: "ab")
+        XCTAssertTrue(digits.replace(0..<1, with: "1"))
+        XCTAssertNil(digits.marked)
+        XCTAssertEqual(digits.text, "1")
+
+        var ended = LoomTextEdit("")
+        ended.allow = "[0-9]"
+        ended.mark(with: "ab")
+        XCTAssertTrue(ended.replace(2..<2, with: ""))
+        XCTAssertNil(ended.marked)
+        XCTAssertEqual(ended.text, "")
+
+        var whole = LoomTextEdit("12", limit: 4)
+        whole.mark(with: "abcd")
+        XCTAssertTrue(whole.replace(with: "xy"))
+        XCTAssertEqual(whole.text, "12xy")
+    }
+
+    func testWordsKeepTheirUnderscoresApostrophesAndPoints() {
+        let edit = LoomTextEdit("user_name don't 3.14 well-known a.b")
+        XCTAssertEqual([0, 4, 13, 17, 23, 25, 27, 33].map(edit.word(at:)), [0..<9, 0..<9, 10..<15, 16..<20, 21..<25, 25..<26, 26..<31, 32..<35])
+        func stops(from start: Int, forward: Bool) -> [Int] {
+            var found: [Int] = [], at = start
+            while true {
+                let next = edit.word(from: at, forward: forward)
+                if next == at { return found }
+                found.append(next)
+                at = next
+            }
+        }
+        XCTAssertEqual(stops(from: 0, forward: true), [9, 15, 20, 25, 31, 35])
+        XCTAssertEqual(stops(from: 35, forward: false), [32, 26, 21, 16, 10, 0])
+    }
+
+    func testAMarkThatDoesNotJoinAWordEndsIt() {
+        XCTAssertEqual(LoomTextEdit("don\u{2019}t").word(at: 1), 0..<5)
+        XCTAssertEqual(LoomTextEdit("1,234").word(at: 0), 0..<5)
+        XCTAssertEqual(LoomTextEdit("1;2").word(at: 0), 0..<3)
+        XCTAssertEqual(LoomTextEdit("a,b").word(at: 0), 0..<1)
+        XCTAssertEqual(LoomTextEdit("a.1").word(at: 0), 0..<1)
+        XCTAssertEqual(LoomTextEdit("end. Next").word(at: 0), 0..<3)
+        XCTAssertEqual(LoomTextEdit("'quoted'").word(at: 3), 1..<7)
+        XCTAssertEqual(LoomTextEdit("x..y").word(at: 0), 0..<1)
+    }
+
+    func testARunOfTypingOrDeletingIsOneUndoStep() {
+        func steps(_ change: (inout LoomTextEdit) -> Void) -> [String] {
+            var edit = LoomTextEdit("one two"), texts: [String] = []
+            change(&edit)
+            while edit.revertible {
+                edit.revert()
+                texts.append(edit.text)
+            }
+            return texts
+        }
+        func type(_ text: String, _ edit: inout LoomTextEdit) { for letter in text { edit.replace(with: String(letter), as: .typing) } }
+        func erase(_ count: Int, _ edit: inout LoomTextEdit) { for _ in 0..<count { edit.replace(edit.before(edit.caret)..<edit.caret, with: "", as: .deleting) } }
+        XCTAssertEqual(steps { type(" three", &$0) }, ["one two"])
+        XCTAssertEqual(steps { $0.replace(with: "a"); $0.replace(with: "b") }, ["one twoa", "one two"])
+        XCTAssertEqual(steps { type("ab", &$0); $0.place($0.caret); type("c", &$0) }, ["one twoab", "one two"])
+        XCTAssertEqual(steps { type("ab", &$0); $0.select($0.caret..<$0.caret); type("c", &$0) }, ["one twoab", "one two"])
+        XCTAssertEqual(steps { type("ab", &$0); $0.replace(0..<0, with: "c", as: .typing) }, ["one twoab", "one two"])
+        XCTAssertEqual(steps { type("ab", &$0); $0.replace($0.caret - 1..<$0.caret, with: "c", as: .typing); type("d", &$0) }, ["one twoab", "one two"])
+        XCTAssertEqual(steps { type("ab", &$0); $0.replace(with: "c"); type("d", &$0) }, ["one twoabc", "one twoab", "one two"])
+        XCTAssertEqual(steps { type("ab", &$0); erase(3, &$0); type("c", &$0) }, ["one tw", "one twoab", "one two"])
+        XCTAssertEqual(steps { $0.place(3); erase(2, &$0); $0.replace(1..<3, with: "", as: .deleting) }, ["one two"])
+        XCTAssertEqual(steps { type("ab", &$0); $0.mark(with: "c"); $0.replace(with: "d"); type("e", &$0) }, ["one twoabd", "one twoab", "one two"])
+        XCTAssertEqual(steps { type("ab", &$0); $0.revert(); $0.redo(); type("c", &$0) }, ["one twoab", "one two"])
+        XCTAssertEqual(steps { type("ab", &$0); $0.reset("one twoab!"); $0.replace(9..<9, with: "c", as: .typing) }, ["one twoab!"])
+        var editor = LoomFieldEditor(text: "one")
+        type("a", &editor.edit)
+        editor.beginBatchEdit()
+        type("b", &editor.edit)
+        editor.endBatchEdit()
+        type("c", &editor.edit)
+        XCTAssertEqual(steps { $0 = editor.edit }, ["oneab", "onea", "one"])
+        editor = LoomFieldEditor(text: "one")
+        type("a", &editor.edit)
+        editor.beginBatchEdit()
+        editor.edit.replace(3..<4, with: "b")
+        editor.endBatchEdit()
+        type("c", &editor.edit)
+        XCTAssertEqual(steps { $0 = editor.edit }, ["oneb", "onea", "one"])
     }
 }

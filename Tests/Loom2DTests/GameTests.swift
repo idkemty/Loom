@@ -4,6 +4,8 @@ import AppKit
 @testable import LoomUI
 import LoomCompiler
 import LoomCore
+import LoomGalleryDemos
+import LoomTools
 
 final class GameTests: XCTestCase {
     override func setUp() {
@@ -16,6 +18,28 @@ final class GameTests: XCTestCase {
         v.startSources()
         v.updateNow()
         return v
+    }
+
+    func testShardBreakerKeepsLivesAfterTheWallIsCleared() throws {
+        let page = try XCTUnwrap(LoomGallery.page("game-breaker"))
+        let v = try view(page.source)
+        v.runtime.set("shards", .list([["id": "s0", "x": 16, "y": 56, "hue": 190]]))
+        v.runtime.set("ready", .bool(false))
+        v.handle("collide", [.string("ball"), .string("s0"), .double(100)])
+        XCTAssertEqual(v.runtime.value(of: "won"), .bool(true))
+        v.handle("sensor", [.string("pit"), .string("ball")])
+        XCTAssertEqual(v.runtime.value(of: "lives"), .int(3))
+    }
+
+    func testDemoResetReturnsTheMotorSlidersToTheMotors() throws {
+        for (id, button, state, start) in [("native2d-controls", "n2d.reset", "motor", 90.0), ("p2d-joints", "joints.reset", "lift", 60.0)] {
+            let v = try view(try XCTUnwrap(LoomGallery.page(id)).source, size: CGSize(width: 700, height: 700))
+            v.runtime.set(state, .double(-100))
+            v.updateNow()
+            let reset = try XCTUnwrap(v.elements(where: { $0.style.id == button }, limit: 1).first)
+            v.activate(reset)
+            XCTAssertEqual(v.runtime.value(of: state)?.asDouble, start, id)
+        }
     }
 
     func run(_ p: LoomPhysicsPlugin, seconds: Double, fps: Double = 60) {
@@ -49,6 +73,23 @@ final class GameTests: XCTestCase {
         XCTAssertThrowsError(try LoomCompiler.compile("Physics { Rect().body(.dynamic).joint(kind: .elastic) }"))
         XCTAssertThrowsError(try LoomCompiler.compile("Physics { Rect().body(.dynamic).joint(to: \"a\", springiness: 3) }"))
         XCTAssertNoThrow(try LoomCompiler.compile("state t = \"a\"\nPhysics { Rect().body(.dynamic).joint(to: t, kind: .rope, links: 8, width: 3, color: .accent) }"))
+    }
+
+    func testTogglingBoundsFromStateAddsAndRemovesTheWalls() throws {
+        let v = try view("""
+        state walls = false
+        Physics(gravity: [0, 1000], bounds: walls) {
+            Rect().frame(width: 40, height: 40).offset(x: 100, y: 100).body(.dynamic).id("box")
+        }.frame(width: 400, height: 600)
+        """)
+        let p = try XCTUnwrap(v.plugin(LoomPhysicsPlugin.self))
+        for walls in [true, false, true] {
+            v.runtime.set("walls", .bool(walls))
+            v.updateNow()
+            XCTAssertEqual(p.boundsBody >= 0, walls)
+        }
+        run(p, seconds: 3)
+        XCTAssertLessThanOrEqual(center(p, "box").y, 600)
     }
 
     func testSpringAttachedElementReturnsToItsPlace() throws {
@@ -95,6 +136,31 @@ final class GameTests: XCTestCase {
         v.runtime.set("on", .bool(true))
         v.updateNow()
         XCTAssertEqual(p.records.count, 1, "a respawned body gets its joint again")
+    }
+
+    func testAMissingOrRemovedJointTargetKeepsTheBodysOtherJoints() throws {
+        let v = try view("""
+        state hasHook = true
+        Physics(gravity: [0, 0]) {
+            if hasHook { Rect().frame(width: 20, height: 20).offset(x: 40, y: 40).body(.static).id("hook") }
+            Rect().frame(width: 20, height: 20).offset(x: 200, y: 40).body(.static).id("post")
+            Rect().frame(width: 20, height: 20).offset(x: 120, y: 200).body(.dynamic)
+                .joint(to: "nobody", kind: .distance)
+                .joint(to: "hook", kind: .distance)
+                .joint(to: "post", kind: .distance)
+                .id("bob")
+        }.frame(width: 400, height: 600)
+        """)
+        let p = try XCTUnwrap(v.plugin(LoomPhysicsPlugin.self))
+        let post = try XCTUnwrap(p.bodies.first { $0.element.style.id == "post" }).id
+        XCTAssertEqual(p.records.count, 2, "the joints with existing targets build while the missing one waits")
+        v.runtime.set("hasHook", .bool(false))
+        v.updateNow()
+        XCTAssertEqual(p.records.count, 1, "removing one target keeps the body's other joint")
+        XCTAssertEqual(try XCTUnwrap(p.records.first?.target), post)
+        v.runtime.set("hasHook", .bool(true))
+        v.updateNow()
+        XCTAssertEqual(p.records.count, 2, "a returning target builds its joint again")
     }
 
     func testEveryJointKindBuilds() throws {
@@ -152,7 +218,7 @@ final class GameTests: XCTestCase {
         let rec = try XCTUnwrap(p.records.first)
         XCTAssertEqual(rec.links.count, 12)
         XCTAssertEqual(rec.joints.count, 14, "12 links + 1 end + 1 max-length rope")
-        let rope = try XCTUnwrap(rec.rope)
+        let rope = try XCTUnwrap(rec.rope).layer
         XCTAssertNotNil(rope.superlayer)
         let start = hypot(center(p, "ball").x - center(p, "hook").x, center(p, "ball").y - center(p, "hook").y)
         var lowest: CGFloat = 0, longest: CGFloat = 0
@@ -326,6 +392,26 @@ final class GameTests: XCTestCase {
         _ = p.mouseUp(v, at: CGPoint(x: 300, y: 300))
         XCTAssertEqual(v.runtime.value(of: "dropped"), .string("box"))
         XCTAssertGreaterThan(v.runtime.value(of: "flung")?.asDouble ?? 0, 0)
+    }
+
+    func testResetWhileDraggingKeepsTheJointsOfTheNewBody() throws {
+        let v = try view("""
+        import p2d
+        Physics(bounds: false) {
+            Rect().frame(width: 60, height: 60).offset(x: 170, y: 270).body(.dynamic, drag: true).joint(kind: .spring).id("box")
+        }.frame(width: 400, height: 600)
+        """)
+        let p = try XCTUnwrap(v.plugin(LoomPhysicsPlugin.self))
+        let down = NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        XCTAssertTrue(p.mouseDown(v, at: CGPoint(x: 200, y: 300), event: down))
+        XCTAssertGreaterThanOrEqual(p.mouseJoint, 0)
+        p.perform("p2d.reset", [])
+        XCTAssertEqual(p.mouseJoint, -1)
+        _ = p.mouseDragged(v, at: CGPoint(x: 220, y: 300))
+        _ = p.mouseUp(v, at: CGPoint(x: 220, y: 300))
+        for _ in 0..<180 { p.tick(1 / 60) }
+        let body = try XCTUnwrap(p.body(named: "box"))
+        XCTAssertEqual(Double(p.world.position(p.bodies[body].id).y * p.config.scale), 300, accuracy: 60)
     }
 
     func testClickOnABodyRunsTapWhenTheDocumentAlsoHandlesDrag() throws {

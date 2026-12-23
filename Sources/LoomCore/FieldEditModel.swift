@@ -110,6 +110,7 @@ public struct LoomFieldEditor: Equatable, Sendable {
 
     public mutating func beginSession(_ id: UInt64) {
         edit.unmark()
+        edit.endUndoGroup()
         sessionID = id
         batchDepth = 0
         batchCommitted = false
@@ -117,18 +118,20 @@ public struct LoomFieldEditor: Equatable, Sendable {
 
     @discardableResult
     public mutating func endSession() -> LoomFieldEditResult {
-        let ended = LoomFieldEditResult(markedChanged: edit.marked != nil, committed: edit.marked != nil || batchCommitted)
-        beginSession(0)
-        if ended.committed { commitCount += 1 }
-        return ended
+        apply(commits: edit.marked != nil || batchCommitted) { $0.beginSession(0) }
     }
 
     @discardableResult
-    public mutating func reset(text: String) -> LoomFieldEditResult { apply(commits: false) { $0.edit.reset(text) } }
+    public mutating func reset(text: String) -> LoomFieldEditResult {
+        let result = apply(commits: false) { $0.edit.reset(text) }
+        if result.textChanged { batchCommitted = false }
+        return result
+    }
 
     @discardableResult
     public mutating func beginBatchEdit(session: UInt64? = nil) -> Bool {
         guard accept(session) else { return false }
+        if batchDepth == 0 { edit.beginUndoGroup() }
         batchDepth += 1
         return true
     }
@@ -138,8 +141,9 @@ public struct LoomFieldEditor: Equatable, Sendable {
         guard accept(session) else { return LoomFieldEditResult(rejected: true) }
         guard batchDepth > 0 else { return LoomFieldEditResult() }
         batchDepth -= 1
-        guard batchDepth == 0, batchCommitted else { return LoomFieldEditResult() }
-        batchCommitted = false
+        guard batchDepth == 0 else { return LoomFieldEditResult() }
+        edit.endUndoGroup()
+        guard batchCommitted, edit.marked == nil else { return LoomFieldEditResult() }
         return LoomFieldEditResult(committed: recordCommit())
     }
 
@@ -150,22 +154,25 @@ public struct LoomFieldEditor: Equatable, Sendable {
 
     @discardableResult
     public mutating func setComposingRegion(utf16Start: Int, utf16End: Int, session: UInt64? = nil) -> LoomFieldEditResult {
-        apply(session, commits: false) { $0.edit.compose($0.span(utf16Start, utf16End)) }
+        applyComposition(session) { $0.edit.compose($0.span(utf16Start, utf16End)) }
     }
 
     @discardableResult
     public mutating func setComposingText(_ raw: String, newCursorPosition: Int, session: UInt64? = nil) -> LoomFieldEditResult {
-        apply(session, commits: false) { editor in
-            editor.insert(raw, over: editor.edit.marked ?? editor.edit.selection, cursor: newCursorPosition) { edit, made, _ in
-                if edit.marked == nil, made.isEmpty { edit.replace(with: "") } else { edit.mark(with: made) }
+        applyComposition(session) { editor in
+            guard let insert = editor.edit.normalizedInput(raw) else { return }
+            editor.insert(insert, over: editor.edit.marked ?? editor.edit.selection, cursor: newCursorPosition, fitting: false) { edit, made, _ in
+                if edit.marked == nil, made.isEmpty { return edit.replace(with: "") }
+                edit.mark(with: made)
+                return true
             }
         }
     }
 
     @discardableResult
     public mutating func commitText(_ raw: String, newCursorPosition: Int, session: UInt64? = nil) -> LoomFieldEditResult {
-        apply(session, commits: true) { editor in
-            editor.insert(raw, over: editor.edit.marked ?? editor.edit.selection, cursor: newCursorPosition) { edit, made, _ in edit.replace(with: made) }
+        commitInput(raw, session: session) { editor, insert in
+            editor.insert(insert, over: editor.edit.marked ?? editor.edit.selection, cursor: newCursorPosition) { edit, made, _ in edit.replace(with: made) }
         }
     }
 
@@ -176,21 +183,21 @@ public struct LoomFieldEditor: Equatable, Sendable {
 
     @discardableResult
     public mutating func replaceText(utf16Start: Int, utf16End: Int, text raw: String, newCursorPosition: Int, session: UInt64? = nil) -> LoomFieldEditResult {
-        apply(session, commits: true) { editor in
-            editor.edit.unmark()
-            editor.insert(raw, over: editor.span(utf16Start, utf16End), cursor: newCursorPosition) { edit, made, range in edit.replace(range, with: made) }
+        commitInput(raw, session: session) { editor, insert in
+            let range = editor.edit.unmark(moving: editor.span(utf16Start, utf16End))
+            editor.insert(insert, over: range, cursor: newCursorPosition) { edit, made, range in edit.replace(range, with: made) }
         }
     }
 
     @discardableResult
-    public mutating func deleteSurroundingText(beforeUTF16: Int, afterUTF16: Int, session: UInt64? = nil) -> LoomFieldEditResult {
-        let selection = edit.selection
-        return delete(beforeUTF16, afterUTF16, session, from: unit(selection.lowerBound - max(0, beforeUTF16), .down), to: unit(selection.upperBound + max(0, min(edit.length, afterUTF16)), .up))
+    public mutating func deleteSurroundingText(beforeUTF16: Int, afterUTF16: Int, keepingComposition: Bool = true, session: UInt64? = nil) -> LoomFieldEditResult {
+        let kept = surrounded(keepingComposition)
+        return delete(beforeUTF16, afterUTF16, session, around: kept, from: unit(kept.lowerBound - max(0, beforeUTF16), .down), to: unit(kept.upperBound + max(0, min(edit.length, afterUTF16)), .up))
     }
 
     @discardableResult
     public mutating func deleteSurroundingTextInCodePoints(beforeCodePoints: Int, afterCodePoints: Int, session: UInt64? = nil) -> LoomFieldEditResult {
-        let selection = edit.selection
+        let kept = surrounded(true)
         func reach(_ characters: some Sequence<Character>, _ points: Int) -> Int {
             var left = points, units = 0
             for character in characters where left > 0 {
@@ -199,15 +206,20 @@ public struct LoomFieldEditor: Equatable, Sendable {
             }
             return units
         }
-        return delete(beforeCodePoints, afterCodePoints, session, from: selection.lowerBound - reach(edit[0..<selection.lowerBound].reversed(), beforeCodePoints),
-                      to: selection.upperBound + reach(edit[selection.upperBound..<edit.length], afterCodePoints))
+        return delete(beforeCodePoints, afterCodePoints, session, around: kept, from: kept.lowerBound - reach(edit[0..<kept.lowerBound].reversed(), beforeCodePoints),
+                      to: kept.upperBound + reach(edit[kept.upperBound..<edit.length], afterCodePoints))
     }
 
-    private mutating func delete(_ before: Int, _ after: Int, _ session: UInt64?, from: Int, to: Int) -> LoomFieldEditResult {
-        guard before >= 0, after >= 0 else { return LoomFieldEditResult(rejected: true) }
+    private func surrounded(_ keepingComposition: Bool) -> Range<Int> {
         let selection = edit.selection
-        let ranges = [(before > 0 ? min(from, selection.lowerBound) : selection.lowerBound)..<selection.lowerBound,
-                      selection.upperBound..<(after > 0 ? max(to, selection.upperBound) : selection.upperBound)]
+        guard keepingComposition, let marked = edit.marked, marked.lowerBound <= selection.lowerBound, selection.upperBound <= marked.upperBound else { return selection }
+        return marked
+    }
+
+    private mutating func delete(_ before: Int, _ after: Int, _ session: UInt64?, around kept: Range<Int>, from: Int, to: Int) -> LoomFieldEditResult {
+        guard before >= 0, after >= 0 else { return LoomFieldEditResult(rejected: true) }
+        let ranges = [(before > 0 ? min(from, kept.lowerBound) : kept.lowerBound)..<kept.lowerBound,
+                      kept.upperBound..<(after > 0 ? max(to, kept.upperBound) : kept.upperBound)]
         guard accept(session), ranges.contains(where: { !$0.isEmpty }) else { return LoomFieldEditResult(rejected: !accept(session)) }
         var changed = self
         changed.edit.delete(ranges)
@@ -216,6 +228,9 @@ public struct LoomFieldEditor: Equatable, Sendable {
 
     @discardableResult
     public mutating func revert() -> LoomFieldEditResult { apply(commits: edit.revertible) { $0.edit.revert() } }
+
+    @discardableResult
+    public mutating func redo() -> LoomFieldEditResult { apply(commits: edit.canRedo) { $0.edit.redo() } }
 
     public func textBeforeCursor(maxUTF16: Int) -> String {
         let end = edit.selection.lowerBound
@@ -241,6 +256,7 @@ public struct LoomFieldEditor: Equatable, Sendable {
             batchCommitted = true
             return false
         }
+        batchCommitted = false
         commitCount += 1
         return true
     }
@@ -249,13 +265,28 @@ public struct LoomFieldEditor: Equatable, Sendable {
         guard accept(session) else { return LoomFieldEditResult(rejected: true) }
         let old = edit
         change(&self)
-        return LoomFieldEditResult(textChanged: edit.text != old.text, selectionChanged: (edit.anchor, edit.caret) != (old.anchor, old.caret),
+        return LoomFieldEditResult(textChanged: !edit.text.utf16.elementsEqual(old.text.utf16), selectionChanged: (edit.anchor, edit.caret) != (old.anchor, old.caret),
                                    markedChanged: edit.marked != old.marked, committed: commits && recordCommit())
     }
 
-    private mutating func insert(_ raw: String, over range: Range<Int>, cursor: Int, _ change: (inout LoomTextEdit, String, Range<Int>) -> Void) {
-        let made = edit.fitted(edit.clean(raw), range)
-        change(&edit, made, range)
+    private mutating func applyComposition(_ session: UInt64?, _ change: (inout Self) -> Void) -> LoomFieldEditResult {
+        let before = edit.committedText
+        var result = apply(session, commits: false, change)
+        if result.anyChange, edit.marked == nil, batchCommitted || !edit.text.utf16.elementsEqual(before.utf16) {
+            result.committed = recordCommit()
+        }
+        return result
+    }
+
+    private mutating func commitInput(_ raw: String, session: UInt64?, _ change: (inout Self, String) -> Void) -> LoomFieldEditResult {
+        guard accept(session) else { return LoomFieldEditResult(rejected: true) }
+        guard let insert = edit.normalizedInput(raw) else { return LoomFieldEditResult() }
+        return apply(commits: true) { change(&$0, insert) }
+    }
+
+    private mutating func insert(_ insert: String, over range: Range<Int>, cursor: Int, fitting: Bool = true, _ change: (inout LoomTextEdit, String, Range<Int>) -> Bool) {
+        let made = fitting ? edit.fitted(insert, range) : insert
+        guard change(&edit, made, range) else { return }
         let start = range.lowerBound, end = start + made.utf16.count
         guard cursor != 1 else { return edit.place(end) }
         edit.place(cursor > 0 ? unit(end + min(edit.length, cursor - 1), .up) : unit(start + max(-edit.length, cursor), .down))

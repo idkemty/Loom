@@ -31,6 +31,11 @@ public enum LoomFuzzDriver {
             var cases = 0
             while Date() < end {
                 let outcome = spawn(executable, arguments: ["fuzz-run", target.rawValue, String(seed), String(next), String(effectiveBatch)] + extraArguments, caseTimeout: caseTimeout, until: end)
+                if outcome.failure == "spawn" {
+                    failures.append(Failure(target: target, seed: seed, iteration: next, kind: "spawn", input: nil))
+                    log("SPAWN \(target.rawValue): could not start \(executable.path)")
+                    return failures
+                }
                 cases += max(0, outcome.last - next + 1)
                 if let kind = outcome.failure {
                     let iteration = max(next, outcome.last)
@@ -107,7 +112,7 @@ public enum LoomFuzzDriver {
         for line in String(decoding: buffer, as: UTF8.self).split(separator: "\n") {
             if line == "done" { finished = true } else if let i = Int(line) { last = i }
         }
-        let outcome = Outcome(last: last, finished: finished, failure: hung ? "hang" : (finished || stopped ? nil : "crash"))
+        let outcome = Outcome(last: last, finished: finished, failure: hung ? "hang" : (stopped || (finished && process.terminationStatus == 0) ? nil : "crash"))
         lock.unlock()
         return outcome
     }

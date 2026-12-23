@@ -1,11 +1,10 @@
-import AppKit
 import LoomCore
 
 extension Element {
-    var defaultHoverFeedback: Bool { LoomView.buttonHoverFallback && defaultFeedback }
+    var defaultHoverFeedback: Bool { LoomButtonStatePlan.defaultHoverFeedback(hoverFallback: LoomView.buttonHoverFallback, defaultFeedback: defaultFeedback) }
 
     var defaultFeedback: Bool {
-        LoomView.buttonFeedback && !style.disabled && (kind == .button || (style.onTap != nil && style.accessibilityRole == "button"))
+        LoomButtonStatePlan.defaultFeedback(enabled: LoomView.buttonFeedback, disabled: style.disabled, isButton: kind == .button, hasOnTap: style.onTap != nil, role: style.accessibilityRole)
     }
 }
 
@@ -13,14 +12,14 @@ extension Renderer {
     func stateBackground(_ e: Element, pressed on: Bool, hovered: Bool) -> CGColor? {
         if on, let press = e.style.pressColor { return theme.color(press, default: "highlight") }
         if hovered, !e.style.disabled, let hover = e.style.hoverColor ?? (e.defaultHoverFeedback && e.style.pressColor == nil ? .token("highlight") : nil), let c = theme.colorOrNil(hover) { return c }
-        if e.kind == .slider || e.kind == .progress || e.kind == .stepSlider { return nil }
+        if LoomButtonStatePlan.skipsBackgroundForControl(isSlider: e.kind == .slider, isProgress: e.kind == .progress, isStepSlider: e.kind == .stepSlider) { return nil }
         return theme.colorOrNil(e.style.background) ?? (e.renderObject as? LoomLayer)?.groupBackground
     }
 
     static func stateTarget(_ e: Element) -> Element? {
         var p: Element? = e
         while let x = p {
-            if x.kind == .button || x.style.onTap != nil { return x }
+            if LoomButtonStatePlan.isInteractiveTarget(isButton: x.kind == .button, hasOnTap: x.style.onTap != nil) { return x }
             p = x.parent
         }
         return nil
@@ -43,7 +42,7 @@ extension Renderer {
     }
 
     func prepareState(_ l: LoomLayer, _ e: Element) {
-        guard e.style.hasStateContent || l.hasState else { return }
+        guard LoomButtonStatePlan.shouldPrepareState(hasStateContent: e.style.hasStateContent, layerHasState: l.hasState) else { return }
         let state = stateContent(e)
         if let i = l as? ImageLayer {
             i.stateImage = state.image
@@ -57,60 +56,13 @@ extension Renderer {
         guard let t = t else { return }
         func visit(_ e: Element) {
             if e.style.hasStateContent, Renderer.stateTarget(e) === t, let l = e.renderObject as? LoomLayer {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                prepareState(l, e)
-                l.configure(e, theme: theme)
-                CATransaction.commit()
+                LoomLayerTransaction.still {
+                    prepareState(l, e)
+                    l.configure(e, theme: theme)
+                }
             }
             e.children.forEach(visit)
         }
         visit(t)
-    }
-}
-
-extension LoomView {
-    static func cursor(named name: String) -> NSCursor? {
-        switch name {
-        case "arrow": return .arrow
-        case "pointingHand", "pointer": return .pointingHand
-        case "iBeam", "text": return .iBeam
-        case "iBeamVertical": return .iBeamCursorForVerticalLayout
-        case "crosshair": return .crosshair
-        case "openHand": return .openHand
-        case "closedHand": return .closedHand
-        case "resizeLeftRight": return .resizeLeftRight
-        case "resizeUpDown": return .resizeUpDown
-        case "resizeLeft": return .resizeLeft
-        case "resizeRight": return .resizeRight
-        case "resizeUp": return .resizeUp
-        case "resizeDown": return .resizeDown
-        case "operationNotAllowed": return .operationNotAllowed
-        case "dragCopy": return .dragCopy
-        case "dragLink": return .dragLink
-        case "contextualMenu": return .contextualMenu
-        case "disappearingItem": return .disappearingItem
-        case "resizeNorthWestSouthEast": return systemCursor("_windowResizeNorthWestSouthEastCursor")
-        case "resizeNorthEastSouthWest": return systemCursor("_windowResizeNorthEastSouthWestCursor")
-        default: return nil
-        }
-    }
-
-    private static func systemCursor(_ selector: String) -> NSCursor? {
-        let sel = NSSelectorFromString(selector)
-        guard NSCursor.responds(to: sel) else { return nil }
-        return NSCursor.perform(sel)?.takeUnretainedValue() as? NSCursor
-    }
-
-    func elementCursor(at p: CGPoint) -> NSCursor? {
-        guard Self.buttonPointer || pointerCensus.contains(.cursor), let (e, local) = hit(runtime.root, p, {
-            !$0.style.cursor.isEmpty || ($0.kind == .stepSlider && isInteractive($0)) ||
-                (Self.buttonPointer && !$0.style.disabled && ($0.kind == .button || $0.style.onTap != nil) && $0.style.accessibilityRole != "none")
-        }) else { return nil }
-        if e.style.cursor.isEmpty && e.kind != .stepSlider { return .pointingHand }
-        if e.style.cursor.isEmpty {
-            return (e.renderObject as? StepSliderLayer)?.stepRects.contains { $0.contains(local) } == true ? .pointingHand : nil
-        }
-        return LoomView.cursor(named: e.style.cursor)
     }
 }

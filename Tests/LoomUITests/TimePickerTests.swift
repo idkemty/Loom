@@ -26,8 +26,8 @@ final class TimePickerTests: XCTestCase {
         try XCTUnwrap(view.element(id: "t")?.renderObject as? TimePickerLayer)
     }
 
-    func key(_ code: UInt16, _ picker: TimePickerLayer) {
-        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: picker.view?.window?.windowNumber ?? 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+    func key(_ code: UInt16, _ picker: TimePickerLayer, modifiers: NSEvent.ModifierFlags = []) {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: picker.view?.window?.windowNumber ?? 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
         picker.responder.keyDown(with: event)
     }
 
@@ -126,6 +126,17 @@ final class TimePickerTests: XCTestCase {
         w.close()
     }
 
+    func testEscapeGivesTheKeyboardBackToTheView() throws {
+        let (w, view) = try make()
+        let p = try picker(view)
+        view.focus(view.element(id: "t"))
+        XCTAssertTrue(w.firstResponder === p.responder)
+        key(53, p)
+        XCTAssertTrue(w.firstResponder === view)
+        XCTAssertNil(view.focused)
+        w.close()
+    }
+
     func testTypedDigitsReplaceThenAppendAndMoveRight() throws {
         let (w, view) = try make()
         let p = try picker(view)
@@ -151,7 +162,7 @@ final class TimePickerTests: XCTestCase {
         w.close()
     }
 
-    func testASecondDigitAfterZeroOrTenReplacesAndStays() throws {
+    func testASecondDigitAfterZeroFillsTheField() throws {
         let (w, view) = try make()
         let p = try picker(view)
         XCTAssertTrue(view.focusField(id: "t"))
@@ -159,8 +170,7 @@ final class TimePickerTests: XCTestCase {
         digit(4, p)
         view.updateNow()
         XCTAssertEqual(view.runtime.value(of: "seen"), time(4, 5))
-        XCTAssertEqual(p.focusedField, 0)
-        key(124, p)
+        XCTAssertEqual(p.focusedField, 1)
         digit(6, p)
         digit(8, p)
         view.updateNow()
@@ -186,7 +196,25 @@ final class TimePickerTests: XCTestCase {
         digit(4, p)
         view.updateNow()
         XCTAssertEqual(view.runtime.value(of: "seen"), time(1, 4, 3))
+        let shiftTab = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.shift], timestamp: 0, windowNumber: w.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48)!
+        _ = p.keyDown(shiftTab)
+        XCTAssertEqual(p.focusedField, 0)
+        _ = p.keyDown(shiftTab)
+        XCTAssertEqual(p.focusedField, 2)
+        _ = p.keyDown(shiftTab)
+        XCTAssertEqual(p.focusedField, 1)
         w.close()
+    }
+
+    func testShiftTabMovesToThePreviousField() throws {
+        let (w, view) = try make("[\"hours\": 9, \"minutes\": 5, \"seconds\": 7]")
+        defer { w.close() }
+        let p = try picker(view)
+        p.focus(2)
+        for expected in [1, 0, 2] {
+            key(48, p, modifiers: .shift)
+            XCTAssertEqual(p.focusedField, expected)
+        }
     }
 
     func testWithoutSecondsLeftFromHoursAndRightFromMinutesWrap() throws {
@@ -302,7 +330,7 @@ final class TimePickerTests: XCTestCase {
         key(91, p)
         view.updateNow()
         XCTAssertEqual(view.runtime.value(of: "seen"), time(8, 2, 59))
-        XCTAssertEqual(p.focusedField, 0)
+        XCTAssertEqual(p.focusedField, 1)
         w.close()
     }
 
@@ -390,7 +418,7 @@ final class TimePickerTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === picker.responder)
         XCTAssertTrue(hour.accessibilityPerformIncrement())
         view.updateNow()
-        XCTAssertEqual(picker.accessibilityTimeValue, "10:05")
+        XCTAssertEqual(picker.speech.value, "10:05")
         XCTAssertEqual(view.runtime.value(of: "changes"), .int(1))
 
         view.runtime.set("locked", .bool(true))
@@ -407,7 +435,7 @@ final class TimePickerTests: XCTestCase {
         view.mouseDown(with: event)
         view.updateNow()
         XCTAssertFalse(window.firstResponder === picker.responder)
-        XCTAssertEqual(picker.accessibilityTimeValue, "10:05")
+        XCTAssertEqual(picker.speech.value, "10:05")
         XCTAssertEqual(view.runtime.value(of: "changes"), .int(1))
 
         view.runtime.set("locked", .bool(false))
@@ -416,7 +444,7 @@ final class TimePickerTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === picker.responder)
         digit(5, picker)
         view.updateNow()
-        XCTAssertEqual(picker.accessibilityTimeValue, "05:05")
+        XCTAssertEqual(picker.speech.value, "05:05")
         XCTAssertEqual(view.runtime.value(of: "changes"), .int(2))
     }
 
@@ -435,7 +463,7 @@ final class TimePickerTests: XCTestCase {
         XCTAssertIdentical(fields.first, layer.fieldAccessibilityElements.first)
         let current = try XCTUnwrap(layer.fieldAccessibilityElements.last)
         XCTAssertTrue(current.accessibilityPerformIncrement())
-        XCTAssertEqual(layer.accessibilityTimeValue, "01:02:05")
+        XCTAssertEqual(layer.speech.value, "01:02:05")
     }
 
     func testReusedPickerRejectsInputFromItsPreviousOwner() throws {
@@ -477,13 +505,13 @@ final class TimePickerTests: XCTestCase {
         XCTAssertFalse(view.focusesKeyField)
         XCTAssertNil(group.accessibilityValue())
         view.updateNow()
-        XCTAssertEqual(layer.accessibilityTimeValue, "17:45")
+        XCTAssertEqual(layer.speech.value, "17:45")
 
         XCTAssertTrue(view.focusField(id: "end"))
         let current = try XCTUnwrap(layer.accessibilityGroup.accessibilityChildren()?.first as? LoomTimeFieldElement)
         XCTAssertTrue(current.accessibilityPerformIncrement())
         view.updateNow()
-        XCTAssertEqual(layer.accessibilityTimeValue, "18:45")
+        XCTAssertEqual(layer.speech.value, "18:45")
     }
 
     func testLeavingTheWindowOrBeingRemovedDropsTheFocusedField() throws {

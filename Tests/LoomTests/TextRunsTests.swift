@@ -106,6 +106,27 @@ final class TextRunsTests: XCTestCase {
                              .record(["text": .string("X"), "underline": .bool(true)])])
     }
 
+    func testHostInsertionAtTheStartOfAReplacementIsKept() throws {
+        let edit = try XCTUnwrap(LoomTextEdits("abcd", marks: [
+            (NSRange(location: 1, length: 2), "X"), (NSRange(location: 1, length: 0), "+")
+        ]))
+        XCTAssertEqual(edit.text, "a+Xd")
+        XCTAssertEqual(edit.ranges, [NSRange(location: 2, length: 1), NSRange(location: 1, length: 1)])
+    }
+
+    func testReplacementsAtTheSameStartKeepListOrder() throws {
+        let long = mark(0, 5, ["replacement": .string("LONG"), "link": .string("long")])
+        let short = mark(0, 3, ["replacement": .string("S"), "link": .string("short")])
+        XCTAssertEqual(try runs("abcdef", .list([long, short])), [.record(["text": .string("LONG"), "link": .string("long")]), .record(["text": .string("f")])])
+        XCTAssertEqual(try runs("abcdef", .list([short, long])), [.record(["text": .string("S"), "link": .string("short")]), .record(["text": .string("def")])])
+        let edit = try XCTUnwrap(LoomTextEdits("abcdef", marks: [
+            (NSRange(location: 0, length: 5), "LONG"), (NSRange(location: 0, length: 3), "S"),
+            (NSRange(location: 0, length: 0), "+"), (NSRange(location: 0, length: 0), "-")
+        ]))
+        XCTAssertEqual(edit.text, "+-LONGf")
+        XCTAssertEqual(edit.ranges, [NSRange(location: 2, length: 4), nil, NSRange(location: 0, length: 1), NSRange(location: 1, length: 1)])
+    }
+
     func testHostEditsMapByInputIndexAndRespectUTF8Limit() throws {
         let edit = try XCTUnwrap(LoomTextEdits("😀bc", marks: [
             (NSRange(location: 3, length: 1), nil), (NSRange(location: 1, length: 2), "x"),
@@ -115,5 +136,11 @@ final class TextRunsTests: XCTestCase {
         XCTAssertEqual(edit.ranges, [NSRange(location: 1, length: 1), NSRange(location: 0, length: 1), nil, nil])
         let large = String(repeating: "😀", count: VM.stringLimit / 4)
         XCTAssertNil(LoomTextEdits("a", marks: [(NSRange(location: 0, length: 0), large)]))
+    }
+
+    func testAClearSpanIsTransparentAndAColourThatCannotBeReadIsNone() {
+        let rich = LoomSpans.parse(.list(["clear", "none", "red", "", "nope@"].map { .record(["text": .string("a"), "color": .string($0)]) }))
+        XCTAssertEqual(rich.runs.map(\.color), [.rgba(0), .rgba(0), .token("red"), nil, nil])
+        XCTAssertEqual(LoomSpans.parse(LoomParsedSpans(rich).asValueList()).runs.map(\.color), rich.runs.map(\.color))
     }
 }

@@ -66,7 +66,7 @@ MessagePanel(row: ["text": "Hello"]) {
 
 - Parameters are expressions; a default can use an earlier parameter. A parameter can carry a binding: `component Field(text) { TextField(text: text) }` used as `Field(text: $name)`.
 - Component names must be unique within a document or module.
-- `content` is where the caller's trailing `{ … }` goes. `slot name { fallback }` declares a named slot; a declaration with no block must be supplied by the caller. `slot name(args)` passes arguments to the caller's block, which binds them by position and can read the caller's locals.
+- `content` is where the caller's trailing `{ … }` goes. A component without it shows none of these views, and `loomc check` reports the call. `slot name { fallback }` declares a named slot; a declaration with no block must be supplied by the caller. `slot name(args)` passes arguments to the caller's block, which binds them by position and can read the caller's locals.
 - Modifiers at the call site apply to the component's root view after its own, so a call-site `.id("a")` replaces the `.id` the component gives its root. Give each call its own id at the call site.
 - Field events are the exception: when a call carries `.onChange` or `.onFocus`, its root is not a field and the component holds exactly one field outside a loop, those two modifiers and the call's `.id` go to that field, and the layout modifiers stay on the root. So a skin can wrap a bare field in its own chrome without breaking the caller's handlers.
 
@@ -120,6 +120,8 @@ VStack {
 - Annotations flow through function arguments and results, component parameters, loop items and lambda inputs. Locals take them too: `let filtered: [Message] = …`.
 - An enum case is its name as a string at run time. `Tab.unread` works anywhere, `.unread` where the type is known. `Enum.allCases` lists the cases, `Enum.from(string)` returns a case or `nil`.
 - Records spread: `[...item, "done": true]` or `{ ...item, done: true }`; `mergeRecord(a, b)` merges left to right.
+- A `for` loop over a record or a dictionary gets one `{ key, value }` for each field, in key order.
+- `record` stands for any record. It can be used where a declared record type or a `[string: T]` dictionary is expected, and the other way round. A record literal in a local without an annotation is a `record`, so its fields are not checked; annotate the local to check them.
 - Values from an untyped host can be used at typed boundaries. `jsonDecode(text, Type)` checks a type at run time (the `stdlib` topic).
 
 `mergeRecord` reuses the base record shape when every patch field already exists in it. A patch that adds keys builds the merged shape.
@@ -142,6 +144,7 @@ VStack { Text(format.bytes(cacheSize)); Button("Clear") { emit("clear") } }
 
 - **Literals:** `true`, `false`, `nil`, numbers, `"strings \(interpolated)"`, raw multi-line strings `"""…"""` (no escapes or interpolation; for inline SVG and shader source), lists `[a, b]` and records `["key": value]`.
   Quoted strings can span lines. A quoted string knows the escapes `\n`, `\t`, `\(…)` and a backslash before any other character keeps that character: `"\u{2009}"` is the text `u{2009}`, not a thin space. Write other characters with `fromCodepoints([8201])`.
+  `loomc check` warns when a backslash comes before an ASCII letter or digit other than `n` and `t`, because such an escape is usually carried over from another language.
   Inside `\(…)`, parentheses in nested strings or comments are part of those strings or comments. The editor’s Format command preserves line breaks and indentation inside string literals.
 - **Operators:** `+ - * / %`, comparisons, `&& || !`, `a ?? b`, `c ? a : b`, field access `item.title`, `item?.title` (nil when `item` is nil) and indexing `list[i]`.
   `&&`, `||`, `??` and `?:` evaluate the right side or the branch only when it decides the result: `a && b` is `a` when `a` is falsy (`nil`, `false`, `0`, `""`, an empty list or record) and `b` otherwise, `a || b` is `a` when `a` is truthy and `b` otherwise, and `a ?? b` is `a` unless it is `nil`.
@@ -226,6 +229,7 @@ VStack { Text(status); Button("Load") { emit("load") }; Button("Cancel") { time.
 ```
 
 - `await lib.fn(…)` suspends an action on an async library function; `await(timeout: 2) lib.fn(…)` fails with `"timeout"`. A failure goes to the nearest `catch err { … }`; an uncaught one ends the action.
+- `total += await …`, `list.append(await …)` and `list.remove(at: await …)` change the value as it is after the wait, so changes made meanwhile stay.
 - `await all(a(), b())` waits for two to eight calls and returns their results in order; `await race(a(), b())` returns the first. An error, a race winner, a timeout or closing the screen cancels the rest; `time.cancelAwaits()` cancels every suspended action.
 - `events.send(topic, payload)` queues data for `on message(topic, payload)` in documents of the same host scope; `journal.print(value)` appends to that scope's journal.
 

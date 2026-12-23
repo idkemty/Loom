@@ -3,7 +3,9 @@ import CLoomHost
 import Foundation
 import LoomBenchScenes
 import LoomCore
-#if os(Windows)
+#if os(macOS)
+import LoomBenchSupport
+#elseif os(Windows)
 import WinSDK
 #endif
 
@@ -12,11 +14,14 @@ final class Bench: SceneStage {
         let scenario: String
         let system: String
         let frames: Int
+        let painted: Int
         let frameMs: [Double]
         let wallMs: Double
         let processMs: Double
         let megaCycles: Double?
+        let megaInstructions: Double?
         let peakMegabytes: Double
+        var settled: SettledMemory?
     }
 
     private static let warmUp = 30
@@ -26,36 +31,69 @@ final class Bench: SceneStage {
     private let scenario: LoomBenchScenes.Scenario
     private let frames: Int
     private let output: URL
+    private let pictures: BenchPictures
     private var size: CGSize
-    private var index = -Bench.warmUp
+    private var index = -Bench.warmUp - 1
+    private var ticked = false
+    private var painted = 0
     private var spent: [Double] = []
-    private var began = 0.0
+    private var began = ContinuousClock.now
     private var usage = Usage()
+    private var report: Report?
+    private var footprints: [Double] = []
 
     init(_ name: String, frames: Int, output: URL) throws {
+        guard frames <= Int.max - Self.warmUp - Self.settle - SettledMemory.frames else { throw Failure("--frames is too large") }
         scenario = try .named(name)
         data = SeededData(seed: scenario.seed)
         size = scenario.size
         self.frames = frames
         self.output = output
         screen = try Screen(document: try scenario.document(), title: name, size: scenario.size, state: scenario.state(&data))
+        screen.clock.uptime = { 0 }
+        pictures = try BenchPictures()
+        screen.images.host = pictures.picture
     }
+
+    private var time: Double { Double(index + Self.warmUp) / 120 }
 
     func frame(_ scale: Double) {
-        if index == 0 { (usage, began) = (Usage(), ProcessInfo.processInfo.systemUptime) }
-        let start = ProcessInfo.processInfo.systemUptime
-        if (0..<frames).contains(index) { scenario.step(self, index) }
-        screen.frame(size, scale: scale, time: Double(index + Self.warmUp) / 120)
-        if (0..<frames).contains(index) { spent.append((ProcessInfo.processInfo.systemUptime - start) * 1000) }
-        index += 1
-        if index == frames + Self.settle { finish() }
-        loom_host_redraw()
+        if !ticked { _ = tick() }
+        ticked = false
+        let start = ContinuousClock.now
+        pictures.show(frame: (index + Self.warmUp) / 2, scale: scale)
+        screen.frame(size, scale: scale, time: time)
+        guard (0..<frames).contains(index) else { return }
+        painted += 1
+        spent[index] += (.now - start) / .milliseconds(1)
     }
 
-    private func finish() {
+    func tick() -> Double {
+        index += 1
+        ticked = true
+        if index == 0 { (usage, began) = (Usage(), .now) }
+        if index == frames + Self.settle { report = measured() }
+        if let report {
+            footprints.append(ProcessMemory.megabytes)
+            if footprints.count > SettledMemory.frames { finish(report) }
+        }
+        let start = ContinuousClock.now
+        if (0..<frames).contains(index) {
+            scenario.step(self, index)
+            spent.append((.now - start) / .milliseconds(1))
+        }
+        return time
+    }
+
+    private func measured() -> Report {
         let now = Usage(), system = ProcessInfo.processInfo.operatingSystemVersionString
-        let report = Report(scenario: scenario.name, system: system, frames: frames, frameMs: spent, wallMs: (ProcessInfo.processInfo.systemUptime - began) * 1000,
-                            processMs: (now.seconds - usage.seconds) * 1000, megaCycles: now.cycles > 0 ? Double(now.cycles - usage.cycles) / 1e6 : nil, peakMegabytes: now.peakMegabytes)
+        return Report(scenario: scenario.name, system: system, frames: frames, painted: painted, frameMs: spent, wallMs: (.now - began) / .milliseconds(1),
+                      processMs: (now.seconds - usage.seconds) * 1000, megaCycles: now.cycles > 0 ? Double(now.cycles - usage.cycles) / 1e6 : nil, megaInstructions: now.instructions > 0 ? Double(now.instructions - usage.instructions) / 1e6 : nil, peakMegabytes: now.peakMegabytes)
+    }
+
+    private func finish(_ measured: Report) {
+        var report = measured
+        report.settled = ProcessMemory.isReadable ? SettledMemory(footprints) : nil
         do {
             try JSONEncoder().encode(report).write(to: output)
             exit(0)
@@ -80,22 +118,24 @@ final class Bench: SceneStage {
 struct Usage {
     var seconds = 0.0
     var cycles: UInt64 = 0
+    var instructions: UInt64 = 0
     var peakMegabytes = 0.0
 
     init() {
         #if os(Windows)
-        var created = FILETIME(), exited = FILETIME(), kernel = FILETIME(), user = FILETIME(), memory = PROCESS_MEMORY_COUNTERS()
+        var created = FILETIME(), exited = FILETIME(), kernel = FILETIME(), user = FILETIME()
         if GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user) {
             seconds = [kernel, user].reduce(0) { $0 + Double(UInt64($1.dwHighDateTime) << 32 | UInt64($1.dwLowDateTime)) / 1e7 }
         }
         _ = QueryProcessCycleTime(GetCurrentProcess(), &cycles)
-        if K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, DWORD(MemoryLayout<PROCESS_MEMORY_COUNTERS>.size)) { peakMegabytes = Double(memory.PeakWorkingSetSize) / 1_048_576 }
         #else
         var time = timespec()
         if clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time) == 0 { seconds = Double(time.tv_sec) + Double(time.tv_nsec) / 1e9 }
-        if let status = try? String(contentsOfFile: "/proc/self/status", encoding: .utf8), let line = status.split(separator: "\n").first(where: { $0.hasPrefix("VmHWM:") }) {
-            peakMegabytes = (line.split(whereSeparator: { !$0.isNumber }).first.flatMap { Double($0) } ?? 0) / 1024
-        }
+        #endif
+        #if os(macOS)
+        if let counters = LoomBenchCounters.process() { (instructions, cycles, peakMegabytes) = (counters.instructions, counters.cycles, Double(counters.peakFootprint) / 1_048_576) }
+        #else
+        peakMegabytes = ProcessMemory.peakMegabytes
         #endif
     }
 }

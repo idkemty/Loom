@@ -246,7 +246,9 @@ enum KLoopStore {
         if UInt32(truncatingIfNeeded: c >> 32) == rec.shape.id, UInt32(truncatingIfNeeded: c) != UInt32.max {
             at = Int(UInt32(truncatingIfNeeded: c))
         } else if let i = rec.shape.index(of: name) {
-            cache = UInt64(rec.shape.id) << 32 | UInt64(i)
+            if rec.shape.id != UInt32.max {
+                cache = UInt64(rec.shape.id) << 32 | UInt64(i)
+            }
             at = i
         }
         if let i = at, i < 0 || i >= rec.values.count { at = nil }
@@ -288,7 +290,7 @@ enum KLoopStore {
             return nil
         }
         old = .null
-        guard rec.shape.id == shape.id, rec.count == n, rec.values.count == n else {
+        guard rec.shape === shape || (rec.shape.id != UInt32.max && rec.shape.id == shape.id), rec.count == n, rec.values.count == n else {
             target = .record(rec)
             return nil
         }
@@ -321,7 +323,7 @@ enum KLoopStore {
             return false
         }
         old = .null
-        guard rec.shape.id == shape.id, rec.count == n, rec.values.count == n, start >= 0, start + n <= operands.count else {
+        guard rec.shape === shape || (rec.shape.id != UInt32.max && rec.shape.id == shape.id), rec.count == n, rec.values.count == n, start >= 0, start + n <= operands.count else {
             target = .record(rec)
             return false
         }
@@ -481,6 +483,7 @@ extension KCompiler {
     mutating func compileLoop(cond: Int32, body: [ActionOp], index: Int32, inc: Int32, written: [Int32], locals: [Value]) -> KLoop? {
         do {
             var env = KEnv(vals: [], root: true, size: nil)
+            loopIndex = index
             for l in written {
                 let current = Int(l) < locals.count ? locals[Int(l)] : .null
                 let scalar = speculate && KCompiler.isScalar(current)
@@ -515,7 +518,7 @@ extension KCompiler {
             try relocate(entry, by: code.count)
             let head = code.count
             try emit(KI(op: .lhead, a: 0, c: Int32(Swift.min(iterationCost, Int(Int32.max))), e: Int32(Swift.min(steps, Int(Int32.max)))))
-            for n in homes.indices where liveIn.contains(homes[n].local) {
+            for n in homes.indices where liveIn.contains(homes[n].local) || !assigned.contains(homes[n].local) {
                 homes[n].live = true
                 let h = homes[n]
                 try emit(KI(op: h.scalar ? .smov : .vmov, d: h.shadow, a: h.reg))
@@ -529,7 +532,7 @@ extension KCompiler {
             try emit(KI(op: .ret))
             guard code.count <= Kernel.codeLimit, !code.contains(where: { $0.op == .applyV || $0.op == .hostV }) else { return nil }
             guard let kernel = Kernel(code: code, consts: consts, names: names, caches: Int(caches), shapes: literals.map { $0.shape }, operands: operands, callees: [], sInit: sInit,
-                                      values: Int(values), lists: Int(lists), result: 0, baseCost: 0, usesEnvironment: usesEnvironment, columns: Int(columns), memos: Int(memos)) else { return nil }
+                                      values: Int(values), lists: Int(lists), result: 0, baseCost: 0, usesEnvironment: usesEnvironment, columns: Int(columns), memos: Int(memos), memoIndices: memoIndices) else { return nil }
             return KLoop(kernel: kernel, homes: homes, localCount: Int((written.max() ?? 0) + 1))
         } catch {
             return nil
@@ -595,7 +598,7 @@ extension KCompiler {
                     let start = try operandList(shape.source.map { $0 >= 0 && $0 < items.count ? items[$0] : .c(.null) })
                     let ko = try operand(key)
                     let used = Set(operands[Int(start)...])
-                    for h in homes where !h.scalar && assigned.contains(h.local) && !liveIn.contains(h.local) && !later.contains(h.local) && !used.contains(h.reg) && h.reg != ko {
+                    for h in homes where !h.scalar && h.local > loopIndex && assigned.contains(h.local) && !liveIn.contains(h.local) && !later.contains(h.local) && !used.contains(h.reg) && h.reg != ko {
                         try emit(KI(op: .vclear, d: h.reg))
                     }
                     try emit(KI(op: .stRec, d: start, a: s, b: ko, c: lit, e: Int32(shape.source.count)))

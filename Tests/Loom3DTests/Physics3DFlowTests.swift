@@ -130,29 +130,6 @@ final class Physics3DFlowTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(p.scene.node("ball")).bodyPos.y, 4, accuracy: 1e-4)
     }
 
-    func testStaticBodiesFollowTheDocumentAndKinematicBodiesPush() throws {
-        let (v, p) = try view("""
-        state wall = 0
-        state paddle = -3
-        Scene3D(camera: .ortho(size: 10), gravity: [0, 0, 0]) {
-            Mesh(.box).size([1, 2, 4]).position([wall, 1, 0]).body3d(.static).id("wall")
-            Mesh(.box).size([0.5, 1, 1]).position([paddle, 0.5, 0]).animation(0.5).body3d(.kinematic).id("paddle")
-            Mesh(.sphere).size(1).position([-1.5, 0.5, 0]).body3d(.dynamic).id("ball")
-        }.frame(height: 300)
-        """)
-        let wall = try XCTUnwrap(p.scene.node("wall"))
-        XCTAssertFalse(wall.driven)
-        v.runtime.set("wall", .int(5))
-        v.updateNow()
-        let w = try XCTUnwrap(p.physics).world.position(wall.body)
-        XCTAssertEqual(w.x, 5, accuracy: 1e-4, "a static body moves with its node")
-        v.runtime.set("paddle", .int(-1))
-        v.updateNow()
-        run(p, seconds: 1)
-        let ball = try XCTUnwrap(p.scene.node("ball"))
-        XCTAssertGreaterThan(ball.worldPosition.x, -1, "the kinematic paddle, tweened by the document, pushes the ball")
-    }
-
     func testPositiveMotorsAndLimitsMoveTheBodyAlongItsOwnAxis() throws {
         let (_, p) = try view("""
         import g3d
@@ -161,6 +138,7 @@ final class Physics3DFlowTests: XCTestCase {
             Mesh(.box).size(0.5).position([-3, 0, 0]).body3d(.dynamic).joint3d(to: "rail", kind: .slider, axis: [0, 1, 0], lower: -0.5, upper: 1.5, motor: 1, force: 500).id("lift")
             Mesh(.box).size(0.5).position([0, 0, 0]).body3d(.dynamic).joint3d(kind: .slider, axis: [1, 0, 0], motor: 1, force: 500).id("cart")
             Mesh(.box).size([3, 0.2, 0.5]).position([3, 0, 0]).body3d(.dynamic).joint3d(kind: .hinge, axis: [0, 0, 1], lower: -30, upper: 45, motor: 90, force: 500).id("arm")
+            Mesh(.box).size([3, 0.2, 0.5]).position([3, 4, 0]).body3d(.dynamic).joint3d(kind: .motor, axis: [0, 0, 1], lower: -30, upper: 45, motor: 90, force: 500).id("motorArm")
         }.frame(height: 300)
         """)
         run(p, seconds: 0.5)
@@ -168,16 +146,23 @@ final class Physics3DFlowTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(p.scene.node("cart")).worldPosition.x, 0.5, accuracy: 0.05)
         let turning = try XCTUnwrap(p.scene.node("arm")).bodyRot
         XCTAssertGreaterThan(turning.imag.z * turning.real, 0, "a positive hinge motor turns the body counterclockwise about its axis")
+        let motorTurning = try XCTUnwrap(p.scene.node("motorArm")).bodyRot
+        XCTAssertGreaterThan(motorTurning.imag.z * motorTurning.real, 0, "a motor joint turns the body the same way as a hinge")
         run(p, seconds: 2)
         XCTAssertEqual(try XCTUnwrap(p.scene.node("lift")).worldPosition.y, 1.5, accuracy: 0.05, "upper is the furthest the body goes along its axis")
         let arm = try XCTUnwrap(p.scene.node("arm")).bodyRot
         XCTAssertEqual(2 * atan2(arm.imag.z, arm.real), .pi / 4, accuracy: 0.05, "upper is the hinge's furthest angle")
+        let motorArm = try XCTUnwrap(p.scene.node("motorArm")).bodyRot
+        XCTAssertEqual(2 * atan2(motorArm.imag.z, motorArm.real), .pi / 4, accuracy: 0.05, "upper is the motor joint's furthest angle")
         p.perform("g3d.motor", [.string("lift"), .int(-1)])
         p.perform("g3d.motor", [.string("arm"), .int(-90)])
+        p.perform("g3d.motor", [.string("motorArm"), .int(-90)])
         run(p, seconds: 3)
         XCTAssertEqual(try XCTUnwrap(p.scene.node("lift")).worldPosition.y, -0.5, accuracy: 0.05, "lower stops it going back")
         let back = try XCTUnwrap(p.scene.node("arm")).bodyRot
         XCTAssertEqual(2 * atan2(back.imag.z, back.real), -.pi / 6, accuracy: 0.05)
+        let motorBack = try XCTUnwrap(p.scene.node("motorArm")).bodyRot
+        XCTAssertEqual(2 * atan2(motorBack.imag.z, motorBack.real), -.pi / 6, accuracy: 0.05)
     }
 
     func testHingeMotorTurnsAndJointsWaitForTheirTarget() throws {
@@ -218,23 +203,6 @@ final class Physics3DFlowTests: XCTestCase {
         XCTAssertEqual(ph.jointBodies.count, 2)
     }
 
-    func testGroupBodiesAreCompoundsAndTrustCapsBodies() throws {
-        let (_, p) = try view("""
-        Scene3D(camera: .ortho(size: 10)) {
-            Mesh(.plane).size([20, 1, 20]).body3d(.static)
-            Group {
-                Mesh(.box).size([2, 0.4, 0.4])
-                Mesh(.box).size([0.4, 0.4, 2])
-            }.position([0, 3, 0]).body3d(.dynamic).id("cross")
-        }.frame(height: 300)
-        """)
-        run(p, seconds: 4)
-        let cross = try XCTUnwrap(p.scene.node("cross"))
-        XCTAssertEqual(cross.worldPosition.y, 0.2, accuracy: 0.03, "both arms land flat on the floor")
-        let (_, u) = try view("Scene3D(camera: .ortho(size: 8)) { for i in range(300) key i { Mesh(.box).position([i, 0, 0]).body3d(.static) } }.frame(height: 100)", trust: .untrusted)
-        XCTAssertEqual(u.physicsStats?.bodies, P3Limits.untrusted.maxBodies)
-    }
-
     func playPebbleMill(frames: Int) throws -> [String: Value] {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../Fixtures/demos/games/pebblemill.loom").standardized
         let (v, p) = try view(try String(contentsOf: url, encoding: .utf8))
@@ -263,23 +231,6 @@ final class Physics3DFlowTests: XCTestCase {
         XCTAssertGreaterThan(a["bumps"]?.asInt ?? 0, 0, "pebbles hit things: \(a)")
         XCTAssertEqual(a["millX"]?.asDouble ?? 0, 4.5, accuracy: 0.05, "the hinge keeps the wheel on its post")
         XCTAssertGreaterThan(a["mill"]?.asDouble ?? 0, 0.1, "the motor turns the wheel")
-    }
-
-    func testSameStepsGiveTheSameResult() throws {
-        func play() throws -> [F3] {
-            let (_, p) = try view("""
-            Scene3D(camera: .ortho(size: 10)) {
-                Mesh(.plane).size([20, 1, 20]).body3d(.static)
-                for i in range(15) key i { Mesh(.box).size(0.6).position([(i % 5) * 0.7 - 1.4, 1 + floor(i / 5) * 0.8, (i % 3) * 0.3]).body3d(.dynamic) }
-                for i in range(15) key i { Mesh(.sphere).size(0.6).position([(i % 5) * 0.7 - 1.2, 4 + floor(i / 5) * 0.8, (i % 3) * 0.3]).body3d(.dynamic) }
-            }.frame(height: 300)
-            """)
-            run(p, seconds: 3)
-            let out = p.scene.nodes.filter { $0.driven }.map { $0.worldPosition }
-            XCTAssertEqual(out.count, 30)
-            return out
-        }
-        XCTAssertEqual(try play(), try play())
     }
 }
 

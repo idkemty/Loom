@@ -25,7 +25,7 @@ public enum LoomSyntax {
     public static let keywords: Set<String> = ["import", "state", "let", "var", "func", "return", "component", "shader", "if", "else", "for", "in", "key", "id", "title", "content", "true", "false", "nil", "emit", "withAnimation", "animate", "voxels", "pixels", "tilemap", "spritesheet", "type", "enum", "slot", "from", "after", "every", "debounce", "throttle", "async", "await", "try", "catch", "exclusive", "meta", "requires"]
 
     static func lexed(_ source: String) -> (tokens: [Token], comments: [(Int, Int)]) {
-        var lexer = Lexer(source)
+        var lexer = Lexer(source, skipsInvalidCharacters: true)
         var raw: [Token] = []
         var recoveredComments: [(Int, Int)] = []
         do {
@@ -34,7 +34,8 @@ public enum LoomSyntax {
             raw = lexer.produced
             let offset = max(raw.last?.end ?? 0, lexer.comments.last?.1 ?? 0)
             let start = String.Index(utf16Offset: offset, in: source)
-            raw += lexerPartial(source[start...], offset: offset) { recoveredComments += $0 }
+            let line = 1 + source[..<start].utf8.filter { $0 == UInt8(ascii: "\n") }.count
+            raw += lexerPartial(source[start...], offset: offset, line: line) { recoveredComments += $0 }
         }
         return (raw, lexer.comments + recoveredComments)
     }
@@ -72,21 +73,23 @@ public enum LoomSyntax {
         return out.sorted { $0.range.location < $1.range.location }
     }
 
-    static func lexerPartial(_ source: some StringProtocol, offset: Int = 0, comments: (([(Int, Int)]) -> Void)? = nil) -> [Token] {
+    static func lexerPartial(_ source: some StringProtocol, offset: Int = 0, line: Int = 1, comments: (([(Int, Int)]) -> Void)? = nil) -> [Token] {
         var result: [Token] = []
         var lineStart = source.startIndex
         var consumed = offset
+        var line = line
         while lineStart < source.endIndex {
             let ending = source[lineStart...].firstIndex { $0 == "\n" || $0 == "\r\n" }
             let lineEnd = ending ?? source.endIndex
             let nextStart = ending.map { source.index(after: $0) } ?? source.endIndex
-            var lexer = Lexer(source[lineStart..<lineEnd], offsetBase: consumed)
+            var lexer = Lexer(source[lineStart..<lineEnd], offsetBase: consumed, line: line)
             let tokens = (try? lexer.tokens()) ?? lexer.produced
             let count = tokens.last?.kind == .eof ? tokens.count - 1 : tokens.count
             result.append(contentsOf: tokens.prefix(count))
             comments?(lexer.comments)
             consumed += source[lineStart..<nextStart].utf16.count
             lineStart = nextStart
+            line += 1
         }
         return result
     }
@@ -143,9 +146,9 @@ public enum LoomSyntax {
         var currentColumn = 1
         while start < suffix.endIndex {
             let character = suffix[start]
-            if currentColumn == column || character == "\n" || character == "\r\n" { break }
+            if currentColumn >= column || character == "\n" || character == "\r\n" { break }
             offset += character.utf16.count
-            currentColumn += 1
+            currentColumn += Lexer.columnCharacters(character).count
             suffix.formIndex(after: &start)
         }
         guard start < suffix.endIndex, suffix[start] != "\n", suffix[start] != "\r\n" else {
@@ -168,6 +171,7 @@ public enum LoomSyntax {
         let end = utf8.endIndex
         var result: [LoomComponentInfo] = []
         var i = utf8.startIndex
+        lazy var hidden = commentAndStringRanges(source)
         while i < end {
             if utf8[i] != 0x63 {
                 i = utf8.index(after: i)
@@ -175,6 +179,11 @@ public enum LoomSyntax {
             }
             guard let afterKeyword = matchASCII(utf8, at: i, literal: componentKeyword) else {
                 i = utf8.index(after: i)
+                continue
+            }
+            let offset = i.utf16Offset(in: source)
+            if hidden.contains(where: { $0.contains(offset) }) {
+                i = afterKeyword
                 continue
             }
             let nameStart = skipWhitespace(source, from: afterKeyword)
@@ -202,6 +211,15 @@ public enum LoomSyntax {
             i = afterNameSpaces
         }
         return result
+    }
+
+    private static func commentAndStringRanges(_ source: String) -> [Range<Int>] {
+        let (tokens, comments) = lexed(source)
+        let strings = tokens.compactMap { token -> Range<Int>? in
+            guard case .string = token.kind else { return nil }
+            return token.loc.offset..<token.end
+        }
+        return strings + comments.map { $0.0..<$0.1 }
     }
 
     public static func stateSlots(_ source: String) -> [String] {
@@ -399,7 +417,7 @@ public enum LoomSyntax {
         return String(source[s ..< e])
     }
 
-    public static let views: [String] = ["VStack", "HStack", "ZStack", "Text", "Image", "Spacer", "Divider", "Button", "Toggle", "TextField", "SearchField", "TokenField", "Slider", "Progress", "ScrollView", "Pager", "List", "LazyGrid", "Grid", "Rect", "Circle", "Path", "MetalView", "Group", "Wrap", "Spinner", "StepSlider", "Media", "Scene3D", "Particles", "Segments", "ViewThatFits", "RadialProgress", "InfiniteProgress", "VoiceBlob", "Waveform", "PieChart", "Chart", "ChartPreview", "ChartLegend", "Svg", "Span", "Physics", "Mesh", "Light", "Voxels", "Terrain", "Model", "GlyphGrass", "Particles3D", "NavGrid", "Panel3D", "FireTimer", "TimePicker", "ColorPicker", "CodeField", "KeyEntry", "StoryRing", "GlassWave"]
+    public static let views: [String] = ["VStack", "HStack", "ZStack", "Text", "Image", "Spacer", "Divider", "Button", "Toggle", "TextField", "SearchField", "TokenField", "Slider", "Progress", "ScrollView", "Pager", "List", "LazyGrid", "Grid", "Rect", "Circle", "Path", "MetalView", "Group", "Wrap", "Spinner", "StepSlider", "Media", "Scene3D", "Particles", "Segments", "ViewThatFits", "RadialProgress", "InfiniteProgress", "VoiceBlob", "PieChart", "Chart", "ChartPreview", "ChartLegend", "Svg", "Span", "Physics", "Mesh", "Light", "Voxels", "Terrain", "Model", "GlyphGrass", "Particles3D", "Emitter3D", "NavGrid", "Panel3D", "FireTimer", "TimePicker", "ColorPicker", "CodeField", "KeyEntry", "StoryRing", "GlassWave"]
 
     public static let modifiers: [String] = {
         var names = Set(PropKey.allCases.map { String(describing: $0) })
@@ -409,7 +427,7 @@ public enum LoomSyntax {
         return names.sorted()
     }()
 
-    public static let builtins: [String] = Builtin.allCases.map { String(describing: $0) } + ["len", "tr", "where", "cubicBezier"] + lambdaFunctions.filter { Builtin.named($0) == nil }
+    public static let builtins: [String] = Builtin.allCases.filter { !$0.isInternal }.map { String(describing: $0) } + ["len", "tr", "where", "cubicBezier"] + lambdaFunctions.filter { Builtin.named($0) == nil }
 
     public static let lambdaFunctions: [String] = EachOp.allCases.map { $0 == .find ? "first" : String(describing: $0) } + ["find"]
 }

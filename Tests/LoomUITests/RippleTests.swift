@@ -80,6 +80,34 @@ final class RippleTests: XCTestCase {
         XCTAssertEqual(explicit.renderer.stateBackground(target, pressed: false, hovered: true), LoomTheme.light.colorOrNil(.token("accent")))
     }
 
+    func testRepaintingAHoveredButtonKeepsItsDefaultHighlight() throws {
+        let window = window()
+        let old = (LoomView.buttonFeedback, LoomView.buttonHoverFallback)
+        defer { (LoomView.buttonFeedback, LoomView.buttonHoverFallback) = old; window.close() }
+        LoomView.buttonFeedback = true
+        LoomView.buttonHoverFallback = true
+        let highlight = LoomTheme.rgb(0xd0d0d0)
+        var theme = LoomTheme.light
+        theme.colors["highlight"] = highlight
+        let document = try LoomCompiler.compile("""
+        state wide = false
+        on widen() { wide = true }
+        VStack(spacing: 0) {
+            HStack { Text("Copy") }.frame(width: wide ? 180 : 120, height: 40).background(.accent).accessibility("Copy", role: "button")
+                .onTap { emit("copy") }.id("row")
+        }
+        """)
+        let view = LoomView(document: document, context: LoomUIContext(theme: theme, localize: { $0 }), frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        window.contentView = view
+        view.updateNow()
+        let host = try XCTUnwrap(view.element(id: "row")?.renderObject as? CALayer)
+        view.mouseMoved(with: try event(.mouseMoved, in: view, at: CGPoint(x: 100, y: 20)))
+        XCTAssertEqual(host.backgroundColor, highlight)
+        XCTAssertTrue(view.handle("widen"))
+        XCTAssertEqual(host.bounds.width, 180)
+        XCTAssertEqual(host.backgroundColor, highlight)
+    }
+
     func testRadiusReachesTheFarthestCorner() {
         let bounds = CGRect(x: 0, y: 0, width: 200, height: 40)
         XCTAssertEqual(LoomRippleLayer.radius(from: CGPoint(x: 30, y: 10), in: bounds), hypot(170, 30), accuracy: 0.0001)
@@ -114,6 +142,126 @@ final class RippleTests: XCTestCase {
         view.mouseUp(with: try event(.leftMouseUp, in: view, at: point))
         XCTAssertEqual(ripple.opacity, 0)
         XCTAssertNotNil(ripple.animation(forKey: "fade"))
+        XCTAssertNil(view.activeRipple)
+    }
+
+    func testTheWaveKeepsUnevenCorners() throws {
+        let window = window()
+        defer { window.close() }
+        let view = try pressableRow(".cornerRadius(bottomLeading: 2).ripple(.accent)", window: window)
+        let host = try XCTUnwrap(view.element(id: "row")?.renderObject as? CALayer)
+        view.mouseDown(with: try event(.leftMouseDown, in: view, at: CGPoint(x: 30, y: 20)))
+        let ripple = try XCTUnwrap(ripples(in: host).first)
+        let shape = try XCTUnwrap((ripple.mask as? CAShapeLayer)?.path)
+        XCTAssertFalse(shape.contains(CGPoint(x: 0.5, y: 0.5)))
+        XCTAssertTrue(shape.contains(CGPoint(x: ripple.bounds.midX, y: ripple.bounds.midY)))
+    }
+
+    func testTheWaveKeepsContinuousCorners() throws {
+        let window = window()
+        defer { window.close() }
+        let view = try pressableRow(".cornerRadius(10, curve: \"continuous\").ripple(.accent)", window: window)
+        let host = try XCTUnwrap(view.element(id: "row")?.renderObject as? CALayer)
+        XCTAssertTrue(host.loomContinuousCorners)
+        view.mouseDown(with: try event(.leftMouseDown, in: view, at: CGPoint(x: 30, y: 20)))
+        let ripple = try XCTUnwrap(ripples(in: host).first)
+        XCTAssertEqual(ripple.cornerRadius, 10)
+        XCTAssertTrue(ripple.loomContinuousCorners)
+    }
+
+    private func replaceableRow(window: NSWindow) throws -> LoomView {
+        let document = try LoomCompiler.compile("""
+        state step = 0
+        on next() { step = step + 1 }
+        VStack(spacing: 0) {
+            if step == 0 { HStack { Text("First") }.frame(width: 200, height: 40).background(.accent).ripple(.accent).onTap { emit("first") }.id("first") }
+            if step == 2 { HStack { Text("Second") }.frame(width: 200, height: 40).background(.accent).ripple(.accent).onTap { emit("second") }.id("second") }
+        }
+        """)
+        let view = LoomView(document: document, context: LoomUIContext(theme: .light, localize: { $0 }), frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        window.contentView = view
+        view.updateNow()
+        return view
+    }
+
+    private func showSecondRow(in view: LoomView, reusing layer: CALayer) throws {
+        XCTAssertTrue(view.handle("next"))
+        view.updateNow()
+        XCTAssertNil(view.element(id: "first"))
+        XCTAssertTrue(view.handle("next"))
+        view.updateNow()
+        XCTAssertTrue(try XCTUnwrap(view.element(id: "second")?.renderObject as? CALayer) === layer)
+    }
+
+    func testAReusedLayerDropsTheWaveOfItsPreviousRow() throws {
+        let window = window()
+        defer { window.close() }
+        let view = try replaceableRow(window: window)
+        let host = try XCTUnwrap(view.element(id: "first")?.renderObject as? CALayer)
+        let point = CGPoint(x: 30, y: 20)
+        for _ in 0..<2 {
+            view.mouseDown(with: try event(.leftMouseDown, in: view, at: point))
+            view.mouseUp(with: try event(.leftMouseUp, in: view, at: point))
+        }
+        XCTAssertFalse(ripples(in: host).isEmpty)
+        try showSecondRow(in: view, reusing: host)
+        XCTAssertTrue(ripples(in: host).isEmpty)
+    }
+
+    func testReleasingAfterThePressedRowWasReplacedLeavesTheNextRowAlone() throws {
+        let window = window()
+        defer { window.close() }
+        let view = try replaceableRow(window: window)
+        let host = try XCTUnwrap(view.element(id: "first")?.renderObject as? CALayer)
+        let point = CGPoint(x: 30, y: 20)
+        view.mouseDown(with: try event(.leftMouseDown, in: view, at: point))
+        XCTAssertEqual(ripples(in: host).count, 1)
+        try showSecondRow(in: view, reusing: host)
+        XCTAssertTrue(ripples(in: host).isEmpty)
+        view.mouseUp(with: try event(.leftMouseUp, in: view, at: point))
+        XCTAssertNil(view.activeRipple)
+        XCTAssertTrue(ripples(in: host).isEmpty)
+        XCTAssertEqual(host.opacity, 1)
+        view.mouseDown(with: try event(.leftMouseDown, in: view, at: point))
+        XCTAssertEqual(ripples(in: host).count, 1)
+        view.mouseUp(with: try event(.leftMouseUp, in: view, at: point))
+    }
+
+    func testWheelScrollingUnderAHeldPressCarriesNoWaveToAnotherListRow() throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let document = try LoomCompiler.compile("""
+        state items = map(range(0, 400), i => ["id": i])
+        ScrollView {
+            List(spacing: 0) {
+                for it in items key it.id {
+                    HStack { Text("Row") }.fillWidth().frame(height: 40).background(.accent).ripple(.accent).onTap { emit("open") }.id("row-\\(it.id)")
+                }
+            }
+        }.frame(width: 200, height: 200)
+        """)
+        let view = LoomView(document: document, context: LoomUIContext(theme: .light, localize: { $0 }), frame: NSRect(x: 0, y: 0, width: 200, height: 200))
+        window.contentView = view
+        view.updateNow()
+        let point = CGPoint(x: 150, y: 60)
+        let pressed = try XCTUnwrap(view.element(id: "row-1")?.renderObject as? LoomLayer)
+        view.mouseDown(with: try event(.leftMouseDown, in: view, at: point))
+        XCTAssertEqual(ripples(in: pressed).count, 1)
+        var rows: Set<String> = []
+        for step in 0..<12 {
+            let wheel = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -160, wheel2: 0, wheel3: 0))
+            wheel.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            wheel.setIntegerValueField(.scrollWheelEventScrollPhase, value: step == 0 ? 1 : 2)
+            view.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)), at: point)
+            view.layerScrollMotion.flush()
+            view.updateNow()
+            guard let row = pressed.owner?.style.id, row != "row-1" else { continue }
+            rows.insert(row)
+            XCTAssertTrue(ripples(in: pressed).isEmpty, row)
+        }
+        XCTAssertFalse(rows.isEmpty)
+        view.mouseUp(with: try event(.leftMouseUp, in: view, at: point))
         XCTAssertNil(view.activeRipple)
     }
 

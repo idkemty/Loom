@@ -119,6 +119,16 @@ final class StoryRingTests: XCTestCase {
         XCTAssertEqual(pixel(3, 60)[3], 0, Self.behaviors[11])
     }
 
+    func testHugeCountsAreClamped() {
+        let huge = model(["count": .double(1e30), "unseen": .double(1e30)])
+        XCTAssertGreaterThan(huge.count, 49)
+        XCTAssertEqual(huge.unseen, huge.count)
+        let negative = model(["count": .double(-1e30), "unseen": .double(-1e30)])
+        XCTAssertEqual(negative.count, 0)
+        XCTAssertEqual(negative.unseen, 0)
+        XCTAssertEqual(model(["count": .double(3.9), "unseen": .double(1.9)]).unseen, 1)
+    }
+
     func testActiveColourChoice() {
         var m = model(["count": .int(1), "unseen": .int(1), "colors": .string("#0000ff"), "closeColors": .string("#00ff00"), "liveColors": .string("#ff0000")])
         XCTAssertEqual(m.activeColors, [LoomTheme.rgb(0x0000ff), LoomTheme.rgb(0x0000ff)], Self.behaviors[3])
@@ -268,6 +278,68 @@ final class StoryRingTests: XCTestCase {
         XCTAssertNil(LoomFrameCommit.transaction.targetTime)
     }
 
+    func testEqualRingsShareOneImage() throws {
+        LoomStoryRingImage.cache.removeAll()
+        defer { LoomStoryRingImage.cache.removeAll() }
+        func ring(_ fields: [String: Value], side: CGFloat = 44, scale: CGFloat = 2, space: CGColorSpace = LoomRasterSpace.sRGB) -> StoryRingLayer {
+            let layer = StoryRingLayer()
+            layer.contentsScale = scale
+            layer.rasterSpace = space
+            layer.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+            layer.apply(model(fields))
+            return layer
+        }
+        func image(_ layer: StoryRingLayer) throws -> CGImage { try XCTUnwrap(layer.ringLayer.contents as! CGImage?) }
+        let fields: [String: Value] = ["count": .int(3), "unseen": .int(1)]
+        let first = ring(fields)
+        let shared = try image(first)
+        XCTAssertEqual(shared.width, 88)
+        XCTAssertEqual(first.ringLayer.contentsScale, 2)
+        XCTAssertTrue(try image(ring(fields)) === shared)
+        XCTAssertTrue(try image(ring(fields.merging(["loading": .bool(true)]) { $1 })) === shared)
+        XCTAssertTrue(try image(ring(fields.merging(["upload": .double(0.5)]) { $1 })) === shared)
+        XCTAssertEqual(LoomStoryRingImage.cache.count, 1)
+        let others = try [
+            ring(["count": .int(3), "unseen": .int(2)]),
+            ring(fields.merging(["colors": .string("#0000ff")]) { $1 }),
+            ring(fields, side: 60),
+            ring(fields, scale: 1),
+            ring(fields, space: XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))),
+        ].map(image)
+        XCTAssertEqual(Set((others + [shared]).map(ObjectIdentifier.init)).count, others.count + 1)
+
+        first.reset()
+        XCTAssertNil(first.ringLayer.contents)
+        first.apply(model(fields))
+        XCTAssertTrue(try image(first) === shared, "a reused layer takes the shared image")
+        first.bounds.size = CGSize(width: 60, height: 60)
+        first.layoutSublayers()
+        XCTAssertTrue(try image(first) === others[2], "a resized ring takes the image of its new size")
+        let moved = ring(fields)
+        moved.rasterSpace = try XCTUnwrap(others[4].colorSpace)
+        XCTAssertTrue(try image(moved) === others[4], "a new colour space takes its own image at once")
+        LoomCaches.purge()
+        XCTAssertEqual(LoomStoryRingImage.cache.count, 0)
+        XCTAssertTrue(try image(first) === others[2], "a purge keeps the image on screen")
+    }
+
+    func testSharedImageHasThePixelsOfTheDrawing() throws {
+        for fields in [["count": .int(4), "unseen": .int(1)], ["count": .int(1), "active": .bool(true)], ["count": .int(2), "rounded": .bool(true)], ["live": .bool(true)]] as [[String: Value]] {
+            let ring = model(fields)
+            let image = try XCTUnwrap(LoomStoryRingImage(model: ring, size: CGSize(width: 120, height: 120), scale: 2, space: LoomRasterSpace.sRGB).image())
+            var data = [UInt8](repeating: 0, count: 240 * 240 * 4)
+            let copy = try XCTUnwrap(CGContext(data: &data, width: 240, height: 240, bitsPerComponent: 8, bytesPerRow: 960, space: LoomRasterSpace.sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            copy.draw(image, in: CGRect(x: 0, y: 0, width: 240, height: 240))
+            let pixel = render(ring)
+            for y in stride(from: 0, to: 240, by: 3) {
+                for x in stride(from: 0, to: 240, by: 3) {
+                    let i = (y * 240 + x) * 4
+                    XCTAssertEqual(Array(data[i ..< i + 4]), pixel(CGFloat(x) / 2, CGFloat(y) / 2), "\(fields) \(x) \(y)")
+                }
+            }
+        }
+    }
+
     func testLoadingCrossFadeAndRedraws() throws {
         let (view, layer) = try makeView()
         CATransaction.begin()
@@ -288,6 +360,25 @@ final class StoryRingTests: XCTestCase {
         view.runtime.set("ring", .record(["count": .int(3), "unseen": .int(1), "loading": .bool(false)]))
         view.updateNow()
         XCTAssertEqual(layer.draws, draws + 1, Self.behaviors[9])
+    }
+
+    func testFadedProgressLeavesInsideTheNextFrameWhileFramesRun() throws {
+        let (view, layer) = try makeView()
+        view.runtime.set("ring", .record(["count": .int(2), "unseen": .int(1), "loading": .bool(true)]))
+        view.updateNow()
+        CATransaction.flush()
+        let shown = layer.sublayers?.count ?? 0
+        LoomFrameCommit.beginFrames()
+        defer { LoomFrameCommit.endFrames() }
+        view.runtime.set("ring", .record(["count": .int(2), "unseen": .int(1), "loading": .bool(false)]))
+        view.updateNow()
+        CATransaction.flush()
+        XCTAssertFalse(layer.showsProgress)
+        XCTAssertEqual(layer.sublayers?.count ?? 0, shown, "the fading progress left before its fade ended")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(layer.sublayers?.count ?? 0, shown, "the faded progress left outside a frame")
+        LoomFrameCommit.frame(bracket: true) {}
+        XCTAssertEqual(layer.sublayers?.count ?? 0, shown - 1)
     }
 
     func testOpenAnimationSourceIsTheAvatar() throws {

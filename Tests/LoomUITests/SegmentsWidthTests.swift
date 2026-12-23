@@ -2,7 +2,7 @@ import AppKit
 import LoomCore
 @testable import LoomCompiler
 @testable import LoomTools
-@testable import LoomUI
+@_spi(LoomTools) @testable import LoomUI
 import XCTest
 
 final class SegmentsWidthTests: XCTestCase {
@@ -130,5 +130,55 @@ final class SegmentsWidthTests: XCTestCase {
         """.write(to: url.appendingPathComponent("s.test.loom"), atomically: true, encoding: .utf8)
         let report = try LoomDeveloperTools().test(url.appendingPathComponent("s.loom"))
         XCTAssertEqual(report.passed, 1, "\(report.tests.compactMap(\.error))")
+    }
+
+    func testHugeSelectionDoesNotCrashSelectionOrGlassSegments() throws {
+        let enabled = LoomMetalGlass.enabled
+        defer { LoomMetalGlass.enabled = enabled }
+        LoomMetalGlass.enabled = true
+        let source = """
+        state selected = 0.0
+        VStack {
+            Segments(titles: ["A", "B"], selected: selected).id("plain")
+            Segments(titles: ["A", "B"], selected: selected, glassSize: "regular").id("glass")
+        }
+        """
+        let view = LoomView(document: try LoomCompiler.compile(source), frame: NSRect(x: 0, y: 0, width: 300, height: 120))
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        view.updateNow()
+        view.runtime.set("selected", .double(1e300))
+        view.updateNow()
+        XCTAssertTrue(view.automationSelect(try XCTUnwrap(view.element(id: "plain")), index: 0))
+    }
+
+    func testANegativeSelectionShowsNoPillAndEverySegmentCanBePicked() throws {
+        let source = """
+        state tab = -1
+        VStack { Segments(titles: ["All", "Missed", "Out"], selected: tab).onChange { tab = newValue }.id("tabs") }
+        """
+        let view = LoomView(document: try LoomCompiler.compile(source), frame: NSRect(x: 0, y: 0, width: 300, height: 120))
+        view.updateNow()
+        let segments = try XCTUnwrap(view.element(id: "tabs")?.renderObject as? SegmentsLayer)
+        XCTAssertNil(segments.selectedIndex)
+        XCTAssertTrue(segments.selectionLayer.isHidden)
+        let first = CGPoint(x: segments.slotFrames[0].midX, y: 20)
+        segments.press(at: first)
+        XCTAssertNil(segments.release(at: CGPoint(x: first.x, y: 90)))
+        XCTAssertTrue(segments.selectionLayer.isHidden)
+        segments.press(at: first)
+        let pick = try XCTUnwrap(segments.release(at: first))
+        XCTAssertEqual(pick.index, 0)
+        XCTAssertTrue(pick.changed)
+        view.runtime.set("tab", .int(2))
+        view.updateNow()
+        XCTAssertEqual(segments.selectedIndex, 2)
+        XCTAssertFalse(segments.selectionLayer.isHidden)
+        view.runtime.set("tab", .int(-1))
+        view.updateNow()
+        XCTAssertNil(segments.selectedIndex)
+        XCTAssertTrue(segments.selectionLayer.isHidden)
     }
 }

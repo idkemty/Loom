@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCore
 
 public enum LoomImageNames {
@@ -12,7 +12,7 @@ public enum LoomImageNames {
         }
     }
 
-    public static var named: (String) -> NSImage? = { NSImage(named: $0) }
+    public static var named: (String) -> LoomImage? = { LoomImage(named: $0) }
 
     static var watched: [String: Int] = [:]
     static var layers: [String: [ObjectIdentifier: Entry]] = [:]
@@ -59,7 +59,7 @@ public enum LoomImageNames {
         for name in names {
             guard let list = layers[name] else { continue }
             for (id, entry) in list {
-                guard let l = entry.layer, l.superlayer != nil, let e = l.owner, e.renderObject === l, (l.stateImage ?? e.style.image) == name else {
+                guard let l = entry.layer, l.superlayer != nil, let e = l.owner, e.renderObject === l, case let requested = l.stateImage ?? e.style.image, (LoomSymbolStyle.fallback(e, name: requested) ?? requested) == name else {
                     layers[name]?[id] = nil
                     continue
                 }
@@ -67,6 +67,7 @@ public enum LoomImageNames {
             }
             if layers[name]?.isEmpty == true { layers[name] = nil }
         }
+        LoomMetalGlass.contentsChanged()
     }
 
     public static func forget(_ names: Set<String>) {

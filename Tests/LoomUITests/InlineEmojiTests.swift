@@ -41,12 +41,14 @@ private final class TestInlineMedia: LoomInlineMedia {
 private final class MediaSource: LoomImageSource {
     var made: [TestInlineMedia] = []
     var names: [String] = []
+    var asked: [String] = []
     func handles(_ name: String) -> Bool { name.hasPrefix("emoji:") }
     func loadImage(_ name: String, size: CGSize, scale: CGFloat, update: @escaping (CGImage?, Bool) -> Void) -> LoomImageRequest? {
         names.append(name)
         return nil
     }
     func inlineMedia(_ id: String, size: CGSize, tint: CGColor) -> LoomInlineMedia? {
+        asked.append(id)
         guard id.hasPrefix("lottie:") else { return nil }
         let media = TestInlineMedia(id: id, tint: tint)
         made.append(media)
@@ -113,6 +115,80 @@ final class InlineEmojiTests: XCTestCase {
         XCTAssertNotNil(batch[1])
         XCTAssertNil(batch[3])
         XCTAssertEqual(batch[4], expected[9])
+    }
+
+    func testWholeLinesGiveTheRectsOfTheCheckedLookup() {
+        let pieces = ["⭐", "🤡", "👩‍👩‍👧‍👧", "🇺🇦", "a", "fi", " ", "word", "12", "בג", "שלום", "مرحبا", "لا", "e\u{301}", "中", "(", "\u{200F}", "\u{200E}"]
+        var state: UInt64 = 7
+        func next(_ limit: Int) -> Int {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Int((state >> 33) % UInt64(limit))
+        }
+        let rounds = ProcessInfo.processInfo.environment["LOOM_RECT_ROUNDS"].flatMap(Int.init) ?? 300
+        var compared = 0, found = 0
+        for round in 0..<rounds {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.baseWritingDirection = [.leftToRight, .rightToLeft, .natural][round % 3]
+            let text = NSMutableAttributedString()
+            var ranges: [NSRange] = []
+            for _ in 0..<(1 + next(14)) {
+                let piece = pieces[next(pieces.count)], location = text.length
+                text.append(NSAttributedString(string: piece, attributes: [
+                    .font: NSFont.systemFont(ofSize: CGFloat(12 + next(3) * 2), weight: next(2) == 0 ? .regular : .bold),
+                    .paragraphStyle: paragraph, .kern: CGFloat(next(3)) - 1
+                ]))
+                ranges.append(NSRange(location: location, length: text.length - location))
+            }
+            let typesetter = CTTypesetterCreateWithAttributedString(text)
+            var lines: [CTLine] = [], origins: [CGPoint] = [], location = 0
+            while location < text.length {
+                let length = max(1, CTTypesetterSuggestLineBreak(typesetter, location, Double(30 + next(200))))
+                lines.append(CTTypesetterCreateLine(typesetter, CFRange(location: location, length: length)))
+                origins.append(CGPoint(x: CGFloat(next(8)) / 2, y: CGFloat(20 * lines.count)))
+                location += length
+            }
+            let checked = TextBox.embeddedRects(ranges, lines: lines, origins: origins, truncated: true)
+            let whole = TextBox.embeddedRects(ranges, lines: lines, origins: origins, truncated: false)
+            for (index, rect) in checked.enumerated() {
+                compared += 1
+                if let rect {
+                    found += 1
+                    XCTAssertEqual(whole[index], rect, text.string)
+                } else if whole[index] != nil {
+                    let line = lines.first { NSLocationInRange(ranges[index].location, NSRange(location: CTLineGetStringRange($0).location, length: CTLineGetStringRange($0).length)) }
+                    XCTAssertEqual(line.map { CTLineGetOffsetForStringIndex($0, ranges[index].location, nil) }, 0, text.string)
+                }
+            }
+        }
+        XCTAssertGreaterThan(found, compared * 3 / 4)
+    }
+
+    func testAnEmojiRightAfterALeadingRightToLeftWordIsShown() throws {
+        for word in ["שלום", "مرحبا"] {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.baseWritingDirection = .leftToRight
+            let text = NSAttributedString(string: word + "🤡 hello", attributes: [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph])
+            let line = CTLineCreateWithAttributedString(text)
+            let start = (word as NSString).length
+            let rect = try XCTUnwrap(TextBox.embeddedRects([NSRange(location: start, length: 2)], lines: [line], origins: [.zero], truncated: false)[0], word)
+            let width = CTLineGetTypographicBounds(CTLineCreateWithAttributedString(text.attributedSubstring(from: NSRange(location: 0, length: start))), nil, nil, nil)
+            XCTAssertEqual(rect.minX, width, accuracy: 3)
+
+            let (view, window) = try render("VStack { Text { Span(\"Hello there \(word)\"); Span(\"🤡\").emoji(\"5\"); Span(\" hello\") }.frame(width: 90) }", images: EmojiSource())
+            defer { window.close() }
+            let box = try XCTUnwrap(self.text(view)?.textLayout as? TextBox)
+            XCTAssertFalse(box.truncated)
+            XCTAssertEqual(CTLineGetStringRange(box.lines[1]).location, 12, "the second line starts with the word")
+            XCTAssertEqual(box.emojiRects().map(\.id), ["5"])
+        }
+    }
+
+    func testTruncatedLinesHideTheEmojiTheyCut() throws {
+        let (view, window) = try render("VStack { Text { Span(\"One two three \"); Span(\"🤡\").emoji(\"5\"); Span(\" four five six seven \"); Span(\"👍\").emoji(\"6\") }.lineLimit(1).frame(width: 130) }", images: EmojiSource())
+        defer { window.close() }
+        let box = try XCTUnwrap(text(view)?.textLayout as? TextBox)
+        XCTAssertTrue(box.truncated)
+        XCTAssertEqual(box.emojiRects().map(\.id), ["5"])
     }
 
     func testAnEmojiNamingAThemeImageDrawsItInTheEmojiBox() throws {
@@ -183,6 +259,46 @@ final class InlineEmojiTests: XCTestCase {
         XCTAssertEqual(covered.playable, [true, false, true])
         XCTAssertEqual(visible.playable, [true, false, true])
         XCTAssertEqual(source.made.count, 2)
+    }
+
+    func testEveryEmojiOfAWrappedTextFollowsItsOwnRect() throws {
+        for transform in ["", ".rotation(30)", ".scale(0.5)"] {
+            let source = MediaSource()
+            let doc = try LoomCompiler.compile("""
+            state label = []
+            VStack { Text(spans: label).id("line").frame(width: 120)\(transform) }
+            """)
+            func spans(_ count: Int) -> Value {
+                .list((0..<count).flatMap { i -> [Value] in
+                    [.record(["text": .string("word ")]), .record(["text": .string("X"), "emoji": .string("lottie:\(i)")])]
+                })
+            }
+            let view = LoomView(document: doc, initialState: ["label": spans(12)], frame: NSRect(x: 0, y: 0, width: 260, height: 400), images: source)
+            view.updateNow()
+            let root = view.renderer.root
+            for count in [12, 24, 6] {
+                view.runtime.set("label", spans(count))
+                view.updateNow()
+                let layer = try XCTUnwrap(view.element(id: "line")?.renderObject as? TextLayer)
+                let shown = source.made.filter { $0.layer.superlayer === layer }
+                XCTAssertEqual(shown.count, count)
+                XCTAssertGreaterThan(Set(shown.map { $0.layer.frame.minY }).count, 1)
+                var mixed = 0
+                for y in stride(from: -60.0, through: 420, by: 7) {
+                    let visible = CGRect(x: 0, y: y, width: 260, height: 40)
+                    view.renderer.updateInlinePlayback(visible: visible)
+                    let expected = shown.map { layer.convert($0.layer.frame, to: root).intersects(visible) }
+                    XCTAssertEqual(shown.map { $0.playable.last ?? false }, expected, "\(transform) \(count) \(y)")
+                    if Set(expected).count > 1 { mixed += 1 }
+                }
+                XCTAssertGreaterThan(mixed, 0)
+                view.renderer.updateInlinePlayback(visible: view.bounds.insetBy(dx: -500, dy: -500))
+                XCTAssertTrue(shown.allSatisfy { $0.playable.last == true })
+                view.renderer.updateInlinePlayback(visible: nil)
+                XCTAssertTrue(shown.allSatisfy { $0.playable.last == false })
+                XCTAssertTrue(shown.allSatisfy { zip($0.playable, $0.playable.dropFirst()).allSatisfy { $0 != $1 } })
+            }
+        }
     }
 
     func testCoveredEmojiFadeWithTheTextAndStopWhenReplaced() throws {
@@ -559,6 +675,46 @@ final class InlineEmojiTests: XCTestCase {
         source.made.removeAll()
         XCTAssertNil(weakView)
         XCTAssertEqual(TestInlineMedia.live, 0, "inline media ends with its view")
+    }
+
+    func testNewPlayersKeepTheOrderPlaceAndSpoilerOfTheirSlots() throws {
+        let source = MediaSource()
+        let doc = try LoomCompiler.compile("""
+        state label = []
+        VStack { Text(spans: label).frame(width: 240, height: 28).id("label") }
+        """)
+        func span(_ id: String, spoiler: Bool = false) -> Value {
+            .record(["text": .string("X"), "emoji": .string(id), "spoiler": .bool(spoiler)])
+        }
+        let first = [span("1"), span("lottie:2", spoiler: true), span("lottie:3")]
+        let view = LoomView(document: doc, initialState: ["label": .list(first)], frame: NSRect(x: 0, y: 0, width: 260, height: 44), images: source)
+        view.updateNow()
+        let layer = try XCTUnwrap(view.element(id: "label")?.renderObject as? TextLayer)
+        func slots() -> [CALayer] { layer.sublayers?.filter { !($0 is CAEmitterLayer) } ?? [] }
+        func assertPlaced(_ slots: [CALayer]) throws {
+            let box = try XCTUnwrap(layer.box)
+            let origin = TextLayer.origin(box, bounds: layer.bounds, inset: layer.inset, align: layer.align)
+            XCTAssertEqual(slots.map(\.frame), box.emojiRects().map { $0.rect.offsetBy(dx: origin.x, dy: origin.y) })
+            XCTAssertTrue(slots.allSatisfy { $0.contentsScale == layer.contentsScale })
+        }
+        let shown = slots()
+        XCTAssertEqual(source.asked, ["1", "lottie:2", "lottie:3"])
+        XCTAssertEqual(source.names, ["emoji:1"])
+        XCTAssertEqual(shown.count, 3)
+        XCTAssertTrue(shown[1] === source.made[0].layer)
+        XCTAssertTrue(shown[2] === source.made[1].layer)
+        XCTAssertEqual(shown.map(\.opacity), [1, 0, 1])
+        try assertPlaced(shown)
+
+        view.runtime.set("label", .list(first + [span("lottie:4"), span("5")]))
+        view.updateNow()
+        let grown = slots()
+        XCTAssertEqual(source.asked, ["1", "lottie:2", "lottie:3", "lottie:4", "5"])
+        XCTAssertEqual(grown.count, 5)
+        XCTAssertTrue(zip(shown, grown).allSatisfy { $0 === $1 })
+        XCTAssertTrue(grown[3] === source.made[2].layer)
+        XCTAssertTrue(source.made.allSatisfy { $0.view === view })
+        try assertPlaced(grown)
     }
 
     func testPlaybackFollowsTheViewOnceItGetsItsFrame() throws {

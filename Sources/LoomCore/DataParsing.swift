@@ -25,11 +25,57 @@ public enum LoomJSON {
         }
         var remaining = byteLimit
         var nodes = nodeLimit
-        guard let object = object(value, depth: depthLimit, nodes: &nodes, remaining: &remaining),
+        var doubles = false
+        guard let object = object(value, depth: depthLimit, nodes: &nodes, remaining: &remaining, doubles: &doubles),
               let data = try? JSONSerialization.data(withJSONObject: [object], options: [.sortedKeys]),
               data.count <= byteLimit + 2 else { return nil }
+        #if canImport(Darwin)
+        if doubles { return shortestDoubles(data.dropFirst().dropLast()) }
+        #endif
         return String(decoding: data.dropFirst().dropLast(), as: UTF8.self)
     }
+
+    #if canImport(Darwin)
+    private static func shortestDoubles(_ json: Data) -> String {
+        let bytes = [UInt8](json)
+        let digits = UInt8(ascii: "0")...UInt8(ascii: "9")
+        var result: [UInt8] = []
+        var copied = 0
+        var index = 0
+        var quoted = false
+        while index < bytes.count {
+            let byte = bytes[index]
+            index += 1
+            if quoted {
+                if byte == UInt8(ascii: "\\") { index += 1 } else if byte == UInt8(ascii: "\"") { quoted = false }
+                continue
+            }
+            if byte == UInt8(ascii: "\"") { quoted = true }
+            guard byte == UInt8(ascii: "-") || digits.contains(byte) else { continue }
+            let start = index - 1
+            var fractional = false
+            while index < bytes.count {
+                let next = bytes[index]
+                if next == UInt8(ascii: ".") || next == UInt8(ascii: "e") || next == UInt8(ascii: "E") {
+                    fractional = true
+                } else if next != UInt8(ascii: "+") && next != UInt8(ascii: "-") && !digits.contains(next) {
+                    break
+                }
+                index += 1
+            }
+            guard fractional, let number = Double(String(decoding: bytes[start..<index], as: UTF8.self)) else { continue }
+            var shortest = number.description
+            if shortest.hasSuffix(".0") { shortest.removeLast(2) }
+            if result.isEmpty { result.reserveCapacity(bytes.count) }
+            result += bytes[copied..<start]
+            result += shortest.utf8
+            copied = index
+        }
+        if copied == 0 { return String(decoding: bytes, as: UTF8.self) }
+        result += bytes[copied...]
+        return String(decoding: result, as: UTF8.self)
+    }
+    #endif
 
     private static func flatScalarArraySize(_ items: [Value]) -> Int? {
         var size = items.count + 1
@@ -87,10 +133,11 @@ public enum LoomJSON {
     public static func boundedObject(_ value: Value) -> Any? {
         var remaining = 256 * 1024
         var nodes = 32768
-        return object(value, depth: depthLimit, nodes: &nodes, remaining: &remaining)
+        var doubles = false
+        return object(value, depth: depthLimit, nodes: &nodes, remaining: &remaining, doubles: &doubles)
     }
 
-    private static func object(_ value: Value, depth: Int, nodes: inout Int, remaining: inout Int) -> Any? {
+    private static func object(_ value: Value, depth: Int, nodes: inout Int, remaining: inout Int, doubles: inout Bool) -> Any? {
         guard depth >= 0, nodes > 0, remaining > 0 else { return nil }
         nodes -= 1
         remaining -= 1
@@ -98,12 +145,14 @@ public enum LoomJSON {
         case .null: return NSNull()
         case let .bool(value): return value
         case let .int(value): return value
-        case let .double(value): return value.isFinite ? value : nil
+        case let .double(value):
+            doubles = true
+            return value.isFinite ? value : nil
         case let .string(value):
             remaining -= value.utf8.count
             return remaining >= 0 ? value : nil
         case let .list(items):
-            guard items.count <= nodes else { return nil }
+            guard depth > 0, items.count <= nodes else { return nil }
             if depth == depthLimit, items.count >= 32, items.allSatisfy({ $0.asString != nil }) {
                 var strings: [String] = []
                 strings.reserveCapacity(items.count)
@@ -117,16 +166,16 @@ public enum LoomJSON {
             }
             var result: [Any] = []
             for item in items {
-                guard let entry = object(item, depth: depth - 1, nodes: &nodes, remaining: &remaining) else { return nil }
+                guard let entry = object(item, depth: depth - 1, nodes: &nodes, remaining: &remaining, doubles: &doubles) else { return nil }
                 result.append(entry)
             }
             return result
         case let .record(fields):
-            guard fields.count <= nodes else { return nil }
+            guard depth > 0, fields.count <= nodes else { return nil }
             var result: [String: Any] = [:]
             for (key, item) in fields {
                 remaining -= key.utf8.count
-                guard let entry = object(item, depth: depth - 1, nodes: &nodes, remaining: &remaining) else { return nil }
+                guard let entry = object(item, depth: depth - 1, nodes: &nodes, remaining: &remaining, doubles: &doubles) else { return nil }
                 result[key] = entry
             }
             return result
@@ -210,7 +259,8 @@ package enum LoomDate {
         if value.isNull { return utc }
         guard let name = value.asString, name.utf8.count <= 64,
               name.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [43, 45, 47, 95].contains($0) }) else { return nil }
-        return TimeZone(identifier: name)
+        guard let zone = TimeZone(identifier: name), abs(zone.secondsFromGMT()) < 54_000 else { return nil }
+        return zone
     }
 
     private static let commonYearMonthOffsets = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365]
@@ -246,6 +296,7 @@ package enum LoomDate {
             let scale: Double = digits == 1 ? 10 : digits == 2 ? 100 : 1000
             fraction = Double(value) / scale
         }
+        guard zoneStart < bytes.count else { return .null }
         var offset = 0
         if bytes.count == zoneStart + 1 {
             guard bytes[zoneStart] == 90 else { return .null }

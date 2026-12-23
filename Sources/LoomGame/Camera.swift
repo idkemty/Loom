@@ -33,7 +33,19 @@ public struct LoomCameraRig: Equatable {
         previous = position
         shakeOffset = .zero
         previousShake = .zero
+        trauma = 0
+        shakeTime = 0
         started = true
+    }
+
+    public mutating func aim(at target: SIMD3<Float>) {
+        anchor = target
+    }
+
+    public mutating func fit(viewHalf: SIMD3<Float>) {
+        self.viewHalf = viewHalf
+        position = clamp(position)
+        previous = clamp(previous)
     }
 
     public mutating func seed(_ value: UInt64) {
@@ -54,7 +66,7 @@ public struct LoomCameraRig: Equatable {
 
     public var settled: Bool {
         guard started else { return true }
-        return trauma == 0 && shakeOffset == .zero && simd_length_squared(goal - position) < 1e-6 && position == previous
+        return trauma == 0 && shakeOffset == .zero && previousShake == .zero && simd_length_squared(goal - position) < 1e-6 && position == previous
     }
 
     public var goal: SIMD3<Float> { clamp(anchor + lead) }

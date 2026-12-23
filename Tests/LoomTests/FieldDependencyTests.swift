@@ -232,7 +232,8 @@ final class FieldDependencyTests: XCTestCase {
         weak var retired = try XCTUnwrap(rt.realize(list, row: 0)?.children.first)
         rt.unrealize(list, row: 0)
         _ = rt.flush()
-        XCTAssertNil(retired)
+        XCTAssertNil(retired?.parent?.parent)
+        XCTAssertTrue(retired?.selectorKeys.isEmpty ?? true)
         let rect = try XCTUnwrap(rt.realize(list, row: 0)?.children.first)
         XCTAssertFalse(rect.style.hidden)
         rt.set("rows", .list([selectorRow(1, group: .double(7))]))
@@ -346,6 +347,30 @@ final class FieldDependencyTests: XCTestCase {
         rt.set("selected", .string("other"))
         _ = rt.flush()
         XCTAssertFalse(first.style.hidden)
+    }
+
+    func testTwoSelectorsOfOneViewFollowTheSameSlotAfterItsRowChanged() throws {
+        let doc = try LoomCompiler.compile("""
+        state selected = 0
+        state rows = []
+        VStack {
+            for row in rows key row.id { Rect().hidden(selected == row.id).disabled(selected == row.parent) }
+        }
+        """)
+        let rt = LoomRuntime(document: doc, trust: .app)
+        func row(_ id: Int, parent: Int) -> Value { .record(["id": .int(id), "parent": .int(parent)]) }
+        rt.set("rows", .list([row(1, parent: 10)]))
+        _ = rt.flush()
+        rt.set("rows", .list([row(1, parent: 11)]))
+        _ = rt.flush()
+        let rect = try XCTUnwrap(rt.root.children.first?.children.first?.children.first)
+        for (selected, hidden, disabled) in [(1, true, false), (11, false, true), (10, false, false), (1, true, false)] {
+            rt.set("selected", .int(selected))
+            _ = rt.flush()
+            XCTAssertEqual(rect.style.hidden, hidden, "selected=\(selected)")
+            XCTAssertEqual(rect.style.disabled, disabled, "selected=\(selected)")
+        }
+        XCTAssertEqual(rect.selectorKeys.count, 2)
     }
 
     func testUnchangedFieldsSkipTheirReaders() throws {

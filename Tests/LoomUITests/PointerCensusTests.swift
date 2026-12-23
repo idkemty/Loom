@@ -12,6 +12,7 @@ final class PointerCensusTests: XCTestCase {
     static let behaviors = [
         "1. A pointer move over a document with no hover, cursor, link or selectable text looks nothing up, and the lookups come back as soon as an update adds such a view",
         "2. The same move delivered twice (the view's own tracking area and a host that forwards it) is handled once, and again after the document changed under a resting pointer",
+        "3. Restyling a view that is already shown adds or drops its lookups, and a lookup stays while any view still needs it",
     ]
 
     private var windows: [NSWindow] = []
@@ -107,6 +108,57 @@ final class PointerCensusTests: XCTestCase {
         XCTAssertNil(list.lazyRows?[400])
         XCTAssertEqual(view.pointerCensus, [])
         XCTAssertFalse(view.hasBusyElement)
+
+        let parked = row
+        view.scroll(scroll, toOffset: 400 * 40, animated: false)
+        view.updateNow()
+        let reused = try XCTUnwrap(list.lazyRows?[400])
+        XCTAssertTrue(reused === parked)
+        XCTAssertEqual(view.pointerCensus, [.cursor])
+        XCTAssertNil(view.elementCursor(at: CGPoint(x: 20, y: 20)), "a busy row takes no pointer")
+        XCTAssertTrue(view.hasBusyElement)
+    }
+
+    func testEveryBehaviorIsFoundBesideBranchesThatCannotHoldIt() throws {
+        let view = try makeView("""
+        state shown = ""
+        state names = ["a", "b"]
+        state tint = ""
+        component Row(name) {
+            HStack {
+                Text(name)
+                if shown == "cursor" { Rect().frame(width: 10, height: 10).cursor("pointingHand") }
+                if shown == "hover" { Rect().frame(width: 10, height: 10).hoverColor(tint) }
+            }
+        }
+        VStack(spacing: 0) {
+            Text("plain")
+            for n in names key n { Row(name: n) }
+            VStack(spacing: 0) {
+                if shown == "markdown" { Text("**bold**").markdown() }
+                if shown == "spans" { Text(spans: [["text": "span"]]) }
+                if shown == "selectable" { Text("pick").selectable() }
+                if shown == "action" { Text("act").onTextAction { shown = "" } }
+                if shown == "slider" { StepSlider(value: 0, steps: ["a", "b"]) }
+            }
+        }
+        """)
+        view.runtime.set("tint", .string("#00ff00"))
+        let expected: [(String, PointerCensus)] = [
+            ("cursor", .cursor), ("hover", .hoverColor), ("markdown", .markupText), ("spans", .markupText), ("selectable", .selectableText), ("action", .textActions), ("slider", .cursor), ("", []),
+        ]
+        for (shown, census) in expected {
+            view.runtime.set("shown", .string(shown))
+            view.updateNow()
+            XCTAssertEqual(view.pointerCensus, census, shown)
+        }
+        view.runtime.set("names", .list([]))
+        view.runtime.set("shown", .string("cursor"))
+        view.updateNow()
+        XCTAssertEqual(view.pointerCensus, [])
+        view.runtime.set("names", .list([.string("c")]))
+        view.updateNow()
+        XCTAssertEqual(view.pointerCensus, [.cursor])
     }
 
     func testARepeatedMoveIsHandledOnceUntilTheDocumentChanges() throws {
@@ -134,5 +186,40 @@ final class PointerCensusTests: XCTestCase {
         view.mouseMoved(with: try move(view, CGPoint(x: 200, y: 150), timestamp: 101))
         view.mouseMoved(with: try move(view, point, timestamp: 102))
         XCTAssertEqual(int(view, "enters"), 2, Self.behaviors[1])
+    }
+
+    func testRestylesKeepTheCensusWhileAnyViewNeedsALookup() throws {
+        let view = try makeView("""
+        state hovers = 0
+        state pointer = false
+        state rich = false
+        state pick = false
+        state act = false
+        VStack(alignment: .leading) {
+            Rect().frame(width: 20, height: 20).hoverColor(hovers > 0 ? "#00ff00" : "none")
+            Rect().frame(width: 20, height: 20).hoverColor(hovers > 1 ? "#00ff00" : "none")
+            Rect().frame(width: 20, height: 20).cursor(pointer ? "pointingHand" : "")
+            Text("**bold**").markdown(rich)
+            Text("pick").selectable(pick)
+            if act {
+                Text("go").onTextAction { emit("go", id) }
+            }
+        }
+        """)
+        XCTAssertEqual(view.pointerCensus, [], Self.behaviors[2])
+        for (name, value) in [("hovers", Value.int(2)), ("pointer", .bool(true)), ("rich", .bool(true)), ("pick", .bool(true)), ("act", .bool(true))] {
+            view.runtime.set(name, value)
+        }
+        view.updateNow()
+        XCTAssertEqual(view.pointerCensus, [.hoverColor, .cursor, .markupText, .selectableText, .textActions], Self.behaviors[2])
+        view.runtime.set("hovers", .int(1))
+        view.runtime.set("rich", .bool(false))
+        view.updateNow()
+        XCTAssertEqual(view.pointerCensus, [.hoverColor, .cursor, .selectableText, .textActions], Self.behaviors[2])
+        for (name, value) in [("hovers", Value.int(0)), ("pointer", .bool(false)), ("pick", .bool(false)), ("act", .bool(false))] {
+            view.runtime.set(name, value)
+        }
+        view.updateNow()
+        XCTAssertEqual(view.pointerCensus, [], Self.behaviors[2])
     }
 }

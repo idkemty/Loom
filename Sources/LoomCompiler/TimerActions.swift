@@ -52,7 +52,7 @@ extension Parser {
 }
 
 extension Codegen {
-    mutating func timerOperation(_ kind: LoomTimerKind, key: ExprAST?, delay: ExprAST, binding: TimerBinding, body: [StmtAST], scope: inout Scope, loc: Location) throws -> ActionOp {
+    mutating func timerOperation(_ kind: LoomTimerKind, key: ExprAST?, delay: ExprAST, binding: TimerBinding, body: [StmtAST], scope: inout Scope, context: CPSContext? = nil, loc: Location) throws -> ActionOp {
         let delayRef = try exprRef(delay, scope)
         let keyRef = try key.map { try exprRef($0, scope) }
         let target: LoomTimerTarget
@@ -61,7 +61,7 @@ extension Codegen {
         case let .local(name, mutable):
             guard scope.localCount < Self.maxLocals else { throw error("more than \(Self.maxLocals) locals in scope", loc) }
             let inner = Scope(parent: scope)
-            inner.bindLocal(name, mutable: mutable)
+            inner.bindLocal(name, mutable: mutable, isLet: !mutable)
             scope = inner
             target = .bind
         case let .assign(name):
@@ -72,6 +72,15 @@ extension Codegen {
                 target = .state(try slot(name, loc, scope: scope))
             }
         }
-        return .timer(kind: kind, key: keyRef, delay: delayRef, target: target, ops: try actionOps(body, scope))
+        let ops: [ActionOp]
+        if let context {
+            let timed = CPSContext(helperDepth: context.helperDepth, inTimer: true)
+            ops = try needsCPS(body)
+                ? [.jump(action: enqueueAction(body[...], Scope(parent: scope), timed))]
+                : compileCPSRaw(body[...], Scope(parent: scope), timed)
+        } else {
+            ops = try actionOps(body, scope)
+        }
+        return .timer(kind: kind, key: keyRef, delay: delayRef, target: target, ops: ops)
     }
 }

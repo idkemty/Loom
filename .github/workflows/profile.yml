@@ -1,0 +1,37 @@
+name: Windows profile build
+on:
+  push:
+    branches: ['profile-windows-*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: 'line-tables-only'
+      CARGO_PROFILE_RELEASE_STRIP: 'none'
+      LOOM_SWIFT_FLAGS: '-Xswiftc -g -Xswiftc -debug-info-format=codeview -Xlinker -debug'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-ffmpeg
+      - uses: compnerd/gha-setup-swift@main
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Build and package
+        shell: bash
+        working-directory: Devkit/desktop
+        run: ./package.sh
+      - name: Add symbols
+        shell: bash
+        run: |
+          find Devkit/desktop/.build -name 'LoomDesktop.pdb' -exec cp {} Devkit/desktop/dist/LoomDesktop/ \;
+          find Devkit "${CARGO_TARGET_DIR:-Devkit}" -path '*release/loom_gpui.pdb' -exec cp {} Devkit/desktop/dist/LoomDesktop/ \; 2>/dev/null || true
+          ls -l Devkit/desktop/dist/LoomDesktop/*.pdb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LoomDesktop-windows-symbols
+          if-no-files-found: error
+          path: Devkit/desktop/dist/LoomDesktop/
+          retention-days: 5

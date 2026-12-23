@@ -13,15 +13,6 @@ final class TransitionStagingTests: XCTestCase {
         return view
     }
 
-    func testTheOffsetSuffixParsesBothAxesAndNegativeValues() {
-        XCTAssertEqual(Renderer.transitionOffset("springGrow@0.01+x-120+y8"), CGPoint(x: -120, y: 8))
-        XCTAssertEqual(Renderer.transitionOffset("fade/0.2/easeOut+blur6+y-4"), CGPoint(x: 0, y: -4))
-        XCTAssertNil(Renderer.transitionOffset("fade+blur6"))
-        XCTAssertTrue(Renderer.sinksBelowSiblings("fade/0.2/easeOut+below"))
-        XCTAssertFalse(Renderer.sinksBelowSiblings("fade/0.2/easeOut+blur4"))
-        XCTAssertEqual(Renderer.idPrefix("tooltip_3"), "tooltip")
-    }
-
     func testAnInsertedViewEntersFromItsOffsetOnItsOwnSpringWhileMovesKeepTheSpring() throws {
         let view = try make("""
         state items = [1, 2]

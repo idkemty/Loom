@@ -1,10 +1,5 @@
-import AppKit
+import Foundation
 import LoomCore
-
-public enum LoomEditorConsentState: Equatable {
-    case allowed
-    case blocked(title: String, detail: String)
-}
 
 public struct LoomEditorConsent {
     public var check: (LoomConsentSubject, Document, String) -> LoomEditorConsentState

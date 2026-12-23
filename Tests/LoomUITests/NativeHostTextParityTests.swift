@@ -36,7 +36,7 @@ final class NativeHostTextParityTests: XCTestCase {
     }
 
     private func compare(_ text: String, size: CGFloat, weight: String, width: CGFloat, lines: Int, center: Bool) throws {
-        let font = NSFont.systemFont(ofSize: size, weight: LoomTheme.weight(weight))
+        let font = NSFont.systemFont(ofSize: size, weight: LoomTheme.weight(weight).native)
         let string = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.black])
         guard let host = TextSystem.shapeAttributedText(string, maxWidth: width, alignment: center ? .center : .natural, lineLimit: lines) else {
             return XCTFail("no host layout for \(text)")
@@ -111,7 +111,7 @@ final class NativeHostTextParityTests: XCTestCase {
             let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil) - CTLineGetTrailingWhitespaceWidth(line))
             let shapedWidth = ceil(lineWidth)
             XCTAssertEqual(box.backgrounds.count, 1)
-            let rect = try XCTUnwrap(box.pillRects(NSRange(location: 0, length: (title as NSString).length), pad: TextBox.pillPad).first)
+            guard case let .pill(rect)? = box.backgroundFigures().first?.figure else { return XCTFail(title) }
             let origin = try XCTUnwrap(box.origins.first)
             XCTAssertEqual(rect.width, shapedWidth + 20, accuracy: 0.001, title)
             XCTAssertEqual(rect.height, lineHeight + 5, title)
@@ -135,7 +135,7 @@ final class NativeHostTextParityTests: XCTestCase {
         """, state: [:])
         let box = try XCTUnwrap(view.element(id: "pill")?.textLayout as? TextBox)
         XCTAssertEqual(box.backgrounds.count, 1)
-        XCTAssertEqual(box.backgrounds.first?.pill, true)
-        XCTAssertEqual(box.backgrounds.first?.pad, 6)
+        XCTAssertEqual(box.backgrounds.first?.shape, .pill)
+        XCTAssertEqual(box.backgrounds.first?.padding, 6)
     }
 }

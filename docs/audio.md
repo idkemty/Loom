@@ -5,7 +5,7 @@ Read it when a document plays sound, when you tune voices or spatial audio, or w
 
 Related pages: [Game core](game-core.md) (game loop and pause), [Loom3D](loom3d.md) (the camera as listener), [Security model](security.md) (trust levels).
 
-`LoomAudio` is a SwiftPM target in this package built on `AVAudioEngine`; `LoomAudioPayload` is the PCM payload format that untrusted audio is decoded into; it depends only on the bounds-checked byte readers of the dependency-free `LoomWireBytes` module. The host installs it once with `LoomAudio.install()`, next to `Loom2D.install()` and `Loom3D.install()`.
+`LoomAudio` is a SwiftPM target in this package. It plays through `AVAudioEngine` on macOS and through its own mixer on Linux and Windows (see [Linux and Windows](#linux-and-windows)). The code in `Sources/LoomAudio/Portable` uses no Apple framework and is the whole target on Linux and Windows: sessions, voices, music and the mixer, clips and their cache, the built-in synthesiser, the pan and attenuation of positional voices, and the parsing of `.audio(...)` with its trust limits and volume overrides. `LoomAudioPayload` is the PCM payload format that untrusted audio is decoded into; it depends only on the bounds-checked byte readers of the dependency-free `LoomWireBytes` module. The host installs `LoomAudio` once with `LoomAudio.install()`, next to `Loom2D.install()` and `Loom3D.install()`.
 
 ## Syntax
 
@@ -14,6 +14,7 @@ import audio
 state level = 1
 state paused = false
 state speed = 0
+state jumps = 0
 
 Physics {
     Circle().frame(width: 24, height: 24).body(.dynamic).id("hero")
@@ -23,7 +24,7 @@ Physics {
 .audio(music: level == 1 ? "builtin:music1" : "builtin:music2", crossfade: 2, paused: paused, listener: "hero")
 
 on collide(a, b, speed) { audio.playOn(a, "builtin:hit", min(1, speed / 400)) }
-on key(code, down) { if code == "space" && down { audio.play("builtin:jump", 0.8, 0, 1 + random() * 0.1) } }
+on key(code, down) { if code == "space" && down { jumps += 1; audio.play("builtin:jump", 0.8, 0, 1 + random(jumps) * 0.1) } }
 ```
 
 - `.sound(name, loop:, volume:, pitch:, pan:, playing:, trigger:, spatial:, range:, voices:, fade:)` on any view or 3D node is an emitter. With `loop: true` it plays while `playing` is true and stops with a `fade` when it turns false or the view goes away; `volume` and `pitch` follow state every frame. Without `loop` it is a one-shot played when the view appears and every time `trigger` changes. `spatial: true` (the default) places it at the view or node relative to the listener; `voices` caps how many copies of this sound play at once (4 by default, the oldest is stolen).
@@ -34,13 +35,23 @@ on key(code, down) { if code == "space" && down { audio.play("builtin:jump", 0.8
 ## Engine
 
 - One shared `LoomAudioEngine` owns the `AVAudioEngine`. Each `LoomView` that uses audio gets a `LoomAudioSession` with its own mixer on a bus of the engine's main mixer: an effects mixer, a music mixer with two decks, and an `AVAudioEnvironmentNode` for positional voices. Nodes are connected lazily and source first (player, then its mixer, then the session mixer), which keeps a running engine from rendering half-connected graphs.
-- Clips keep their samples in the form they arrive in (`LoomAudioClip`): a clip loaded from a payload keeps the host's payload `Data` (Float32 at its own rate and channel count) without copying it, and a synthesised clip keeps a `[Float]` array. Nothing is converted to 48 kHz or duplicated to mono and stereo ahead of time. `byteCost` is every byte a clip keeps alive, `ownedByteCost` the part the engine allocated. `LoomAudioLibrary` caches clips by scope and name: at most 24 MiB the engine allocated and 128 MiB of payloads it references, oldest first. A host scope (`LoomAudioAssetSource.audioAssetScope`) is held while a view of it plays audio and its clips leave the cache when the last one detaches; `builtin` and `app` clips stay. The cache is emptied on memory pressure. Payloads up to 384 KiB are checked inline, larger ones on a background queue; a one-shot that arrives more than 350 ms late is dropped instead of playing out of time.
+- Clips keep their samples in the form they arrive in (`LoomAudioClip`): a clip loaded from a payload keeps the host's payload `Data` (Float32 at its own rate and channel count) without copying it, and a synthesised clip keeps a `[Float]` array. Nothing is converted to 48 kHz or duplicated to mono and stereo ahead of time. `byteCost` is every byte a clip keeps alive, `ownedByteCost` the part the engine allocated. `LoomAudioLibrary` caches clips by scope and name: at most 24 MiB the engine allocated and 128 MiB of payloads it references, oldest first. A host scope (`LoomAudioAssetSource.audioAssetScope`) is held while a view of it plays audio and its clips leave the cache when the last one detaches; `builtin` and `app` clips stay. The plugin empties the cache on memory pressure with `LoomAudioLibrary.clearCache()`. Payloads up to 384 KiB are checked inline, larger ones on a background queue; a one-shot that arrives more than 350 ms late is dropped instead of playing out of time.
 - Every voice and music deck streams its clip through a `LoomAudioStream`: three preallocated 4096-frame buffers in the voice's format (stereo, or mono for positional voices) and one `AVAudioConverter` that resamples to 48 kHz and maps channels as it goes (a mono clip plays on both sides, a stereo clip on a positional voice is downmixed). A buffer is refilled when the player has consumed it, on a serial queue outside the render thread, so a loop wraps on the exact sample and a crossfade plays both tracks from their own streams. A session's buffers take about 100 KiB per stereo voice; the farm-shaped test (two 60 s stereo tracks, 30 short sounds, 15 playing at once) holds 1.9 MB of stream buffers and no clip copies.
 - Voices are pooled `AVAudioPlayerNode`s whose first buffers are scheduled at the engine's next render time, so a sound starts within one IO buffer. Mono voices go through the environment node (pitch via the voice's rate, position in 2D or 3D); stereo voices through the effects mixer (pan via the player's pan). When the session is at its voice limit the oldest voice of the same sound, then the oldest voice overall, is stolen; per-sound limits (`voices:`) are applied first.
 - Music: two decks alternate; a new track starts on the idle deck and both ramp over the crossfade. Ramps, fades, emitter positions and the listener are applied by the session's per-frame `update()`, which runs on the view's frame clock only while something plays, fades or moves, and allocates nothing (the test measures 8000 updates with moving voices). The built-in tracks resolve their notes per eighth-note block at 120 BPM. Each block contains 12,000 frames at 48 kHz, and the oscillators and envelopes use the original sample clock.
 - Positional sound: in 2D views (`Physics`, ordinary views) the listener is the `listener:` element or the view's centre; a voice is panned by its horizontal offset and attenuated with a smoothstep curve to `range` (the view's larger side by default). In `Scene3D` the listener is the camera (its eye, forward and up), or the `listener:` node, and voices use the environment node's 3D position with inverse-distance rolloff (`spatial: .hrtf` switches to HRTF rendering).
-- Pause: `.audio(paused: true)`, `audio.pause()`, a paused `Physics` / `Scene3D`, and the view being hidden or off screen all pause the session's players; one-shot end times and fades are shifted so they resume where they were. The engine stops itself 4 s after the last session goes idle and restarts on demand or after a configuration change (a device switch).
+- Pause: `.audio(paused: true)`, `audio.pause()`, a paused `Physics` / `Scene3D`, and the view being hidden or off screen all pause the session's players; one-shot end times and fades are shifted so they resume where they were. The engine stops itself 4 s after no session needs it (idle, paused and closed sessions do not) and restarts on demand or after a configuration change (a device switch). Loops and music that cannot start yet, because the output does not render or the engine cannot run, stay wanted and are retried every second; one-shots are dropped after 2 s. `audio.stop`, `audio.stopAll`, `audio.set` and a newer `audio.start` of the same key also apply to a sound that is still loading.
 - `LoomAudio.muted` silences every session (the editor and screenshot tools set it).
+
+## Linux and Windows
+
+The portable build has the same session, voices, music, limits and plugin. `LoomAudioDriver`, `LoomAudioGraph` and `LoomAudioPlayer` are the boundary to the output: `AudioNodes.swift` implements them with `AVAudioEngine`, `AudioMixer.swift` in plain Swift.
+
+- `LoomAudioMixer` mixes every session into interleaved 48 kHz stereo Float32, resamples clips with cubic interpolation and ramps gains over 256 frames so that changes don't click.
+- A host sets `LoomAudioMixer.makeDevice` to a `LoomAudioDevice` and calls `render(into:)` from the device's own thread, not from a real-time callback, because the mixer takes a lock. It calls `deviceLost()` on the main thread when the output goes away.
+- `LoomAudioTimers.shared` supplies timers and main-thread calls. Replace it when the host does not run the main dispatch queue.
+- The view implements `LoomAudioHost`, owns a `LoomAudioPlugin` and calls `didRender()` after each layout. LoomDesktop does this in `DocumentAudio.swift` and plays through `cpal`.
+- Differences from macOS: `spatial: .hrtf` uses the same panning as `.panning`, and pitch is limited only by the session.
 
 ## Limits
 
@@ -58,6 +69,21 @@ Decoded payload limits (`LoomAudioLimits`): `standard` 32 MiB file, 600 s, 240 M
 
 `LoomAudioPayload` (TGA1) is the only audio data the engine accepts from outside the app: a 16-byte little-endian header (magic `TGA1`, version 1, 1 or 2 channels, a zero byte, sample rate 8000–48000, frame count) followed by planar Float32 samples. `decode(_:limits:)` rejects bad magic, versions, formats, truncated or trailing bytes, payloads over the limits and any sample that is not finite or exceeds ±4. The container helpers (`LoomAudioContainer.sniff`, `matches(_:fileExtension:)`, `looksExecutable`) recognise WAV, CAF, M4A (`ftyp` with an audio brand) and ADTS AAC by their bytes.
 
+## Importing WAVE in a host or decode service
+
+`LoomAudioPayload.decodeWave(_:limits:)` converts one complete little-endian RIFF/WAVE file to planar Float32 without AVFoundation. Use `encoded()` to send the result across the existing TGA1 boundary. For an app-owned sound, `LoomAudioClip(name:wave:limits:)` keeps the decoded samples at their original rate without an intermediate TGA1 buffer:
+
+```swift
+let clip = try LoomAudioClip(name: "bell", wave: fileBytes, limits: .standard)
+LoomAudio.register(name: "bell", clip: clip)
+```
+
+Import accepts mono or stereo unsigned 8-bit PCM, signed 16/24/32-bit PCM and IEEE Float32/64. WAVE_FORMAT_EXTENSIBLE accepts PCM or IEEE subtypes with unspecified or standard center / left-right speaker masks. Reduced-precision PCM must be left-aligned with zero low bits. Integer negative full scale maps to −1; float samples retain headroom up to ±4. There is no resampling, downmixing or clipping.
+
+The file must have one `fmt ` chunk before a single nonempty, frame-aligned `data` chunk. Other chunks are skipped with RIFF word padding; frame counts come from the audio bytes, not metadata. The decoder checks file size, rate, channels, duration and expanded payload size (including the TGA1 header) before allocating samples. It rejects incomplete chunks, trailing bytes, unsupported formats and invalid samples.
+
+This is an explicit import API, not fallback detection in `decode` or `LoomAudioClip(name:data:limits:)`. Keep plugin file decoding in the sandbox; only validated TGA1 crosses into playback.
+
 ## Plugin audio
 
 A plugin package may contain `.wav`, `.caf`, `.m4a` and `.aac` files under `assets/`. Each file must be at most 2 MiB, sniff as its extension's container and not look executable; a package carries at most 32 sounds and 6 MiB of audio (48 MiB decoded), or 64 sounds and 12 MiB (96 MiB decoded) when it declares plugin engine 1.8.0. Using sounds needs the `audio` permission in the manifest.
@@ -68,7 +94,10 @@ At runtime the package's payloads are the view's `sounds` (`LoomAudioAssetSource
 
 ## Tests and benchmark
 
-- `swift test --filter LoomAudioTests` at the repository root: payload format and fuzzing, the engine in offline manual rendering (voices, limits, stealing, pan, pitch, 3D attenuation, crossfades, pause and hide, allocation-free updates, sessions created while the engine runs), the plugin (emitters, triggers, trust, listener, pause with the game loop), the compiler and the gallery pages.
+- `swift test --filter LoomAudioPayloadTests`: portable WAVE import, format and sample validation, and budget boundaries.
+- `swift test --filter LoomTests.Audio`: the portable part on macOS, Linux and Windows: clip validation and reads, the cache (scopes, budgets, eviction order, shared loads), placement, configuration parsing and the built-in sounds.
+- `swift test --filter LoomAudioMixerTests`: the portable mixer rendered offline.
+- `swift test --filter LoomAudioTests` at the repository root on macOS: payload format and fuzzing, the engine in offline manual rendering (voices, limits, stealing, pan, pitch, 3D attenuation, crossfades, pause and hide, allocation-free updates, sessions created while the engine runs), the plugin (emitters, triggers, trust, listener, pause with the game loop), the compiler and the gallery pages.
 - `swift run -c release loomaudiobench` at the repository root renders an offline engine with N voices and reports the per-frame `update()` cost, the render cost and steady-state allocations.
 - Demo gallery ([tools/demo.md](tools/demo.md)), Audio section: **Sound effects**, **Music and crossfades**, **Positional sound in 2D**, **Positional sound in 3D**, **Pause with the game**.
 

@@ -60,6 +60,14 @@ public struct StrokeKeyframes: Equatable, Sendable {
         case hold
         case linear
         case eased(Easing)
+
+        func progress(at time: Double, start: Double, end: Double) -> Double {
+            switch self {
+            case .hold: return time < end ? 0 : 1
+            case .linear: return (time - start) / (end - start)
+            case .eased(let easing): return easing.value(at: (time - start) / (end - start))
+            }
+        }
     }
 
     public let keyTimes: [Double]
@@ -99,14 +107,9 @@ public struct StrokeKeyframes: Equatable, Sendable {
         let end = keyTimes[index + 1]
         let from = values[index]
         let to = values[index + 1]
-        let local = (progress - start) / (end - start)
-        switch segments[index] {
-        case .hold:
-            return from
-        case .linear:
-            return from + (to - from) * local
-        case .eased(let easing):
-            return from + (to - from) * easing.value(at: local)
-        }
+        let fraction = segments[index].progress(at: progress, start: start, end: end)
+        let delta = to - from
+        if delta.isFinite { return from + delta * fraction }
+        return from * (1 - fraction) + to * fraction
     }
 }

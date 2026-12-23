@@ -26,7 +26,7 @@ public final class LoomAssetProcessor {
             reply(.malformed, nil)
             return
         }
-        let reservedBytes = input.count + operation.maxReplyBytes
+        let reservedBytes = input.count + operation.replyBytes(forInput: input.count)
         guard reserve(reservedBytes) else { reply(.busy, nil); return }
         let deadline = DispatchTime.now() + operation.executionSeconds
         queue.async {
@@ -49,6 +49,38 @@ public final class LoomAssetProcessor {
                 reply(.malformed, nil)
             }
         }
+    }
+
+    public func prepareMessage(_ requestData: Data, reply: @escaping (Data?) -> Void) {
+        guard let decoded = LoomAssetWireMessage.decodeRequest(requestData) else {
+            reply(nil)
+            return
+        }
+        prepare(decoded.input, operation: decoded.operation.rawValue) { status, output in
+            reply(Self.encode(status, output, operation: decoded.operation, requestId: decoded.requestId, generation: decoded.generation))
+        }
+    }
+
+    public static func answer(_ requestData: Data) -> Data? {
+        guard let decoded = LoomAssetWireMessage.decodeRequest(requestData) else { return nil }
+        let output = try? autoreleasepool { try Self.output(decoded.input, operation: decoded.operation) }
+        return encode(output == nil ? .malformed : .success, output, operation: decoded.operation,
+                      requestId: decoded.requestId, generation: decoded.generation)
+    }
+
+    private static func encode(_ status: Status, _ output: Output?, operation: LoomAssetServiceInterface.Operation,
+                               requestId: UInt64, generation: UInt64) -> Data? {
+        let encoded: Data?
+        switch output {
+        case let .files(files)? where status == .success:
+            encoded = LoomAssetWireMessage.encodeFilesReply(files, operation: operation, requestId: requestId, generation: generation)
+        case let .value(payload)? where status == .success:
+            encoded = LoomAssetWireMessage.encodeValueReply(payload, operation: operation, requestId: requestId, generation: generation)
+        default:
+            encoded = nil
+        }
+        return encoded ?? LoomAssetWireMessage.encodeFailureReply(status == .success ? .malformed : status, operation: operation,
+                                                                  requestId: requestId, generation: generation)
     }
 
     private static func output(_ input: Data, operation: LoomAssetServiceInterface.Operation) throws -> Output {

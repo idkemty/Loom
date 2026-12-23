@@ -9,6 +9,7 @@ private struct Change {
     let destination: Double
     let timing: LoomAnimationTiming?
     let keyframes: [LoomAnimationKeyframe]
+    let segments: [StrokeKeyframes.Segment]?
     let completion: ((Bool) -> Void)?
 
     var slot: Slot { Slot(layer: ObjectIdentifier(layer), property: property) }
@@ -26,6 +27,7 @@ private struct Change {
                 guard m.isFinite, k.isFinite, d.isFinite, t.isFinite, m > 0, k > 0, d >= 0, t >= 0 else { return false }
             }
         }
+        if let segments, segments.count != keyframes.count + 1 { return false }
         var last = 0.0
         for frame in keyframes {
             guard frame.time > last, frame.time < 1, frame.value.isFinite else { return false }
@@ -49,17 +51,23 @@ private struct Track {
     }
 
     private func interpolate(_ fraction: Double) -> Double {
-        if change.keyframes.isEmpty { return from * (1 - fraction) + to * fraction }
-        var a = LoomAnimationKeyframe(time: 0, value: from)
-        var b = LoomAnimationKeyframe(time: 1, value: to)
-        for frame in change.keyframes {
-            if fraction <= frame.time {
-                b = frame
-                break
+        if change.keyframes.isEmpty, change.segments == nil { return from * (1 - fraction) + to * fraction }
+        let frames = change.keyframes
+        var low = 0
+        var high = frames.count
+        while high - low > 8 {
+            let mid = low + (high - low) / 2
+            if fraction <= frames[mid].time {
+                high = mid
+            } else {
+                low = mid + 1
             }
-            a = frame
         }
-        let t = (fraction - a.time) / (b.time - a.time)
+        while low < high, frames[low].time < fraction { low += 1 }
+        let a = low == 0 ? LoomAnimationKeyframe(time: 0, value: from) : frames[low - 1]
+        let b = low == frames.count ? LoomAnimationKeyframe(time: 1, value: to) : frames[low]
+        let segment = change.segments?[low] ?? .linear
+        let t = segment.progress(at: fraction, start: a.time, end: b.time)
         return a.value * (1 - t) + b.value * t
     }
 }
@@ -71,9 +79,10 @@ public final class LoomAnimationTimeline {
 
         public mutating func set(_ layer: LoomAnimationLayer, _ property: LoomAnimationProperty, to value: Double,
                                  timing: LoomAnimationTiming? = nil, keyframes: [LoomAnimationKeyframe] = [],
+                                 segments: [StrokeKeyframes.Segment]? = nil,
                                  completion: ((Bool) -> Void)? = nil) {
             let change = Change(layer: layer, property: property, destination: value, timing: timing,
-                                keyframes: keyframes, completion: completion)
+                                keyframes: keyframes, segments: segments, completion: completion)
             last[change.slot] = changes.count
             changes.append(change)
         }
@@ -82,8 +91,14 @@ public final class LoomAnimationTimeline {
     private let render: ([LoomAnimationUpdate]) -> Void
     private var time = 0.0
     private var active: [Track] = []
-    private var rendering = false
-    private var pending: [(Transaction, Double)] = []
+
+    private enum Delivery {
+        case transaction(Transaction, Double)
+        case cancellation([(Bool) -> Void])
+    }
+
+    private var delivering = false
+    private var pending: [Delivery] = []
 
     public init(render: @escaping ([LoomAnimationUpdate]) -> Void = { _ in }) {
         self.render = render
@@ -104,42 +119,50 @@ public final class LoomAnimationTimeline {
             if let callback = track.change.completion { cancelled.append(callback) }
             return true
         }
-        for callback in cancelled { callback(false) }
+        if !cancelled.isEmpty { submit(.cancellation(cancelled)) }
     }
 
     public func commit(at time: Double, _ changes: (inout Transaction) -> Void) {
         var transaction = Transaction()
         changes(&transaction)
-        apply(transaction, at: time)
+        submit(.transaction(transaction, time))
     }
 
     public func advance(to time: Double) {
-        apply(Transaction(), at: time)
+        submit(.transaction(Transaction(), time))
     }
 
-    private func apply(_ transaction: Transaction, at timestamp: Double) {
-        if rendering {
-            pending.append((transaction, timestamp))
-            return
+    private func submit(_ delivery: Delivery) {
+        if delivering {
+            pending.append(delivery)
+        } else {
+            performDelivery { deliver(delivery) }
         }
-        applyNow(transaction, at: timestamp)
     }
 
-    func performRender(_ body: () -> Void) {
-        if rendering {
+    private func deliver(_ delivery: Delivery) {
+        switch delivery {
+        case let .transaction(transaction, timestamp):
+            applyNow(transaction, at: timestamp)
+        case let .cancellation(callbacks):
+            for callback in callbacks { callback(false) }
+        }
+    }
+
+    func performDelivery(_ body: () -> Void) {
+        if delivering {
             body()
             return
         }
-        rendering = true
+        delivering = true
         body()
-        var index = 0
-        while index < pending.count {
-            let (batch, timestamp) = pending[index]
-            index += 1
-            applyNow(batch, at: timestamp)
+        var batch: [Delivery] = []
+        while !pending.isEmpty {
+            swap(&batch, &pending)
+            batch.reverse()
+            while let next = batch.popLast() { deliver(next) }
         }
-        if index > 0 { pending.removeAll() }
-        rendering = false
+        delivering = false
     }
 
     private func applyNow(_ transaction: Transaction, at timestamp: Double) {
@@ -196,7 +219,7 @@ public final class LoomAnimationTimeline {
             }
         }
 
-        if !updates.isEmpty { performRender { render(updates) } }
+        if !updates.isEmpty { render(updates) }
         for (callback, success) in callbacks { callback(success) }
     }
 }

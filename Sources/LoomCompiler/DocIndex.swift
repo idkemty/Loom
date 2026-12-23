@@ -149,26 +149,28 @@ public enum LoomDocText {
             }
             terms.append(QueryTerm(text: text, weight: weight, phrase: phrase))
         }
+        var synonyms: [String] = []
         for token in query.split(whereSeparator: { !($0.isLetter || $0.isNumber) }) {
             let lowered = token.lowercased()
             guard lowered.count >= 2, lowered.first?.isNumber != true else { continue }
-            for word in words(String(token)) {
-                if stopWords.contains(word) || stopWords.contains(lowered) {
-                    add(word, 0.2, false)
+            for word in tokens(String(token)) {
+                if stopWords.contains(word.stem) || stopWords.contains(lowered) {
+                    add(word.stem, 0.2, false)
                 } else {
-                    add(word, 1, true)
+                    add(word.stem, 1, true)
+                    synonyms += related[word.raw] ?? related[word.stem] ?? []
                 }
             }
         }
-        for term in terms where term.phrase {
-            for word in related[term.text] ?? [] { add(stem(word), 0.6, false) }
-        }
+        for word in synonyms { add(stem(word), 0.6, false) }
         return terms
     }
 
     public static func symbols(_ query: String) -> [String] {
         query.split(whereSeparator: { $0 == " " || $0 == "," || $0 == "\n" }).compactMap { piece in
-            var name = piece.trimmingCharacters(in: CharacterSet(charactersIn: "`'\"()[]{}:;?!"))
+            let marks = CharacterSet(charactersIn: "`'\"()[]{}:;?!")
+            var name = piece.trimmingCharacters(in: marks)
+            while name.hasSuffix(".") { name = String(name.dropLast()).trimmingCharacters(in: marks) }
             if name.hasPrefix(".") { name.removeFirst() }
             if let paren = name.firstIndex(of: "(") { name = String(name[..<paren]) }
             return name.count >= 2 ? name.lowercased() : nil
@@ -208,7 +210,7 @@ public enum LoomDocText {
         var best = ""
         var bestScore = -1
         var fence = false
-        for line in text.components(separatedBy: "\n") {
+        for line in markdownLines(text) {
             if line.hasPrefix("```") { fence.toggle(); continue }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), !trimmed.hasPrefix("|---") else { continue }

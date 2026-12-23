@@ -120,6 +120,56 @@ fn decode_fixtures() {
 }
 
 #[test]
+fn sticker_loops_keep_the_authored_frame_rate() {
+    use flate2::{
+        Compression,
+        read::{GzDecoder, GzEncoder},
+    };
+    use std::io::Read;
+
+    let mut json = String::new();
+    GzDecoder::new(include_bytes!("../fixtures/plane.tgs").as_slice())
+        .read_to_string(&mut json)
+        .unwrap();
+    let shortened = json.replacen("\"op\":74", "\"op\":72", 1);
+    let mut data = Vec::new();
+    GzEncoder::new(shortened.as_bytes(), Compression::fast())
+        .read_to_end(&mut data)
+        .unwrap();
+    let id = loom_media_open_bytes(data.as_slice().into());
+    assert_eq!(loom_media_frame_count(id), 52);
+    let duration = 52.0 / 60.0;
+    assert_eq!(loom_media_clock(id, 2.0 * duration, true), 0.0);
+    assert_eq!(loom_media_duration(id), duration);
+    assert_eq!(loom_media_clock(id, -duration, true), 0.0);
+    assert_eq!(loom_media_clock(id, 2.0 * duration, false), duration);
+    let last = frame(id, duration);
+    assert!(last != frame(id, 0.0));
+    assert!(last == frame(id, loom_media_clock(id, 2.0 * duration - 0.000001, true)));
+    for index in [0, 1, 3, 26, 51] {
+        let expected = frame(id, f64::from(index) / 60.0);
+        let elapsed = f64::from(2 * 52 + index) / 60.0;
+        assert!(
+            frame(id, loom_media_clock(id, elapsed, true)) == expected,
+            "frame {index}"
+        );
+    }
+    loom_media_close(id);
+}
+
+#[test]
+fn truncated_gif_keeps_its_complete_frames() {
+    let bytes = include_bytes!("../fixtures/sample.gif");
+    let id = loom_media_open_bytes(bytes[..bytes.len() - 1].into());
+    assert_ne!(id, 0);
+    assert_eq!(loom_media_frame_count(id), 4);
+    assert_eq!(loom_media_duration(id), 1.0);
+    assert_eq!(frame(id, 0.0), frame(id, 0.09));
+    assert_ne!(frame(id, 0.0), frame(id, 0.1));
+    loom_media_close(id);
+}
+
+#[test]
 fn gif_clock_and_caller_buffer() {
     let id = loom_media_open_bytes(include_bytes!("../fixtures/sample.gif").as_slice().into());
     assert_ne!(id, 0);
@@ -147,4 +197,120 @@ fn gif_clock_and_caller_buffer() {
     assert_eq!(loom_media_width(id), 0);
     assert_eq!(loom_media_height(id), 0);
     assert_eq!(loom_media_duration(id), 0.0);
+}
+
+fn jpeg_frame(orientation: Option<u8>) -> image::RgbaImage {
+    let jpeg = include_bytes!("../fixtures/sample.jpg");
+    let mut bytes = jpeg[..2].to_vec();
+    if let Some(orientation) = orientation {
+        bytes.extend_from_slice(b"\xff\xe1\x00\x22Exif\0\0MM\0*\0\0\0\x08\0\x01");
+        bytes.extend_from_slice(b"\x01\x12\0\x03\0\0\0\x01");
+        bytes.extend_from_slice(&[0, orientation, 0, 0, 0, 0, 0, 0]);
+    }
+    bytes.extend_from_slice(&jpeg[2..]);
+    let id = loom_media_open_bytes(bytes.as_slice().into());
+    assert_ne!(id, 0);
+    let image =
+        image::RgbaImage::from_raw(loom_media_width(id), loom_media_height(id), frame(id, 0.0))
+            .unwrap();
+    loom_media_close(id);
+    image
+}
+
+#[test]
+fn rotates_jpeg_frame_and_display_size() {
+    let image = jpeg_frame(Some(6));
+    assert_eq!(image.dimensions(), (48, 64));
+    assert!(image == image::imageops::rotate90(&jpeg_frame(None)));
+}
+
+#[test]
+fn mirrors_jpeg_frame_without_swapping_display_size() {
+    let image = jpeg_frame(Some(2));
+    assert_eq!(image.dimensions(), (64, 48));
+    assert!(image == image::imageops::flip_horizontal(&jpeg_frame(None)));
+}
+
+fn opened(name: &str) -> u64 {
+    let bytes = fs::read(format!("fixtures/{name}")).unwrap();
+    let id = loom_media_open_bytes(bytes.as_slice().into());
+    assert_ne!(id, 0, "{name}");
+    id
+}
+
+#[test]
+fn a_still_hands_its_pixels_over_once() {
+    for name in ["sample.png", "sample.jpg", "sample.webp"] {
+        let (kept, taken) = (opened(name), opened(name));
+        let expected = (loom_media_width(kept), loom_media_height(kept), frame(kept, 0.0));
+        assert_eq!(loom_media_take_still(taken), Some(expected), "{name}");
+        assert_eq!(loom_media_take_still(taken), None, "{name}");
+        assert_eq!(loom_media_width(taken), 0, "{name}");
+        loom_media_close(taken);
+        loom_media_close(kept);
+    }
+    assert_eq!(loom_media_take_still(0), None);
+}
+
+#[test]
+fn an_animation_keeps_its_frames() {
+    for name in ["sample.gif", "plane.tgs"] {
+        let id = opened(name);
+        let first = frame(id, 0.0);
+        assert_eq!(loom_media_take_still(id), None, "{name}");
+        assert_eq!(frame(id, 0.0), first, "{name}");
+        assert_ne!(frame(id, 0.4), first, "{name}");
+        loom_media_close(id);
+    }
+}
+
+#[test]
+fn a_still_taken_while_others_read_it_stays_whole() {
+    let reference = opened("sample.png");
+    let expected = frame(reference, 0.0);
+    for round in 0..200 {
+        let id = opened("sample.png");
+        let start = std::sync::Barrier::new(6);
+        let (start, expected) = (&start, &expected);
+        let taken: usize = std::thread::scope(|scope| {
+            let takers: Vec<_> = (0..3)
+                .map(|_| {
+                    scope.spawn(move || {
+                        start.wait();
+                        let taken = loom_media_take_still(id);
+                        taken.is_some_and(|(_, _, pixels)| {
+                            assert!(pixels == *expected);
+                            true
+                        })
+                    })
+                })
+                .collect();
+            for _ in 0..3 {
+                scope.spawn(move || {
+                    let mut buffer = vec![0; expected.len()];
+                    start.wait();
+                    while loom_media_frame_at(id, 0.0, buffer.as_mut_slice().into()) {
+                        assert!(buffer == *expected);
+                    }
+                });
+            }
+            takers.into_iter().map(|t| usize::from(t.join().unwrap())).sum()
+        });
+        assert_eq!(taken, 1, "round {round}");
+    }
+    loom_media_close(reference);
+}
+
+#[test]
+fn a_video_with_wide_pixels_keeps_its_display_shape() {
+    let mut data = include_bytes!("../fixtures/sample.mp4").to_vec();
+    let ratio = data.windows(4).position(|name| name == b"pasp").unwrap() + 4;
+    for (across, down, width) in [(2u32, 1u32, 128), (1280, 1281, 64)] {
+        data[ratio..ratio + 4].copy_from_slice(&across.to_be_bytes());
+        data[ratio + 4..ratio + 8].copy_from_slice(&down.to_be_bytes());
+        let id = loom_media_open_bytes(data.as_slice().into());
+        assert_eq!((loom_media_width(id), loom_media_height(id)), (width, 48));
+        frame(id, 0.0);
+        loom_media_close(id);
+    }
 }

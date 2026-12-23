@@ -71,6 +71,8 @@ A `Text` box is `lines × (lineHeight + spacing)` tall, the interline spacing ad
 
     Text("Read the **terms** and [privacy policy](https://example.com/privacy)").markdown().onLink { emit("open", url) }
 
+A link label can contain balanced brackets: `[Read [part 2]](guide)` displays `Read [part 2]` as one link. Inside a label, `\[` and `\]` give literal brackets without changing the nesting depth. Links do not nest: in `[see [part 2](guide)]` only `part 2` is clickable.
+
 - `markdown("medium")` sets the weight of bold runs; `markdown(["weight": "medium", "color": "text"])` also their colour; `markdown("links")` reads only links.
 - `markdown(["links": true, "linkColor": .accent])` reads only links and draws them in another colour (a theme token or hex) instead of the `link` token, in every theme; `linkColor` also works with `weight` and on `Text(spans:)`.
 - `markdown(.rich)` adds `` `code` ``, `~~strike~~`, `*italic*` and `||spoiler||`; `\` escapes a marker.
@@ -102,7 +104,7 @@ Text(spans: textRuns("When: D • Details", [
 ```
 
 - A zero-length replacement mark inserts text between its neighbours. An empty replacement deletes its range. A style that intersects replaced text covers the whole replacement. Links and selections use the displayed text.
-- Edits apply in source order, breaking ties in list order. An edit starting inside an earlier edit is skipped. A boundary inside a surrogate pair moves to its start.
+- Edits apply in source order, breaking ties in list order. An insertion comes before a replacement that starts at the same offset. An edit starting inside an earlier edit is skipped. A boundary inside a surrogate pair moves to its start.
 - If the text needs more than 512 runs, the last run keeps all remaining text. Only marks covering that entire run apply to it, so a short link cannot extend into unrelated text. A spoiler covering any part of the combined run hides it all.
 - Swift hosts can pass the same marks to `LoomTextEdits(text, marks: [(range: NSRange, replacement: String?)])`. Pass nil for a style. The result has `text` and one optional output range per input mark in `ranges`. Skip nil entries for invalid, conflicting or empty results. The initializer returns nil if the text or mark count exceeds the VM limits.
 
@@ -154,7 +156,7 @@ Use `text.containerSize(title, 13, maxWidth)` for the native text container's us
 
 `import text`, then `text.measure(string, font, maxWidth, lineLimit)` returns `[width, height, lineCount]` of the string shaped by CoreText exactly as hosts shape an attributed string (`TextSystem.shapeAttributedText`).
 
-Lines wrap at `maxWidth` (default unlimited) and the last of `lineLimit` lines ends in an ellipsis; `width` is the widest line rounded up and `height` is `lines × (floor(ascent + descent) + floor(12 %))`.
+Lines wrap at `maxWidth` (default unlimited) and the last of `lineLimit` lines ends in an ellipsis; a line break in the last of them takes no width and adds no ellipsis, so the width leaves room for the whole text, while a `Text` ends that line at the break with an ellipsis; `width` is the widest line rounded up and `height` is `lines × (floor(ascent + descent) + floor(12 %))`.
 
     let size = text.measure(name, ["size": 26, "weight": "medium"], 300)
     Text(name).frame(width: size[0], height: size[1])
@@ -170,11 +172,13 @@ quotes and spoilers take the size the rendered box has and the line height comes
 
 ### text.glyphCount
 
-`text.glyphCount(string)` is the number of glyphs CoreText draws for the string as a plain attributed string (default font, system fallback), as `CTLineGetGlyphCount`. An emoji sequence the emoji font joins into one picture is `1`: `text.glyphCount(emojiWithSkinTone(e, "🏻")) == 1` tells whether `e` takes a skin tone. It is `nil` past 4096 UTF-16 units.
+`text.glyphCount(string)` is the number of glyphs CoreText draws for the plain string (default font, system fallback), as `CTLineGetGlyphCount`. An emoji sequence the emoji font joins into one picture is `1`: `text.glyphCount(emojiWithSkinTone(e, "🏻")) == 1` tells whether `e` takes a skin tone. It is `nil` past 4096 UTF-16 units. On Linux and Windows it is counted from the characters.
 
 ### text.rightToLeft
 
-`text.rightToLeft(string)` is whether CoreText lays the string out right to left (its first glyph run, default font, natural direction), so a document mirrors an inset or an alignment for a localized label itself: `.margin(leading: x + (text.rightToLeft(l10n("PeerInfo.ShowMoreText")) ? 0 : 10))`. False for empty text and past 4096 UTF-16 units.
+`text.rightToLeft(string)` is whether CoreText lays the string out right to left (its first glyph run, default font, natural direction), so a document mirrors an inset or an alignment for a localized label itself: `.margin(leading: x + (text.rightToLeft(l10n("PeerInfo.ShowMoreText")) ? 0 : 10))`.
+
+It is false for empty text and past 4096 UTF-16 units. On Linux and Windows the first letter decides, so digits and punctuation before it are skipped.
 
 ### text.size
 
@@ -282,9 +286,11 @@ Use it to place a glyph by what it draws, not by its advance: `offset(x: -text.i
 
 ## Text field properties
 
-### text, secure, placeholderLines
+### text, secure, placeholderLines, contentType
 
 `text("…")` is the text of a `Text`; `image("name")` the name of an `Image`; `placeholder("…")` belongs to a `TextField`. `secure()` makes a `TextField` a password field; `limit(n)` is its hard character limit (0: none). `placeholderLines(n)` lets an empty field's placeholder wrap onto up to n lines (0: as many as it needs) and keeps that height with text.
+
+`contentType("username" | "password" | "oneTimeCode")` names what the field holds so the system can offer autofill; any other name offers nothing.
 
 ### value, minValue, maxValue
 

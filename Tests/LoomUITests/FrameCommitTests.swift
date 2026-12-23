@@ -184,6 +184,94 @@ final class FrameCommitTests: XCTestCase {
         XCTAssertEqual(order, ["first", "second", "third"])
     }
 
+    private func visibleClock() -> LoomFrameClock {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let view = NSView()
+        window.contentView = view
+        addTeardownBlock { window.contentView = nil }
+        let clock = LoomFrameClock(view: view)
+        clock.drive(period: 1.0 / 60, from: 1)
+        return clock
+    }
+
+    func testAReleasedClockTakesItsRequestedFrameWithIt() {
+        var ran = false
+        autoreleasepool {
+            let clock = visibleClock()
+            XCTAssertTrue(LoomFrameCommit.deferWork { ran = true })
+            XCTAssertTrue(LoomFrameCommit.defers)
+            XCTAssertEqual(clock.subscriberCount, 1)
+        }
+        XCTAssertFalse(LoomFrameCommit.defers)
+        waitForDrain()
+        XCTAssertTrue(ran)
+    }
+
+    func testAClockWithoutAWindowIsNotAskedForAFrame() {
+        let clock = LoomFrameClock(view: NSView())
+        clock.drive(period: 1.0 / 60, from: 1)
+        XCTAssertFalse(LoomFrameCommit.deferWork {})
+        XCTAssertEqual(clock.subscriberCount, 0)
+    }
+
+    func testWorkWithoutFramesWaitsForOneFrameOfAVisibleClock() {
+        let clock = visibleClock()
+        let layer = CALayer()
+        var order: [String] = []
+        LoomFrameCommit.deliver { layer.opacity = 0.5 }
+        XCTAssertTrue(LoomFrameCommit.deferWork { order.append("prefetch") })
+        XCTAssertTrue(LoomFrameCommit.inNextFrame { order.append("retired") })
+        XCTAssertEqual(layer.opacity, 1)
+        XCTAssertEqual(order, [])
+        XCTAssertEqual(clock.subscriberCount, 1)
+        clock.advanceManual(to: 1 + 1.0 / 60)
+        XCTAssertEqual(layer.opacity, 0.5)
+        XCTAssertEqual(order, ["retired", "prefetch"])
+        XCTAssertEqual(clock.subscriberCount, 0)
+        XCTAssertFalse(LoomFrameCommit.hasPending)
+        XCTAssertFalse(LoomFrameCommit.defers)
+    }
+
+    func testWorkRunsAtOnceWhenNoClockIsVisible() {
+        let clock = visibleClock()
+        clock.visibilityOverride = false
+        let layer = CALayer()
+        LoomFrameCommit.deliver { layer.opacity = 0.5 }
+        XCTAssertEqual(layer.opacity, 0.5)
+        XCTAssertFalse(LoomFrameCommit.deferWork {})
+        XCTAssertFalse(LoomFrameCommit.inNextFrame {})
+        XCTAssertEqual(clock.subscriberCount, 0)
+    }
+
+    func testWorkRunsWithoutTheFrameWhenTheClockStalls() {
+        let clock = visibleClock()
+        var order: [String] = []
+        XCTAssertTrue(LoomFrameCommit.inNextFrame { order.append("retired") })
+        LoomFrameCommit.deliver { order.append("delivery") }
+        XCTAssertEqual(order, [])
+        let deadline = Date().addingTimeInterval(2)
+        while order.count < 2, Date() < deadline { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01)) }
+        XCTAssertEqual(order, ["retired", "delivery"])
+        XCTAssertEqual(clock.subscriberCount, 0)
+        XCTAssertFalse(LoomFrameCommit.defers)
+    }
+
+    func testWorkAddedWhileARequestedFrameDrainsRunsInTheNextOne() {
+        let clock = visibleClock()
+        var order: [String] = []
+        XCTAssertTrue(LoomFrameCommit.deferWork {
+            order.append("first")
+            XCTAssertTrue(LoomFrameCommit.deferWork { order.append("second") })
+        })
+        clock.advanceManual(to: 1 + 1.0 / 60)
+        XCTAssertEqual(order, ["first"])
+        clock.advanceManual(to: 1 + 2.0 / 60)
+        XCTAssertEqual(order, ["first", "second"])
+        XCTAssertEqual(clock.subscriberCount, 0)
+        XCTAssertFalse(LoomFrameCommit.defers)
+    }
+
     func testSubscribersOfOneClockShareOneCommitPerFrame() throws {
         typealias Counter = @convention(c) () -> UInt32
         let symbol = try XCTUnwrap(dlsym(dlopen(nil, RTLD_NOW), "CAGetTransactionCounter"))
@@ -205,8 +293,81 @@ final class FrameCommitTests: XCTestCase {
         CATransaction.flush()
         let before = counter()
         clock.deliver(CACurrentMediaTime())
+        XCTAssertEqual(counter() &- before, 0, "the ticks join the commit of the run loop")
+        CATransaction.flush()
         XCTAssertEqual(counter() &- before, 1, "a radial tick and a scroll step in the same frame flush once")
         XCTAssertEqual(progress.opacity, 0.5)
         XCTAssertEqual(scroll.opacity, 0.5)
+    }
+
+    private func fade(_ layer: CALayer, duration: CFTimeInterval, repeats: Bool = false) {
+        let animation = CABasicAnimation(keyPath: "opacity")
+        animation.fromValue = 1
+        animation.toValue = 0
+        animation.duration = duration
+        if repeats { animation.repeatCount = .infinity }
+        layer.add(animation, forKey: "fade")
+    }
+
+    func testWorkAfterAnimationsIsLeftToCoreAnimationWithoutFrames() {
+        let layer = CALayer()
+        fade(layer, duration: 0.05)
+        XCTAssertFalse(LoomFrameCommit.afterAnimations(on: layer, keys: ["fade"]) {})
+    }
+
+    func testWorkAfterAnimationsIsLeftToCoreAnimationWhenTheyRepeat() {
+        let layer = CALayer()
+        LoomFrameCommit.beginFrames()
+        defer { LoomFrameCommit.endFrames() }
+        fade(layer, duration: 0.05, repeats: true)
+        XCTAssertFalse(LoomFrameCommit.afterAnimations(on: layer, keys: ["fade"]) {})
+    }
+
+    func testWorkAfterAnimationsRunsInTheFirstFrameAfterTheyEnd() {
+        let layer = CALayer()
+        LoomFrameCommit.beginFrames()
+        defer { LoomFrameCommit.endFrames() }
+        fade(layer, duration: 0.05)
+        var ran = false
+        XCTAssertTrue(LoomFrameCommit.afterAnimations(on: layer, keys: ["fade", "missing"]) { ran = true })
+        LoomFrameCommit.frame(bracket: true) {}
+        XCTAssertFalse(ran, "the work ran before the animation ended")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        XCTAssertFalse(ran, "the work ran outside a frame")
+        var ranBeforeStep = false
+        LoomFrameCommit.frame(bracket: true) { ranBeforeStep = ran }
+        XCTAssertTrue(ranBeforeStep)
+    }
+
+    func testWorkAfterAnimationsStillRunsWhenFramesStop() {
+        let layer = CALayer()
+        LoomFrameCommit.beginFrames()
+        fade(layer, duration: 0.05)
+        var ran = false
+        XCTAssertTrue(LoomFrameCommit.afterAnimations(on: layer, keys: ["fade"]) { ran = true })
+        LoomFrameCommit.endFrames()
+        let deadline = Date().addingTimeInterval(2)
+        while !ran && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertTrue(ran)
+    }
+
+    func testFrameClockRunsWorkAfterAnimationsInItsFrame() {
+        let clock = LoomFrameClock(view: NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10)))
+        let layer = CALayer()
+        var ran = false
+        let cancel = clock.add(maxFps: 0, fast: true) { _ in }
+        defer { cancel() }
+        LoomFrameCommit.beginFrames()
+        defer { LoomFrameCommit.endFrames() }
+        fade(layer, duration: 0.05)
+        XCTAssertTrue(LoomFrameCommit.afterAnimations(on: layer, keys: ["fade"]) { ran = true })
+        clock.deliver(CACurrentMediaTime())
+        XCTAssertFalse(ran)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        XCTAssertFalse(ran, "the work ran outside a frame")
+        clock.deliver(CACurrentMediaTime())
+        XCTAssertTrue(ran)
     }
 }

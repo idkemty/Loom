@@ -12,6 +12,15 @@ final class CompilerDiagnosticsTests: XCTestCase {
         }
     }
 
+    func testDuplicateAssetAndShaderDeclarationsAreReportedAtTheDeclaration() {
+        for declaration in ["voxels a(1)", "pixels a(1)", "shader a \"\"\"\nx\n\"\"\""] {
+            let second = declaration.components(separatedBy: "\n").count + 1
+            let error = compileError(declaration + "\n" + declaration + "\nText(\"x\")")
+            XCTAssertEqual(error?.line, second, "\(declaration): \(error?.message ?? "")")
+            XCTAssertEqual(error?.column, 8, declaration)
+        }
+    }
+
     func testSyntaxErrorInActionFuncBodyIsReportedWhereItIs() {
         let error = compileError("""
         state n = 0
@@ -78,6 +87,30 @@ final class CompilerDiagnosticsTests: XCTestCase {
         XCTAssertEqual(runtime.value(of: "count"), .int(8))
     }
 
+    func testDuplicateCasesAndFieldsAreReportedWhereTheNameIs() {
+        let repeatedCase = compileError("enum Tab {\n    all,\n    all\n}\nText(\"\")")
+        XCTAssertEqual(repeatedCase?.message, "duplicate case all")
+        XCTAssertEqual(repeatedCase?.line, 3)
+        XCTAssertEqual(repeatedCase?.column, 5)
+        let repeatedField = compileError("type Row {\n    id: int,\n    id: int\n}\nText(\"\")")
+        XCTAssertEqual(repeatedField?.message, "duplicate field id")
+        XCTAssertEqual(repeatedField?.line, 3)
+        XCTAssertEqual(repeatedField?.column, 5)
+    }
+
+    func testEventNamesAndTitlesWithInterpolationsAreErrors() throws {
+        for word in ["emit", "send"] {
+            let error = compileError("state id = 1\nButton(\"Open\") { \(word)(\"open-\\(id)\", id) }")
+            XCTAssertEqual(error?.line, 2, word)
+            XCTAssertEqual(error?.column, 23, word)
+            XCTAssertTrue(error?.message.contains("needs an event name as a string literal") == true, "\(String(describing: error))")
+        }
+        let title = compileError("state unread = 3\ntitle \"Chats \\(unread)\"\nText(\"\")")
+        XCTAssertEqual(title?.line, 2)
+        XCTAssertEqual(title?.message, "title is plain text and cannot hold \\(…)")
+        XCTAssertNil(compileError("title \"Chats\"\nButton(\"Open\") { emit(\"open\", \"id-\\(1)\") }"))
+    }
+
     func testTypedRecordPresenceKeepsDeterministicDiagnostics() throws {
         let declaration = "type Reading { zeta: int, b: int?, alpha: int, kept: int }\n"
         func source(_ fields: String) -> String {
@@ -92,6 +125,31 @@ final class CompilerDiagnosticsTests: XCTestCase {
         XCTAssertEqual(compileError(source(#""kept": 1, "typo": 4"#))?.message, "unknown field typo on Reading")
         XCTAssertEqual(compileError(source(#""kept": 1, "kept": 4"#))?.message, "duplicate field kept on Reading")
         XCTAssertEqual(compileError(source(#""kept": "four""#))?.message, "expected int, got string")
+    }
+
+    func testTypedRecordSpreadChecksMissingRequiredFieldsForLiteralSegments() throws {
+        let missing = try XCTUnwrap(compileError("""
+        type User { name: string, age: int }
+        state u: User = [...["name": "Ada"], "name": "Grace"]
+        Text("\\(u.age)")
+        """))
+        XCTAssertEqual(missing.message, "missing field age on User")
+        XCTAssertNoThrow(try LoomCompiler.compile("""
+        type User { name: string, age: int }
+        state u: User = [...["name": "Ada"], "age": 36]
+        Text("\\(u.age)")
+        """))
+    }
+
+    func testTypedDictionarySpreadChecksEntriesAndAcceptsALeadingLiteral() {
+        func source(_ value: String) -> String {
+            "state scores: [string: int] = [\"ann\": 1]\non add() { scores = \(value) }\nText(\"\")"
+        }
+        XCTAssertNil(compileError(source(#"["bob": 2, ...scores]"#)))
+        XCTAssertNil(compileError(source(#"[...scores, "bob": 2]"#)))
+        XCTAssertEqual(compileError(source(#"[...scores, "bob": "two"]"#))?.message, "expected int, got string")
+        let record = "type Pair { ann: int, bob: int }\nstate pair: Pair = [\"ann\": 1, \"bob\": 2]\n"
+        XCTAssertNil(compileError(record + source(#"[...pair, "cat": 3]"#)))
     }
 
     func testForwardingChainsResolvePureFunctionsWithoutPromotingActions() throws {
@@ -349,6 +407,34 @@ final class CompilerDiagnosticsTests: XCTestCase {
         XCTAssertTrue(found.allSatisfy(\.strict))
     }
 
+    func testErrorsNameImportedTypesAsTheyAreDeclared() {
+        let module = """
+        type Item { label: string }
+        enum Tab { all, open(int) }
+        func show(item: Item) -> string = item.label
+        func draft() -> Item = ["label": "a"]
+        component Row(item: Item) { Text(item.label) }
+        component Broken(item: Item) { Text(item.title) }
+        """
+        for (view, message) in [
+            ("Text(show([\"title\": \"a\"]))", "unknown field title on Item"),
+            ("Text(show(1))", "expected Item, got int"),
+            ("VStack { Row(item: [:]) }", "missing field label on Item"),
+            ("VStack { Broken(item: [\"label\": \"a\"]) }", "unknown field title on Item"),
+            ("Text(Tab.closed)", "unknown case closed on Tab"),
+            ("Text(Tab.open)", "Tab.open requires a payload"),
+            ("Text(Tab.from(1, 2))", "Tab.from takes one string argument"),
+            ("Text(other.show(draft()))", "expected Item, got a different Item"),
+        ] {
+            let imports = "import \"./kit.loom\"\nimport other from \"./other.loom\"\n"
+            XCTAssertThrowsError(try LoomCompiler.compile(imports + view, modules: { path, _ in
+                LoomModuleSource(id: path, text: module)
+            }), view) { error in
+                XCTAssertEqual((error as? CompileError)?.message, message)
+            }
+        }
+    }
+
     func testThemeWarningsKeepDistinctModuleSites() throws {
         let source = #"""
         import left from "./left.loom"
@@ -397,6 +483,43 @@ final class CompilerDiagnosticsTests: XCTestCase {
         XCTAssertEqual(error?.column, 15)
     }
 
+    func testAMethodCallErrorPointsAtTheMethodName() {
+        let error = compileError("state items = [1, 2]\nVStack {\n    let rest = items.removeAt()\n    Text(\"x\")\n}")
+        XCTAssertEqual(error?.message, "removeAt takes a list and an index")
+        XCTAssertEqual(error?.line, 3)
+        XCTAssertEqual(error?.column, 22)
+    }
+
+    func testBuiltinsRejectAWrongNumberOfArguments() {
+        let cases = [
+            ("round(1.234, 2)", "round takes one argument"),
+            ("sha256()", "sha256 takes one argument"),
+            ("formatCurrency(5, \"USD\", \"ru\")", "formatCurrency takes an amount and a currency code"),
+            ("split(\"a,b\")", "split takes two arguments"),
+            ("clamp(5, 10)", "clamp takes three arguments"),
+            ("formatNumber(1.5, 2, \"ru\")", "formatNumber takes one or two arguments"),
+            ("substring(\"abc\")", "substring takes two or three arguments"),
+            ("hsl(120, 100)", "hsl takes a hue, a saturation, a lightness and an optional alpha"),
+            ("len([1], 2)", "len takes one argument"),
+        ]
+        for (call, message) in cases {
+            XCTAssertEqual(compileError("state out = nil\non run { out = \(call) }\nText(\"\")")?.message, message, call)
+        }
+        let method = compileError("state price = 1.234\nVStack {\n    Text(str(price.round(2)))\n}")
+        XCTAssertEqual(method?.message, "round takes one argument")
+        XCTAssertEqual(method?.line, 3)
+    }
+
+    func testBuiltinsKeepOptionalArgumentsAndDocumentFunctionsWithTheSameName() {
+        for call in ["join([1, 2])", "join([1, 2], \"-\")", "sort([2, 1])", "sort([[\"n\": 1]], \"n\")", "sum([1, 2])", "sum([[\"n\": 1]], \"n\")",
+                     "range(3)", "range(1, 3)", "random(1)", "random(1, 5)", "fixed(1.5)", "fixed(1.5, 2)", "formatNumber(1.5)", "formatDuration(5, \"full\")",
+                     "slice([1, 2], 1)", "slice([1, 2], 0, 1)", "substring(\"abc\", 1)", "padStart(\"7\", 2)", "padEnd(\"7\", 2, \"0\")",
+                     "hsl(1, 2, 3)", "hsla(1, 2, 3, 0.5)", "count([1, 2], x => x > 1)", "first([1, 2], x => x > 1)", "min(1, 2, 3)", "max([1, 2])"] {
+            XCTAssertNil(compileError("state out = nil\non run { out = \(call) }\nText(\"\")"), call)
+        }
+        XCTAssertNil(compileError("state x = 5\nfunc clamp(v) = min(10, max(0, v))\nText(str(clamp(x)))"))
+    }
+
     func testCastsTopLevelLetsAndTwoBlockButtonsGetHints() {
         XCTAssertEqual(compileError("state s = 1\nProgress(Double(s) / 3.0)")?.message.hasPrefix("unknown function Double. Numbers need no casts: / is real division"), true)
         XCTAssertEqual(compileError("Text(String(3))")?.message, "unknown function String. Use str(x) or \"\\(x)\"")
@@ -407,6 +530,58 @@ final class CompilerDiagnosticsTests: XCTestCase {
         XCTAssertEqual(button?.message, "Button takes (\"title\") { actions } or { label views }.onTap { actions }, not two blocks")
         XCTAssertEqual(button?.line, 3)
         XCTAssertEqual(compileError("VStack { Text(\"a\") } { Text(\"b\") }")?.message, "VStack takes one { … } block")
+    }
+
+    func testAQuotedStringWithAnUnknownEscapeIsAWarning() throws {
+        var found: [CompileError] = []
+        let source = """
+        Text("a\\rb")
+        Text("tab\\t line\\n")
+        Text("quote \\" slash \\\\ dot \\.")
+        Text("interpolated \\(1 + 1)")
+        Text("nested \\(replace("a", "\\r", "b"))")
+        """
+        let plain = try LoomCompiler.compile(source).encoded()
+        let linted = try LoomCompiler.compile(source, warnings: { found.append($0) }).encoded()
+        XCTAssertEqual(plain, linted)
+        XCTAssertEqual(found.map(\.line), [1, 5])
+        XCTAssertEqual(found.first?.message, "\\r is not a string escape: the backslash is dropped and the text keeps \"r\". For a regular expression write \\\\r; for a character by its code use fromCodepoints([114])")
+        XCTAssertEqual(found.last?.message, found.first?.message)
+        XCTAssertEqual(found.last?.column, 30)
+        XCTAssertFalse(found.contains(where: \.strict))
+    }
+
+    func testAnUnknownEscapeInAModuleIsAWarning() {
+        var found: [CompileError] = []
+        let source = """
+        let digits = "\\d+"
+        func isPrice(text) = regexMatches(text, "^\\(digits) \\u{20AC}$")
+        """
+        XCTAssertThrowsError(try LoomCompiler.compile(source, warnings: { found.append($0) })) { error in
+            XCTAssertEqual((error as? CompileError)?.message, "no views")
+        }
+        XCTAssertEqual(found.map(\.line), [1, 2])
+        XCTAssertEqual(found.map { $0.message.prefix(2) }, ["\\d", "\\u"])
+    }
+
+    func testAnUnknownEscapeInAFunctionBodyIsReportedOnce() throws {
+        var found: [CompileError] = []
+        let source = """
+        state status = ""
+        func save(text) {
+            let order = "Order \\(regexExtract(text, "\\d+"))"
+            status = order
+        }
+        func update(text) {
+            if status != "Order \\(regexExtract(text, "\\w+"))" { save(text) }
+        }
+        func suffix(text) { trim("\\(regexExtract(text, "\\s.+"))") }
+        func unit(text) { return "\\(regexExtract(text, "\\D+"))" }
+        Button(suffix(unit(status))) { update("No. 42") }
+        """
+        _ = try LoomCompiler.compile(source, warnings: { found.append($0) })
+        XCTAssertEqual(found.map(\.line), [3, 7, 9, 10])
+        XCTAssertEqual(found.map { $0.message.prefix(2) }, ["\\d", "\\w", "\\s", "\\D"])
     }
 
     func testATextTransitionOutsideATextIsAWarning() throws {
@@ -450,6 +625,35 @@ final class CompilerDiagnosticsTests: XCTestCase {
         XCTAssertEqual(found.first?.message, "Button(\"title\") draws its title in .accent on a .accent fill, so the title is invisible. A title-form Button is filled with .accent by default; a plain text button is .background(.clear).color(.accent).")
         XCTAssertEqual(found.last?.message, "Button(\"title\") draws its title in .red on a .red fill, so the title is invisible.")
         XCTAssertFalse(found.contains(where: \.strict))
+    }
+
+    func testTitledButtonInkUsesTheLastForegroundAndBackgroundAliases() throws {
+        let source = """
+        VStack {
+            Button("Hidden title") {}.foreground(.accent)
+            Button("Hidden fill") {}.fill(.accentText)
+            Button("Visible title") {}.color(.accent).foreground(.accentText)
+            Button("Visible fill") {}.foreground(.accent).background(.accent).fill(.clear)
+            Button("Hidden again") {}.foreground(.accentText).color(.accent)
+        }
+        """
+        var found: [CompileError] = []
+        let document = try LoomCompiler.compile(source, warnings: { found.append($0) })
+        XCTAssertEqual(found.map(\.line), [2, 3, 6])
+        XCTAssertEqual(document.encoded(), try LoomCompiler.compile(source).encoded())
+    }
+
+    func testATintedOrThemedButtonFillIsNoInvisibleTitleWarning() throws {
+        let source = """
+        VStack {
+            Button("Tinted") {}.color(.accent).background(.accent, opacity: 0.12)
+            Button("Themed") {}.color(.white).background(light: .white, dark: .accent)
+            Button("Hidden") {}.color(.accent)
+        }
+        """
+        var found: [CompileError] = []
+        _ = try LoomCompiler.compile(source, warnings: { found.append($0) })
+        XCTAssertEqual(found.map(\.line), [4])
     }
 
     func testModifierWarningOrderAndOutputWithAndWithoutSourceMaps() throws {
@@ -536,5 +740,109 @@ final class CompilerDiagnosticsTests: XCTestCase {
         ] {
             XCTAssertNoThrow(try LoomCompiler.compile(source), source)
         }
+    }
+
+    func testNullParametersAndLocalsSatisfyOptionalTypes() throws {
+        let caption = "func caption(note: string?) -> string = note ?? \"none\"\n"
+        for source in [
+            "component Row(note = null) { Text(caption(note)) }\nVStack { Row() }",
+            "component Row(note = null) {\n    let n: string? = note\n    Text(caption(n))\n}\nVStack { Row() }",
+            "VStack {\n    let n = null\n    Text(caption(n))\n}",
+        ] {
+            let document = try LoomCompiler.compile(caption + source)
+            XCTAssertEqual(LoomRuntime(document: document).root.children.map(\.style.text), ["none"], source)
+        }
+    }
+
+    func testAVarThatStartsAsNilCanHoldATypedValueLater() throws {
+        for loop in ["if found { name = \"Ada\" }", "for item in [\"Bo\", \"Ada\"] { name = item }"] {
+            let runtime = LoomRuntime(document: try LoomCompiler.compile("""
+            state title: string = ""
+            state found = true
+            on go() {
+                var name = nil
+                \(loop)
+                title = name
+            }
+            Text(title)
+            """))
+            XCTAssertTrue(runtime.handle("go"))
+            XCTAssertEqual(runtime.value(of: "title"), .string("Ada"), loop)
+        }
+        XCTAssertEqual(compileError("state title: string = \"\"\nButton(\"Go\") {\n    let name = nil\n    title = name\n}")?.message, "expected string, got nil")
+    }
+
+    func testNullDefaultIsRejectedForNonOptionalType() {
+        let error = compileError("""
+        func caption(note: string) -> string = note
+        component Row(note = null) { Text(caption(note)) }
+        VStack { Row() }
+        """)
+        XCTAssertEqual(error?.message, "expected string, got nil")
+    }
+
+    func testUnknownComponentParameterTypeIsReportedAtTheComponent() {
+        let error = compileError("""
+        state n = 0
+        component Row(item: Itme) { Text("x") }
+        VStack { Row(item: "a") }
+        """)
+        XCTAssertEqual(error?.message, "unknown type Itme")
+        XCTAssertEqual(error?.line, 2)
+        XCTAssertEqual(error?.column, 11)
+    }
+
+    func testErrorsInImportedDeclarationsNameTheModuleFile() {
+        func location(_ module: String, _ screen: String) -> String {
+            var found = ""
+            XCTAssertThrowsError(try LoomCompiler.compile("import \"./n.loom\"\n" + screen, modules: { _, _ in
+                LoomModuleSource(id: "/modules/n.loom", text: module)
+            })) { error in
+                let failure = error as? CompileError
+                found = "\(failure?.file ?? "screen"):\(failure?.line ?? 0)"
+            }
+            return found
+        }
+        XCTAssertEqual(location("component Head {\n  Text(missingName)\n}", "VStack { Head() }"), "/modules/n.loom:2")
+        XCTAssertEqual(location("component Head {\n  let n: number = \"a\"\n  Text(n)\n}", "VStack { Head() }"), "/modules/n.loom:2")
+        XCTAssertEqual(location("component Head(n: number = \"a\") {\n  Text(n)\n}", "VStack { Head() }"), "screen:2")
+        XCTAssertEqual(location("func label(x) =\n  x + missingName", "Text(label(1))"), "/modules/n.loom:2")
+        XCTAssertEqual(location("let title =\n  missingName", "Text(title)"), "/modules/n.loom:2")
+        XCTAssertEqual(location("component Head(title) { Text(title) }", "Head(title: missingName)"), "screen:2")
+        XCTAssertEqual(location("component Card { VStack { content } }", "Card {\n  Text(missingName)\n}"), "screen:3")
+        XCTAssertEqual(location("func label(x) =\n  max(missingName, x)", "func local(x) = label(x)\nText(str(local(1)))"), "/modules/n.loom:2")
+        XCTAssertEqual(location("let title =\n  missingName", "func local(x) = [x, title]\nText(str(local(1)))"), "/modules/n.loom:2")
+        XCTAssertEqual(location("func call(f: fn, x: number) =\n  f(x) + missingName", "Text(str(call(y => y, 1)))"), "/modules/n.loom:2")
+        XCTAssertEqual(location("component Head(item) { Text(item.name) }", "Head(item: [\"name\": missingName])"), "screen:2")
+        XCTAssertEqual(location("component Head(items) { Text(items[0]) }", "Head(items: [missingName])"), "screen:2")
+        XCTAssertEqual(location("\ncomponent Head(item: Itme) { Text(\"x\") }", "VStack { Head(item: 1) }"), "/modules/n.loom:2")
+        XCTAssertEqual(location("\nfunc label(x: Itme) = x", "Text(label(1))"), "/modules/n.loom:2")
+        XCTAssertEqual(location("\ntype Row { item: Itme }", "Text(\"x\")"), "/modules/n.loom:2")
+        XCTAssertEqual(location("\nenum Pick { one(Itme) }", "Text(\"x\")"), "/modules/n.loom:2")
+    }
+
+    func testLongChainsOfPureReturnsAreRefused() {
+        let chain = (0..<20_000).map { "  if x == \($0) { return \($0) }\n" }.joined()
+        XCTAssertThrowsError(try LoomCompiler.compile("func f(x) {\n" + chain + "  return 0\n}\nText(str(f(1)))")) { error in
+            XCTAssertEqual((error as? CompileError)?.message, "more than 1024 chained returns in one function")
+        }
+        let short = (0..<200).map { "  if x == \($0) { return \($0) }\n" }.joined()
+        XCTAssertNoThrow(try LoomCompiler.compile("func f(x) {\n" + short + "  return 0\n}\nText(str(f(1)))"))
+    }
+
+    func testNavGridShapesMustBeAListOfShapes() {
+        let error = compileError("Scene3D { NavGrid(size: [10, 10], blocked: [1, 2, 0.5]) }")
+        XCTAssertTrue(error?.message.contains("list of shapes") == true, "\(String(describing: error))")
+        XCTAssertNil(compileError("Scene3D { NavGrid(size: [10, 10], blocked: [[1, 2, 0.5]]) }"))
+    }
+
+    func testNavGridRefusesASingleValueInPlaceOfAList() {
+        for (argument, message) in [("size: 10", "NavGrid(size:)"), ("size: [10, 10], origin: 3", "NavGrid(origin:)"),
+                                    ("size: [10, 10], blocked: 5", "NavGrid(blocked:)"), ("size: [10, 10], open: [\"x\": 1, \"z\": 2, \"r\": 1]", "NavGrid(open:)")] {
+            let error = compileError("Scene3D { NavGrid(\(argument)) }")
+            XCTAssertTrue(error?.message.contains(message) == true, "\(argument): \(String(describing: error))")
+        }
+        XCTAssertNil(compileError("Scene3D { NavGrid(size: [10, 10], origin: nil, blocked: nil) }"))
+        XCTAssertNil(compileError("state walls = [[1, 2, 0.5]]\nScene3D { NavGrid(size: [10, 10], blocked: walls) }"))
     }
 }

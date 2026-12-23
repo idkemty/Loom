@@ -1,5 +1,6 @@
-import AppKit
+import Foundation
 import LoomCore
+import LoomCoreAnimation
 import LoomGeometry
 
 final class LoomActionlessDelegate: NSObject, CALayerDelegate {
@@ -16,16 +17,150 @@ func loomFloorPixels(_ value: CGFloat, scale: CGFloat) -> CGFloat {
     return (value * s).rounded(.down) / s
 }
 
-class LoomLayer: CALayer {
+enum LoomGravity: UInt8 {
+    case resize, aspect, fill, center, left, right, top, bottom, topLeft, topRight, bottomLeft, bottomRight
+
+    init(_ gravity: CALayerContentsGravity) {
+        switch gravity.rawValue {
+        case "resize": self = .resize
+        case "resizeAspect": self = .aspect
+        case "resizeAspectFill": self = .fill
+        case "left": self = .left
+        case "right": self = .right
+        case "top": self = .top
+        case "bottom": self = .bottom
+        case "topLeft": self = .topLeft
+        case "topRight": self = .topRight
+        case "bottomLeft": self = .bottomLeft
+        case "bottomRight": self = .bottomRight
+        default: self = .center
+        }
+    }
+}
+
+extension CALayer {
+    @objc var shownContents: AnyObject? { contents as AnyObject? }
+}
+
+class LoomMotionLayer: CALayer {
+    final private(set) var appliedGravity: CALayerContentsGravity?
+    private var knownGravity: LoomGravity?
+    final private(set) var modelHasBackgroundFilters = false
+    final private(set) var modelAnchorPoint = CGPoint(x: 0.5, y: 0.5)
+    final private(set) var modelShadowOpacity: Float = 0
+    final private(set) var modelMasksToBounds = false
+    final private(set) var modelZPosition: CGFloat = 0
+    final private(set) var modelHasSublayerTransform = false
+
+    override func add(_ anim: CAAnimation, forKey key: String?) {
+        super.add(anim, forKey: key)
+        added(anim, forKey: key)
+    }
+
+    func added(_ anim: CAAnimation, forKey key: String?) {}
+
+    override var contentsGravity: CALayerContentsGravity {
+        get { super.contentsGravity }
+        set {
+            super.contentsGravity = newValue
+            appliedGravity = newValue
+            knownGravity = nil
+        }
+    }
+
+    override var anchorPoint: CGPoint {
+        get { super.anchorPoint }
+        set {
+            super.anchorPoint = newValue
+            modelAnchorPoint = newValue
+        }
+    }
+
+    override var shadowOpacity: Float {
+        get { super.shadowOpacity }
+        set {
+            super.shadowOpacity = newValue
+            modelShadowOpacity = newValue
+        }
+    }
+
+    override var masksToBounds: Bool {
+        get { super.masksToBounds }
+        set {
+            super.masksToBounds = newValue
+            modelMasksToBounds = newValue
+        }
+    }
+
+    override var backgroundFilters: [Any]? {
+        get { super.backgroundFilters }
+        set {
+            super.backgroundFilters = newValue
+            modelHasBackgroundFilters = newValue?.isEmpty == false
+        }
+    }
+
+    override var zPosition: CGFloat {
+        get { super.zPosition }
+        set {
+            super.zPosition = newValue
+            modelZPosition = newValue
+        }
+    }
+
+    override var sublayerTransform: CATransform3D {
+        get { super.sublayerTransform }
+        set {
+            super.sublayerTransform = newValue
+            modelHasSublayerTransform = !CATransform3DIsIdentity(newValue)
+        }
+    }
+
+    final var gravity: LoomGravity {
+        if let known = knownGravity { return known }
+        let gravity = appliedGravity.map(LoomGravity.init) ?? .resize
+        knownGravity = gravity
+        return gravity
+    }
+}
+
+extension CALayer: LoomPausableLayer {
+    var hasParentLayer: Bool { superlayer != nil }
+    var holdsAnimations: Bool { speed == 0 }
+    var animationNames: [String] { animationKeys() ?? [] }
+
+    func pausableAnimation(named name: String) -> LoomPausableAnimation? {
+        animation(forKey: name).map {
+            LoomPausableAnimation(repeatCount: $0.repeatCount, repeatDuration: $0.repeatDuration, isRemovedOnCompletion: $0.isRemovedOnCompletion)
+        }
+    }
+
+    func removeAnimation(named name: String) { removeAnimation(forKey: name) }
+
+    func forEachPausableChild(_ body: (LoomPausableLayer) -> Void) {
+        sublayers?.forEach(body)
+        if let mask { body(mask) }
+    }
+}
+
+extension LoomLayer: LoomPauseMarkedLayer {}
+
+class LoomLayer: LoomMotionLayer {
     private final var ownerLink: ElementLink?
     final var owner: Element? {
         get { ownerLink?.element }
         set { ownerLink = newValue?.link }
     }
+    #if (DEBUG || LOOM_BENCH) && os(macOS)
+    var gpuiDrawing: GPUIDrawing? { nil }
+    #endif
     final var themeSlot: Int32 = -1
     final var themeBits: ThemeBits = []
     final var animating = false
     final var geometryOnly = false
+    final var shapedCorners = false
+    final var castsShadow = false
+    final var animatesShadowPath = false
     final var animatesFromModel = false
     final var declaresMove = false
     final var surface: LoomSurface?
@@ -43,15 +178,16 @@ class LoomLayer: CALayer {
     final var followStamps: [String: LoomFollowStamp] = [:]
     final var followHub: LoomFollowHub?
     var hosted: LoomHostedLayer?
-    final private(set) var appliedGravity: CALayerContentsGravity?
+    final private(set) var modelHasCompositingFilter = false
 
-    override var contentsGravity: CALayerContentsGravity {
-        get { super.contentsGravity }
+    override var compositingFilter: Any? {
+        get { super.compositingFilter }
         set {
-            super.contentsGravity = newValue
-            appliedGravity = newValue
+            super.compositingFilter = newValue
+            modelHasCompositingFilter = newValue != nil
         }
     }
+
     var hostedKey: String?
     var hostedPlaying = false
     var hostedShown = false
@@ -61,15 +197,16 @@ class LoomLayer: CALayer {
     var hostedRect = CGRect.null
     var hostedGeneration = -1
     weak var hostedScrollContent: CALayer?
+    var hostedScrollID: ObjectIdentifier?
+    var playingHostIndex: Int?
     static var geometryGeneration = 0
     var hasEffectSublayers = false
+    var hasRipples = false
     var mayMove = false
     var hasFilters = false
     var pressTransform: CATransform3D?
     private(set) var modelOpacity: Float = 1
     private(set) var modelCornerRadius: CGFloat = 0
-    private(set) var modelShadowOpacity: Float = 0
-    private(set) var modelMasksToBounds = false
     private(set) var modelHasMask = false
     private(set) var modelCornerContinuous = false
     private(set) var modelMaskedCorners: CACornerMask = LoomCornerRadii.all
@@ -111,11 +248,10 @@ class LoomLayer: CALayer {
         return mask
     }
 
-    override func add(_ anim: CAAnimation, forKey key: String?) {
-        super.add(anim, forKey: key)
+    override func added(_ anim: CAAnimation, forKey key: String?) {
         guard let key else { return }
         animatedImageMask?.follow(anim, forKey: key)
-        noteFollowable(anim, forKey: key)
+        noteFollowable(LoomNativeFollow.role(of: anim, forKey: key), forKey: key)
     }
 
     override func removeAnimation(forKey key: String) {
@@ -149,29 +285,15 @@ class LoomLayer: CALayer {
         }
     }
 
-    override var shadowOpacity: Float {
-        get { super.shadowOpacity }
-        set {
-            super.shadowOpacity = newValue
-            modelShadowOpacity = newValue
-        }
-    }
-
-    override var masksToBounds: Bool {
-        get { super.masksToBounds }
-        set {
-            super.masksToBounds = newValue
-            modelMasksToBounds = newValue
-        }
-    }
-    private(set) var customTiming = false
+    private var modelSpeed: Float = 1
+    final var customTiming: Bool { modelSpeed != 1 || modelAnchorPoint != CGPoint(x: 0.5, y: 0.5) }
 
     override var speed: Float {
-        didSet { customTiming = speed != 1 || anchorPoint != CGPoint(x: 0.5, y: 0.5) }
-    }
-
-    override var anchorPoint: CGPoint {
-        didSet { customTiming = speed != 1 || anchorPoint != CGPoint(x: 0.5, y: 0.5) }
+        get { super.speed }
+        set {
+            super.speed = newValue
+            modelSpeed = newValue
+        }
     }
 
     override init() {
@@ -247,6 +369,155 @@ final class FieldLayer: LoomLayer {
     var previewFrame: CGRect? {
         guard let p = preview, previewKey != nil else { return nil }
         return p.frame
+    }
+}
+
+final class StreamedText {
+    struct Band {
+        let top: Int
+        let image: CGImage
+    }
+
+    private struct Canvas {
+        let plan: TextRasterizer.Plan
+        let width: Int
+        let height: Int
+        let left: CGFloat
+        let origin: CGPoint
+
+        init?(_ box: TextBox, _ plan: TextRasterizer.Plan) {
+            let new = plan.key, outset = TextLayer.outset
+            guard let (fullWidth, height) = TextRasterizer.bitmapSize(new.size, scale: new.scale) else { return nil }
+            self.plan = plan
+            self.height = height
+            left = new.mode == 0 ? outset.width : 0
+            width = fullWidth - Int((outset.width - left) * 2 * new.scale)
+            origin = TextLayer.origin(box, bounds: CGRect(origin: .zero, size: new.size), inset: new.inset, align: new.align)
+        }
+
+        func textY(_ row: Int) -> CGFloat {
+            CGFloat(row) / plan.key.scale - TextLayer.outset.height - origin.y
+        }
+
+        func drawText(_ box: TextBox, in ctx: CGContext, bottom: Int, lines: ClosedRange<CGFloat>?) {
+            let key = plan.key
+            ctx.translateBy(x: 0, y: CGFloat(bottom))
+            ctx.scaleBy(x: key.scale, y: -key.scale)
+            ctx.translateBy(x: left, y: TextLayer.outset.height)
+            TextLayer.drawText(box, in: ctx, bounds: CGRect(origin: .zero, size: key.size), color: key.color, inset: key.inset, align: key.align,
+                               backingScale: key.scale, onEmptyCanvas: true, within: lines)
+        }
+    }
+
+    static let bandHeight = 512
+    private let lock = NSLock()
+    private weak var image: CGImage?
+    private var bands: [Band] = []
+    private var pixels = (width: 0, height: 0)
+    private var key: TextRasterizer.Key?
+    private weak var box: TextBox?
+
+    static func fillsBands(_ box: TextBox, _ plan: TextRasterizer.Plan) -> Bool {
+        plan.size.height * plan.key.scale > CGFloat(4 * bandHeight) && box.drawsInBands
+    }
+
+    func draw(_ next: TextBox, _ plan: TextRasterizer.Plan) -> CGImage? {
+        guard let canvas = Canvas(next, plan), LoomBitmap.rowBytes(canvas.width) * canvas.height >= LoomBitmap.ownedLimit else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        let kept = image == nil ? nil : keptRows(next, canvas)
+        let source = image
+        let drawn = LoomBitmap.draw(width: canvas.width, height: canvas.height, space: plan.key.space) { ctx in
+            if let kept, let source {
+                Self.copy(source, rows: kept.rows, in: ctx, width: canvas.width, height: canvas.height)
+            }
+            canvas.drawText(next, in: ctx, bottom: canvas.height, lines: kept.map { $0.top ... .infinity })
+        }
+        remember(next, canvas)
+        (bands, image) = ([], drawn)
+        return drawn
+    }
+
+    func drawBands(_ next: TextBox, _ plan: TextRasterizer.Plan) -> [Band]? {
+        guard let canvas = Canvas(next, plan) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        let kept = bands.isEmpty ? nil : keptRows(next, canvas)
+        let keptRows = kept?.rows ?? 0
+        var drawn: [Band] = []
+        for (index, top) in stride(from: 0, to: canvas.height, by: Self.bandHeight).enumerated() {
+            let height = min(Self.bandHeight, canvas.height - top)
+            let old = index < bands.count ? bands[index] : nil
+            if let old, old.image.height == height, top + height <= keptRows {
+                drawn.append(old)
+                continue
+            }
+            let rows = max(0, min(keptRows - top, height))
+            let first = max(kept?.top ?? -.infinity, canvas.textY(top) - 1)
+            let image = LoomBitmap.draw(width: canvas.width, height: height, space: plan.key.space) { ctx in
+                if rows > 0, let old {
+                    Self.copy(old.image, rows: rows, in: ctx, width: canvas.width, height: height)
+                }
+                canvas.drawText(next, in: ctx, bottom: height + top, lines: first ... max(first, canvas.textY(top + height) + 1))
+            }
+            guard let image else {
+                forgetDrawing()
+                return nil
+            }
+            drawn.append(Band(top: top, image: image))
+        }
+        remember(next, canvas)
+        (bands, image) = (drawn, nil)
+        return drawn
+    }
+
+    static func join(_ images: [CGImage], space: CGColorSpace) -> CGImage? {
+        guard let width = images.first?.width else { return nil }
+        let height = images.reduce(0) { $0 + $1.height }
+        return LoomBitmap.draw(width: width, height: height, space: space) { ctx in
+            ctx.setBlendMode(.copy)
+            ctx.interpolationQuality = .none
+            var bottom = height
+            for image in images {
+                bottom -= image.height
+                ctx.draw(image, in: CGRect(x: 0, y: bottom, width: width, height: image.height))
+            }
+        }
+    }
+
+    func forget() {
+        lock.lock()
+        defer { lock.unlock() }
+        forgetDrawing()
+    }
+
+    private func forgetDrawing() {
+        (bands, image, key, box) = ([], nil, nil, nil)
+    }
+
+    private func remember(_ next: TextBox, _ canvas: Canvas) {
+        (key, box, pixels) = (canvas.plan.key, next, (canvas.width, canvas.height))
+    }
+
+    private static func copy(_ image: CGImage, rows: Int, in ctx: CGContext, width: Int, height: Int) {
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: 0, y: height - rows, width: width, height: rows))
+        ctx.setBlendMode(.copy)
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: CGRect(x: 0, y: height - image.height, width: width, height: image.height))
+        ctx.restoreGState()
+        ctx.clip(to: CGRect(x: 0, y: 0, width: width, height: height - rows))
+    }
+
+    private func keptRows(_ next: TextBox, _ canvas: Canvas) -> (top: CGFloat, rows: Int)? {
+        let new = canvas.plan.key
+        guard let old = key, let box, pixels.width == canvas.width, old.ink == box.inkVersion, old.mode == new.mode,
+              pixels.height == canvas.height || !box.backgrounds.contains(where: { $0.shape == .pill || $0.shape == .block }) && !next.backgrounds.contains(where: { $0.shape == .pill || $0.shape == .block }),
+              old.scale == new.scale, old.color == new.color, old.space == new.space, old.inset == new.inset,
+              canvas.origin == TextLayer.origin(box, bounds: CGRect(origin: .zero, size: old.size), inset: old.inset, align: old.align),
+              let top = next.unchangedHeight(since: box) else { return nil }
+        let rows = Int(((top + canvas.origin.y + TextLayer.outset.height) * new.scale).rounded(.up))
+        return rows > 0 && rows <= min(canvas.height, pixels.height) ? (top, rows) : nil
     }
 }
 
@@ -348,7 +619,17 @@ final class TextRasterizer {
         cache.set(key, image, owner: box.rasterOwner)
     }
 
+    private func keep(_ drawing: Drawing?, _ key: Key, box: TextBox) {
+        switch drawing {
+        case .image(let image): store(key, image, box: box)
+        case .bands(let bands): cache.reserve(key, bytes: bands.reduce(0) { $0 + $1.image.bytesPerRow * $1.image.height }, owner: box.rasterOwner)
+        case nil: break
+        }
+    }
+
     func purge() { cache.removeAll() }
+
+    func discard(_ key: Key) { cache.remove { $0 == key } }
 
     func removeOrphans() { cache.removeOrphans() }
 
@@ -362,7 +643,7 @@ final class TextRasterizer {
         return image
     }
 
-    fileprivate static func bitmapSize(_ size: CGSize, scale: CGFloat) -> (Int, Int)? {
+    static func bitmapSize(_ size: CGSize, scale: CGFloat) -> (Int, Int)? {
         let o = TextLayer.outset
         guard size.width > 0, size.height > 0, let (bw, bh) = LoomRuntimeLimits.bitmap(width: size.width, height: size.height, scale: scale) else { return nil }
         let pw = bw + Int(o.width * 2 * scale), ph = bh + Int(o.height * 2 * scale)
@@ -377,7 +658,7 @@ final class TextRasterizer {
             ctx.translateBy(x: 0, y: CGFloat(ph))
             ctx.scaleBy(x: scale, y: -scale)
             ctx.translateBy(x: o.width, y: o.height)
-            TextLayer.drawText(box, in: ctx, bounds: CGRect(origin: .zero, size: size), color: color, inset: inset, align: align, backingScale: scale, selection: selection, spoiler: spoiler)
+            TextLayer.drawText(box, in: ctx, bounds: CGRect(origin: .zero, size: size), color: color, inset: inset, align: align, backingScale: scale, selection: selection, spoiler: spoiler, onEmptyCanvas: true)
         }
     }
 
@@ -407,7 +688,7 @@ final class TextRasterizer {
                 ctx.scaleBy(x: key.scale, y: -key.scale)
                 ctx.translateBy(x: outset.width, y: outset.height)
                 TextLayer.drawText(box, in: ctx, bounds: CGRect(origin: .zero, size: key.size), color: key.color,
-                                   inset: key.inset, align: key.align, backingScale: key.scale, selection: selection, spoiler: spoiler)
+                                   inset: key.inset, align: key.align, backingScale: key.scale, selection: selection, spoiler: spoiler, onEmptyCanvas: true)
                 guard let image = bitmap.makeImage() else { break }
                 tiles.append((CGRect(x: -outset.width, y: CGFloat(top) / key.scale - outset.height,
                                      width: CGFloat(pixels.width) / key.scale, height: CGFloat(height) / key.scale), image))
@@ -426,13 +707,9 @@ final class TextRasterizer {
         let o = TextLayer.outset
         let at = TextLayer.origin(box, bounds: CGRect(origin: .zero, size: size), inset: inset, align: align)
         let pad = box.smoothFonts(at: scale) ? TextBox.inkPad + 1 : TextBox.inkPad
-        let minX = Int(((ink.minX + at.x + o.width) * scale).rounded(.down)) - pad
-        let maxX = Int(((ink.maxX + at.x + o.width) * scale).rounded(.up)) + pad
-        let minY = Int(((ink.minY + at.y + o.height) * scale).rounded(.down)) - pad
-        let maxY = Int(((ink.maxY + at.y + o.height) * scale).rounded(.up)) + pad
-        let mx = max(0, min(minX, pw - maxX)), my = max(0, min(minY, ph - maxY))
-        guard mx > 0 || my > 0, pw - 2 * mx > 0, ph - 2 * my > 0 else { return nil }
-        return (mx, my)
+        return InkPixelBox(x: InkPixelSpan(from: (ink.minX + at.x + o.width) * scale, to: (ink.maxX + at.x + o.width) * scale, pad: pad),
+                           y: InkPixelSpan(from: (ink.minY + at.y + o.height) * scale, to: (ink.maxY + at.y + o.height) * scale, pad: pad))
+            .margins(width: pw, height: ph)
     }
 
     static func raster(_ box: TextBox, color: CGColor, size: CGSize, scale: CGFloat, inset: Insets, align: Align, space: CGColorSpace) -> CGImage? {
@@ -450,11 +727,12 @@ final class TextRasterizer {
             ctx.translateBy(x: CGFloat(-c.x), y: CGFloat(ph - c.y))
             ctx.scaleBy(x: scale, y: -scale)
             ctx.translateBy(x: o.width, y: o.height)
-            TextLayer.drawText(box, in: ctx, bounds: CGRect(origin: .zero, size: size), color: color, inset: inset, align: align, backingScale: scale)
+            TextLayer.drawText(box, in: ctx, bounds: CGRect(origin: .zero, size: size), color: color, inset: inset, align: align, backingScale: scale, onEmptyCanvas: true)
         }
     }
 
-    static func raster(_ plan: Plan, box: TextBox, color: CGColor, scale: CGFloat) -> CGImage? {
+    static func raster(_ plan: Plan, box: TextBox, color: CGColor, scale: CGFloat, streamed: StreamedText? = nil) -> CGImage? {
+        if let streamed, let image = streamed.draw(box, plan) { return image }
         if plan.mode == 0 {
             return raster(box, color: color, size: plan.size, scale: scale, inset: plan.inset, align: plan.align, space: plan.key.space)
         }
@@ -466,17 +744,19 @@ final class TextRasterizer {
         if LoomBitmap.rowBytes(pw) * ph < LoomBitmap.ownedLimit, let ink = box.ink(), !ink.isEmpty {
             let at = TextLayer.origin(box, bounds: CGRect(origin: .zero, size: plan.size), inset: plan.inset, align: plan.align)
             let pad = box.smoothFonts(at: scale) ? TextBox.inkPad + 1 : TextBox.inkPad
-            let minY = Int(((ink.minY + at.y + o.height) * scale).rounded(.down)) - pad
-            let maxY = Int(((ink.maxY + at.y + o.height) * scale).rounded(.up)) + pad
-            let candidate = max(0, min(minY, ph - maxY))
-            if candidate > 0, ph - 2 * candidate > 0 { my = candidate }
+            my = InkPixelSpan(from: (ink.minY + at.y + o.height) * scale, to: (ink.maxY + at.y + o.height) * scale, pad: pad).margin(in: ph) ?? 0
         }
         return LoomBitmap.draw(width: pw, height: ph - 2 * my, space: plan.key.space) { ctx in
             ctx.translateBy(x: 0, y: CGFloat(ph - my))
             ctx.scaleBy(x: scale, y: -scale)
             ctx.translateBy(x: 0, y: o.height)
-            TextLayer.drawText(box, in: ctx, bounds: CGRect(origin: .zero, size: plan.size), color: color, inset: plan.inset, align: plan.align, backingScale: scale)
+            TextLayer.drawText(box, in: ctx, bounds: CGRect(origin: .zero, size: plan.size), color: color, inset: plan.inset, align: plan.align, backingScale: scale, onEmptyCanvas: true)
         }
+    }
+
+    enum Drawing {
+        case image(CGImage)
+        case bands([StreamedText.Band])
     }
 
     private struct Job {
@@ -484,7 +764,14 @@ final class TextRasterizer {
         let box: TextBox
         let color: CGColor
         let scale: CGFloat
-        let completion: (CGImage?) -> Void
+        let streamed: StreamedText?
+        let banded: Bool
+        let completion: (Drawing?) -> Void
+
+        func draw() -> Drawing? {
+            if banded, let bands = streamed?.drawBands(box, plan) { return .bands(bands) }
+            return TextRasterizer.raster(plan, box: box, color: color, scale: scale, streamed: streamed).map(Drawing.image)
+        }
     }
 
     private struct LiveJob {
@@ -554,27 +841,31 @@ final class TextRasterizer {
         var first: [Int] = []
         var slot: [Int] = []
         for (i, j) in jobs.enumerated() {
-            if let k = unique[j.plan.key] {
+            if !j.banded, let k = unique[j.plan.key] {
                 slot.append(k)
             } else {
-                unique[j.plan.key] = first.count
+                if !j.banded { unique[j.plan.key] = first.count }
                 slot.append(first.count)
                 first.append(i)
             }
         }
         let shared = first.count
         let count = shared + live.count
-        let draw: (Int) -> CGImage? = { [first, live] k in
-            guard k < shared else { return live[k - shared].raster.draw() }
-            let j = jobs[first[k]]
-            return TextRasterizer.raster(j.plan, box: j.box, color: j.color, scale: j.scale)
+        let draw: (Int) -> Drawing? = { [first, live] k in
+            k < shared ? jobs[first[k]].draw() : live[k - shared].raster.draw().map(Drawing.image)
         }
-        let images = LoomParallel.mapOffMain(count, queue: queue, draw)
+        let drawings = LoomParallel.mapOffMain(count, queue: queue, draw)
         for (k, i) in first.enumerated() {
-            if let image = images[k] { store(jobs[i].plan.key, image, box: jobs[i].box) }
+            keep(drawings[k], jobs[i].plan.key, box: jobs[i].box)
         }
-        for (i, j) in jobs.enumerated() { j.completion(images[slot[i]]) }
-        for (k, l) in live.enumerated() { l.layer.finishContents(images[shared + k], version: l.version) }
+        for (i, j) in jobs.enumerated() { j.completion(drawings[slot[i]]) }
+        for (k, l) in live.enumerated() {
+            guard case .image(let image) = drawings[shared + k] else {
+                l.layer.finishContents(nil, version: l.version)
+                continue
+            }
+            l.layer.finishContents(image, version: l.version)
+        }
     }
 
     func cached(_ box: TextBox, color: CGColor, size: CGSize, scale: CGFloat, inset: Insets, align: Align, space: CGColorSpace) -> CGImage? {
@@ -601,10 +892,17 @@ final class TextRasterizer {
     }
 
     func miss(_ plan: Plan, box: TextBox, color: CGColor, scale: CGFloat, async: Bool, completion: @escaping (CGImage?) -> Void) {
+        draw(plan, box: box, color: color, scale: scale, async: async) { drawing in
+            guard case .image(let image) = drawing else { return completion(nil) }
+            completion(image)
+        }
+    }
+
+    func draw(_ plan: Plan, box: TextBox, color: CGColor, scale: CGFloat, async: Bool, streamed: StreamedText? = nil, banded: Bool = false, completion: @escaping (Drawing?) -> Void) {
         rendered += 1
+        let job = Job(plan: plan, box: box, color: color, scale: scale, streamed: streamed, banded: banded, completion: completion)
         let background = async && !box.rastersOnMain
         if !background && syncDepth > 0 && !box.rastersOnMain {
-            let job = Job(plan: plan, box: box, color: color, scale: scale, completion: completion)
             var jobs: [Job] = []
             swap(&jobs, &syncJobs)
             jobs.append(job)
@@ -612,12 +910,11 @@ final class TextRasterizer {
             return
         }
         if !background {
-            let image = TextRasterizer.raster(plan, box: box, color: color, scale: scale)
-            if let image = image { store(plan.key, image, box: box) }
-            completion(image)
+            let drawing = job.draw()
+            keep(drawing, plan.key, box: box)
+            completion(drawing)
             return
         }
-        let job = Job(plan: plan, box: box, color: color, scale: scale, completion: completion)
         var jobs: [Job] = []
         swap(&jobs, &batch)
         jobs.append(job)
@@ -630,16 +927,13 @@ final class TextRasterizer {
         swap(&taken, &batch)
         let jobs = taken
         queue.async {
-            let images = LoomParallel.map(jobs.count) { i in
-                let j = jobs[i]
-                return TextRasterizer.raster(j.plan, box: j.box, color: j.color, scale: j.scale)
-            }
+            let drawings = LoomParallel.map(jobs.count) { jobs[$0].draw() }
             DispatchQueue.main.async {
-                for (j, image) in zip(jobs, images) {
-                    if let image = image { self.store(j.plan.key, image, box: j.box) }
+                for (j, drawing) in zip(jobs, drawings) {
+                    self.keep(drawing, j.plan.key, box: j.box)
                 }
                 LoomFrameCommit.deliver(refreshingShaders: true) {
-                    for (j, image) in zip(jobs, images) { j.completion(image) }
+                    for (j, drawing) in zip(jobs, drawings) { j.completion(drawing) }
                 }
             }
         }
@@ -648,7 +942,8 @@ final class TextRasterizer {
 
 final class TextLayer: LoomLayer {
     var box: TextBox?
-    var color: CGColor = LoomTheme.rgb(0)
+    private static let black = LoomTheme.rgb(0)
+    var color: CGColor = TextLayer.black
     var stateColor: CGColor?
     override var hasState: Bool { stateColor != nil }
     var inset = Insets()
@@ -708,6 +1003,7 @@ final class TextLayer: LoomLayer {
         var generation: UInt32 = 0
     }
     private var emoji: [EmojiSlot] = []
+    private var emojiBounds = CGRect.null
 
     override func commonInit() {
         super.commonInit()
@@ -717,10 +1013,13 @@ final class TextLayer: LoomLayer {
     private(set) var glyphs: CALayer?
 
     private(set) weak var displayedBox: TextBox?
+    private var streamed: StreamedText?
 
     var image: Any? {
         get { (glyphs ?? self).contents }
         set {
+            dropGPUIText()
+            dropBands()
             if newValue != nil, rectangularSelectionLayer != nil, glyphs == nil { liftGlyphs(true) }
             if glyphs != nil || !sampledContents { (glyphs ?? self).contents = newValue }
             let next = newValue == nil ? nil : box
@@ -734,6 +1033,7 @@ final class TextLayer: LoomLayer {
     private func liftGlyphs(_ requested: Bool) {
         let lift = requested || textTrack != nil || (rectangularSelectionLayer != nil && glyphs != nil)
         guard lift != (glyphs != nil) else { return }
+        if lift { showGPUIPicture() }
         if lift {
             let g = LoomLayer()
             g.anchorPoint = .zero
@@ -743,13 +1043,13 @@ final class TextLayer: LoomLayer {
             g.contents = contents
             contents = nil
             addSublayer(g)
-            for tile in tiles { g.insertSublayer(tile, at: 0) }
+            for tile in tiles + bands { g.insertSublayer(tile, at: 0) }
             glyphs = g
         } else if let g = glyphs {
             glyphs = nil
             contentsGravity = g.contentsGravity
             contents = g.contents
-            for tile in tiles { insertSublayer(tile, at: 0) }
+            for tile in tiles + bands { insertSublayer(tile, at: 0) }
             g.removeFromSuperlayer()
         }
     }
@@ -770,7 +1070,7 @@ final class TextLayer: LoomLayer {
         let origin = Self.origin(box, bounds: bounds, inset: inset, align: align)
         let path = CGMutablePath()
         if selectsOverTiles {
-            for rect in box.rects(for: [selection.range]) {
+            for rect in box.selectionRects(selection.range, overTiles: true) {
                 var line = rect.offsetBy(dx: origin.x, dy: origin.y)
                 line.size.width = max(2, line.width)
                 let clipped = line.intersection(bounds)
@@ -783,7 +1083,7 @@ final class TextLayer: LoomLayer {
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if contents != nil { liftGlyphs(true) }
+        if contents != nil || shownContents != nil || !bands.isEmpty { liftGlyphs(true) }
         let layer = rectangularSelectionLayer ?? CAShapeLayer()
         if selectsOverTiles {
             let frame = path.isEmpty ? CGRect.zero : path.boundingBoxOfPath
@@ -826,6 +1126,7 @@ final class TextLayer: LoomLayer {
     private var tileWork: DispatchWorkItem?
     private var tiles: [CALayer] = []
     var hasTiles: Bool { !tiles.isEmpty }
+    private(set) var bands: [CALayer] = []
     private(set) var roll: TextRoll?
     private var rollPlayed: Double = 0
     private(set) var letters: LoomLetters?
@@ -834,17 +1135,19 @@ final class TextLayer: LoomLayer {
     private var stream: TextStream?
     private var shown: (size: CGSize, origin: CGPoint)?
 
-    static var reducesMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    static var reducesMotion: () -> Bool = { LoomMotionPreferences.reduceMotion }
 
     func beginLetters() -> LoomLetters? {
         if let l = letters { return l }
         endMorph()
         guard let box, bounds.width > 0, bounds.height > 0, !hasTiles, selection == nil, emoji.isEmpty, dust.isEmpty, revealing == nil, roll == nil, shader == nil else { return nil }
+        showsWhole()
         guard let l = LoomLetters(box: box, color: color, bounds: bounds, scale: contentsScale, inset: inset, align: align, space: rasterSpace) else { return nil }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         generation += 1
         lettersSaved = contents
+        dropGPUIText()
         contents = nil
         live?.isHidden = true
         glyphs?.isHidden = true
@@ -907,7 +1210,7 @@ final class TextLayer: LoomLayer {
         return true
     }
 
-    var hasGlyphs: Bool { image != nil || live != nil || hasTiles }
+    var hasGlyphs: Bool { image != nil || shownContents != nil || live != nil || hasTiles || !bands.isEmpty }
 
     static func sameInk(_ a: CGColor, _ b: CGColor) -> Bool {
         let space = LoomRasterSpace.sRGB
@@ -953,6 +1256,8 @@ final class TextLayer: LoomLayer {
             }
             live = l
         }
+        dropGPUIText()
+        dropBands()
         if contents != nil { contents = nil }
         if l.contentsScale != contentsScale { l.contentsScale = contentsScale }
         l.updateSelection(rasterSelection, box: box, bounds: bounds, inset: inset, align: align)
@@ -981,11 +1286,83 @@ final class TextLayer: LoomLayer {
     }
 
     func speculation() -> (size: CGSize, scale: CGFloat, space: CGColorSpace)? {
-        guard let box, glyphs == nil, live == nil, shader == nil, selection == nil, box.spoilers.isEmpty, box.emojis.isEmpty, emoji.isEmpty, dust.isEmpty, bounds.width > 0, bounds.height > 0 else { return nil }
+        guard let box, glyphs == nil, live == nil, contents != nil || shownContents == nil, shader == nil, selection == nil, box.spoilers.isEmpty, box.emojis.isEmpty, emoji.isEmpty, dust.isEmpty, bounds.width > 0, bounds.height > 0 else { return nil }
         return (bounds.size, contentsScale, rasterSpace)
     }
 
+    override func render(in context: CGContext) {
+        if !showingOneImage({ super.render(in: context) }) { super.render(in: context) }
+    }
+
+    func showingOneImage(_ body: () -> Void) -> Bool {
+        guard contents == nil, let picture = wholePicture else { return false }
+        let hidden = bands.filter { !$0.isHidden }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hidden.forEach { $0.isHidden = true }
+        contents = picture
+        body()
+        contents = nil
+        hidden.forEach { $0.isHidden = false }
+        CATransaction.commit()
+        return true
+    }
+
+    private var wholePicture: CGImage? {
+        #if (DEBUG || LOOM_BENCH) && os(macOS)
+        if let picture = gpuiText?.picture { return picture }
+        #endif
+        guard glyphs == nil, bands.contains(where: { !$0.isHidden }) else { return nil }
+        return StreamedText.join(bands.compactMap { $0.contents.map { $0 as! CGImage } }, space: renderedKey?.space ?? rasterSpace)
+    }
+
+    #if (DEBUG || LOOM_BENCH) && os(macOS)
+    private(set) var gpuiText: GPUIText? { didSet { if gpuiText !== oldValue { GPUIMirrorChanges.shared.touch(self, .contents) } } }
+
+    override var gpuiDrawing: GPUIDrawing? { gpuiText }
+
+    override var shownContents: AnyObject? { contents as AnyObject? ?? gpuiText }
+
+    private func dropGPUIText() { gpuiText = nil }
+
+    private func showGPUIPicture() {
+        guard let text = gpuiText else { return }
+        gpuiText = nil
+        contents = text.picture
+    }
+
+    private func showGPUIText(_ box: TextBox, size: CGSize, scale: CGFloat) -> Bool {
+        guard GPUIText.enabled, rasterSelection == nil, rectangularSelectionLayer == nil, glyphs == nil, shader == nil, !textTrackOnSelf, !sampledContents,
+              (size.height + Self.outset.height * 2) * scale <= CGFloat(LoomRuntimeLimits.bitmapSide - 1) else { return false }
+        let plan = TextRasterizer.plan(box, color: color, size: size, scale: scale, inset: inset, align: align, space: rasterSpace, ink: { self.boxInk(box) })
+        if gpuiText != nil, plan.key == renderedKey { return true }
+        guard let text = GPUIText.make(box, color: color, plan: plan, scale: scale, reusing: gpuiText) else {
+            if gpuiText != nil { renderedKey = nil }
+            dropGPUIText()
+            return false
+        }
+        applyGravity(plan.mode)
+        dropLive()
+        dropTiles()
+        dropBands()
+        generation += 1
+        renderedKey = plan.key
+        if contents != nil { contents = nil }
+        gpuiText = text
+        if displayedBox !== box {
+            displayedBox = box
+            (renderer?.hostView as? LoomView)?.invalidateRenderedText()
+        }
+        return true
+    }
+    #else
+    private func dropGPUIText() {}
+    private func showGPUIPicture() {}
+    private func showGPUIText(_ box: TextBox, size: CGSize, scale: CGFloat) -> Bool { false }
+    #endif
+
     private func dropLive() {
+        dropGPUIText()
         guard let l = live else { return }
         l.removeFromSuperlayer()
         live = nil
@@ -1004,6 +1381,7 @@ final class TextLayer: LoomLayer {
         dropStream()
         dropLive()
         dropTiles()
+        dropBands()
         roll?.remove()
         roll = nil
         rollPlayed = 0
@@ -1048,7 +1426,7 @@ final class TextLayer: LoomLayer {
 
     override func configure(_ e: Element, theme: LoomTheme) {
         var newBox = e.textLayout as? TextBox
-        if let whole = newBox, let range = TextBox.pieceRange(e.style.glyphRange), whole.supportsPieces {
+        if let whole = newBox, let range = TextPieceRange(e.style.glyphRange), whole.supportsPieces {
             if let current = box, current.isPiece(of: whole, range) {
                 newBox = current
             } else {
@@ -1122,6 +1500,7 @@ final class TextLayer: LoomLayer {
 
     func beginSampledText() {
         dropLive()
+        dropBands()
         sampledContents = true
         contentsGravity = .center
         textTrackPending = false
@@ -1257,7 +1636,8 @@ final class TextLayer: LoomLayer {
     }
 
     private func updateRoll(_ spec: TextRollSpec?) {
-        if let current = roll, current.string != box?.string || current.size != box?.size {
+        if let current = roll, current.string != box?.string || current.size != box?.size || !current.isDrawn(in: color, scale: contentsScale) {
+            if current.string == box?.string, current.size == box?.size { rollPlayed = 0 }
             current.remove()
             roll = nil
         }
@@ -1319,6 +1699,7 @@ final class TextLayer: LoomLayer {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         dropLive()
+        dropBands()
         contents = nil
         renderedKey = nil
         generation += 1
@@ -1370,7 +1751,7 @@ final class TextLayer: LoomLayer {
         dropStream()
         guard !TextLayer.reducesMotion(), let old, let new, let shown, let parent = superlayer, mask == nil,
               !hasTiles, selection == nil, roll == nil, shader == nil, letters == nil, !revealed else { return }
-        if interrupted == nil, TextStream.isNumericUpdate(old.string as String, new.string as String) {
+        if interrupted == nil, LoomStreamedText.isNumericUpdate(old.string as String, new.string as String) {
             let fade = TextLayer.contentTransition("fade")
             fade.duration = 0.14
             add(fade, forKey: kCATransition)
@@ -1467,6 +1848,63 @@ final class TextLayer: LoomLayer {
         if rectangularSelectionLayer != nil, box?.usesRectangularSelection != true { updateRectangularSelection() }
     }
 
+    private func dropBands() {
+        guard !bands.isEmpty else { return }
+        streamed?.forget()
+        for band in bands { band.removeFromSuperlayer() }
+        bands.removeAll()
+        displayedBox = nil
+        (renderer?.hostView as? LoomView)?.invalidateRenderedText()
+    }
+
+    private func showsWhole() {
+        guard !bands.isEmpty else { return }
+        dropBands()
+        renderedKey = nil
+        syncOnce = true
+        refresh()
+    }
+
+    private func bandOrigin(_ plan: TextRasterizer.Plan) -> CGPoint? {
+        guard glyphs == nil, shader == nil, !textTrackOnSelf, !sampledContents,
+              let (_, height) = TextRasterizer.bitmapSize(plan.size, scale: plan.key.scale) else { return nil }
+        let scale = plan.key.scale
+        let width = ((plan.size.width + (plan.mode == 0 ? Self.outset.width * 2 : 0)) * scale).rounded(.up)
+        let spareX = bounds.width * scale - width
+        let x = plan.mode == 1 ? 0 : plan.mode == 2 ? spareX : spareX / 2
+        let y = (bounds.height * scale - CGFloat(height)) / 2
+        return x == x.rounded() && y == y.rounded() ? CGPoint(x: x / scale, y: y / scale) : nil
+    }
+
+    private func showBands(_ drawn: [StreamedText.Band], at origin: CGPoint, scale: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dropGPUIText()
+        if contents != nil { contents = nil }
+        while bands.count > drawn.count { bands.removeLast().removeFromSuperlayer() }
+        for (index, band) in drawn.enumerated() {
+            let layer: CALayer
+            if index < bands.count {
+                layer = bands[index]
+            } else {
+                layer = CALayer()
+                layer.anchorPoint = .zero
+                layer.edgeAntialiasingMask = []
+                insertSublayer(layer, at: 0)
+                bands.append(layer)
+            }
+            let frame = CGRect(x: origin.x, y: origin.y + CGFloat(band.top) / scale, width: CGFloat(band.image.width) / scale, height: CGFloat(band.image.height) / scale)
+            if layer.contentsScale != scale { layer.contentsScale = scale }
+            if layer.frame != frame { layer.frame = frame }
+            if layer.contents as AnyObject? !== band.image { layer.contents = band.image }
+        }
+        CATransaction.commit()
+        if displayedBox !== box {
+            displayedBox = box
+            (renderer?.hostView as? LoomView)?.invalidateRenderedText()
+        }
+    }
+
     private func canTileParagraph(_ box: TextBox, height: Int) -> Bool {
         renderer?.trust == .app && height <= 8 * TextRasterizer.tileHeight &&
             glyphs == nil && shader == nil && !textTrackOnSelf && !sampledContents &&
@@ -1541,6 +1979,9 @@ final class TextLayer: LoomLayer {
         }
         let sync = syncOnce
         syncOnce = false
+        if displayedBox == nil || displayedBox !== box {
+            streamed = displayedBox.map { box?.continues($0) == true } == true ? streamed ?? StreamedText() : nil
+        }
         let size = bounds.size
         shown = box != nil && size.width > 0 && size.height > 0 ? (size, frame.origin) : nil
         guard let box = box, size.width > 0, size.height > 0 else {
@@ -1576,6 +2017,7 @@ final class TextLayer: LoomLayer {
             return
         }
         if !dust.isEmpty { removeDust() }
+        if showGPUIText(box, size: size, scale: scale) { return }
         if liveSelection || usesLiveBacking(box) {
             if tileWork != nil || hasTiles { dropTiles() }
             generation += 1
@@ -1591,7 +2033,9 @@ final class TextLayer: LoomLayer {
         }
         let plan = TextRasterizer.plan(box, color: color, size: size, scale: scale, inset: inset, align: align, space: rasterSpace, ink: { self.boxInk(box) })
         applyGravity(plan.mode)
-        guard plan.key != renderedKey else { return }
+        guard plan.key != renderedKey || !bands.isEmpty && bandOrigin(plan) == nil else { return }
+        let origin = streamed != nil && StreamedText.fillsBands(box, plan) ? bandOrigin(plan) : nil
+        if streamed != nil, let renderedKey { TextRasterizer.shared.discard(renderedKey) }
         renderedKey = plan.key
         generation += 1
         if let hit = TextRasterizer.shared.hit(plan.key, box: box) {
@@ -1599,9 +2043,21 @@ final class TextLayer: LoomLayer {
             return
         }
         let g = generation
-        TextRasterizer.shared.miss(plan, box: box, color: color, scale: scale, async: TextRasterizer.shared.asyncEnabled && !sync && !leavesLive) { image in
+        TextRasterizer.shared.draw(plan, box: box, color: color, scale: scale, async: TextRasterizer.shared.asyncEnabled && !sync && !leavesLive,
+                                   streamed: streamed, banded: origin != nil) { drawing in
             guard self.generation == g else { return }
-            self.image = image
+            switch drawing {
+            case .bands(let bands):
+                guard let origin = self.bandOrigin(plan) ?? origin, self.glyphs == nil, self.shader == nil else {
+                    self.renderedKey = nil
+                    self.syncOnce = true
+                    self.refresh()
+                    return
+                }
+                self.showBands(bands, at: origin, scale: scale)
+            case .image(let image): self.image = image
+            case nil: self.image = nil
+            }
         }
     }
 
@@ -1617,10 +2073,10 @@ final class TextLayer: LoomLayer {
         return CGPoint(x: content.minX + max(0, dx), y: content.minY + dy)
     }
 
-    static func drawText(_ box: TextBox, in ctx: CGContext, bounds: CGRect, color: CGColor, inset: Insets, align: Align, backingScale: CGFloat = 1, selection: (range: NSRange, color: CGColor)? = nil, spoiler: TextBox.SpoilerMode = .hidden) {
+    static func drawText(_ box: TextBox, in ctx: CGContext, bounds: CGRect, color: CGColor, inset: Insets, align: Align, backingScale: CGFloat = 1, selection: (range: NSRange, color: CGColor)? = nil, spoiler: TextBox.SpoilerMode = .hidden, onEmptyCanvas: Bool = false, within lines: ClosedRange<CGFloat>? = nil) {
         let o = origin(box, bounds: bounds, inset: inset, align: align)
         ctx.translateBy(x: bounds.minX + o.x, y: bounds.minY + o.y)
-        box.draw(in: ctx, color: color, height: box.size.height, backingScale: backingScale, selection: selection, spoiler: spoiler, isolated: true)
+        box.draw(in: ctx, color: color, height: box.size.height, backingScale: backingScale, selection: selection, spoiler: spoiler, isolated: true, onEmptyCanvas: onEmptyCanvas, within: lines)
     }
 
     private func updateReveal(_ overlay: RevealLayer, box: TextBox, key: TextRasterizer.Key) {
@@ -1688,11 +2144,15 @@ final class TextLayer: LoomLayer {
         if emoji.isEmpty { renderer?.emojiLayers.add(self) }
         while emoji.count > items.count { removeSlot(emoji.removeLast()) }
         var needsPlaybackCheck = false
+        emojiBounds = .null
         for (i, item) in items.enumerated() {
             let frame = item.rect.offsetBy(dx: o.x, dy: o.y)
-            if i == emoji.count {
-                let l = CALayer()
-                l.contentsGravity = .resize
+            emojiBounds = emojiBounds.union(frame)
+            let isNew = i == emoji.count
+            let firstMedia = isNew ? renderer?.images?.inlineMedia(item.id, size: frame.size, tint: tint) : nil
+            if isNew {
+                let l = firstMedia?.layer ?? CALayer()
+                if firstMedia == nil { l.contentsGravity = .resize }
                 addSublayer(l)
                 emoji.append(EmojiSlot(layer: l))
             }
@@ -1723,12 +2183,14 @@ final class TextLayer: LoomLayer {
                 old.hosted(in: nil)
                 emoji[i].playable = false
             }
-            if let media = renderer?.images?.inlineMedia(item.id, size: frame.size, tint: tint) {
+            if let media = isNew ? firstMedia : renderer?.images?.inlineMedia(item.id, size: frame.size, tint: tint) {
                 let m = media.layer
-                m.contentsScale = contentsScale
-                m.frame = frame
-                replaceSublayer(l, with: m)
-                media.hosted(in: renderer?.mediaOwnerView)
+                if !isNew {
+                    m.contentsScale = contentsScale
+                    m.frame = frame
+                    replaceSublayer(l, with: m)
+                }
+                media.hosted(in: renderer?.mediaOwnerView?.appKitView)
                 key.scale = nil
                 key.tint = tint
                 emoji[i] = EmojiSlot(layer: m, key: key, media: media)
@@ -1760,7 +2222,7 @@ final class TextLayer: LoomLayer {
                 let generation = emoji[i].generation
                 var loading = true
                 request = source.loadImage(name, size: frame.size, scale: contentsScale) { [weak self, weak target] image, _ in
-                    guard !loading, LoomFrameCommit.queuesHostWork else {
+                    guard !loading, LoomFrameCommit.queuesHostWork || LoomFrameCommit.waitsForFrame() else {
                         self?.setEmojiImage(image, on: target, at: i, generation: generation)
                         return
                     }
@@ -1793,23 +2255,28 @@ final class TextLayer: LoomLayer {
     var hasInlineMedia: Bool { emoji.contains { $0.media != nil } }
 
     func updateInlinePlayback(visible: CGRect?, in root: CALayer) {
+        let shared = sharedEmojiVisibility(visible, in: root)
         for i in emoji.indices {
+            if let shared, shared == emoji[i].playable { continue }
             guard let media = emoji[i].media, !emoji[i].concealed else { continue }
-            var playable = false
-            if let visible {
-                let rect = convert(emoji[i].layer.frame, to: root)
-                playable = rect.intersects(visible)
-            }
+            let playable = shared ?? visible.map { convert(emoji[i].layer.frame, to: root).intersects($0) } ?? false
             guard playable != emoji[i].playable else { continue }
             emoji[i].playable = playable
             media.setPlayable(playable)
         }
     }
 
+    private func sharedEmojiVisibility(_ visible: CGRect?, in root: CALayer) -> Bool? {
+        guard let visible else { return false }
+        let rect = convert(emojiBounds, to: root).insetBy(dx: -0.01, dy: -0.01)
+        if visible.contains(rect) { return true }
+        return rect.intersects(visible) ? nil : false
+    }
+
     func dropEmoji() { removeEmoji() }
 
-    func rehostEmoji(in view: NSView?) {
-        for slot in emoji { slot.media?.hosted(in: view) }
+    func rehostEmoji(in view: LoomHost?) {
+        for slot in emoji { slot.media?.hosted(in: view?.appKitView) }
     }
 
     private func removeSlot(_ slot: EmojiSlot) {
@@ -1894,7 +2361,7 @@ final class TextLayer: LoomLayer {
     }
 }
 
-final class LiveTextLayer: CALayer {
+final class LiveTextLayer: LoomMotionLayer {
     struct Key: Equatable {
         let box: UInt64
         let ink: Int
@@ -1994,10 +2461,9 @@ final class LiveTextLayer: CALayer {
                 ctx.translateBy(x: 0, y: CGFloat(height))
                 ctx.scaleBy(x: scale, y: -scale)
                 ctx.translateBy(x: offset.x, y: offset.y)
-                box.draw(in: ctx, color: color, height: box.size.height, backingScale: scale, isolated: true)
+                box.draw(in: ctx, color: color, height: box.size.height, backingScale: scale, isolated: true, onEmptyCanvas: true)
             }
-            let bytes = LoomBitmap.rowBytes(width) * height
-            if bytes >= 16 << 10 && bytes < LoomBitmap.ownedLimit {
+            if LoomBitmap.rowBytes(width) * height < LoomBitmap.ownedLimit {
                 return LoomBitmap.draw(width: width, height: height, space: space, shareStride: true, paint)
             }
             guard let ctx = LoomRasterSpace.context(width: width, height: height, space: space) else { return nil }
@@ -2053,6 +2519,11 @@ final class ImageLayer: LoomLayer {
     private static let iconFadeKey = "loomIconFadeIn"
 
     weak var imageRenderer: Renderer?
+    private var picture = LoomSourceImageState<CGImage>()
+    var postponed: (key: LoomSourceImageKey, resized: Bool)? {
+        get { picture.postponed }
+        set { picture.postponed = newValue }
+    }
 
     func updateViewportPriority(_ visible: Bool) -> Bool {
         request?.setViewportPriority(visible) == true
@@ -2087,21 +2558,8 @@ final class ImageLayer: LoomLayer {
         for comp in c.components ?? [] { v = v &* 1_000_003 &+ UInt64(max(0, min(1, comp)) * 65535) }
         return v
     }
-    struct SourceKey: Hashable {
-        let name: String
-        let width: CGFloat
-        let height: CGFloat
-        let scale: CGFloat
-        let options: LoomImageOptions?
-        var space: CGColorSpace? = nil
-        var tint: UInt64? = nil
-        var gray = false
-        var greyTint = false
-
-        var hasBakedBlur: Bool { (options?.blur ?? 0) > 0 }
-    }
     private var plainKey: RenderKey?
-    private(set) var sourceKey: SourceKey?
+    var sourceKey: LoomSourceImageKey? { picture.key }
     private var sourceTint: CGColor?
 
     struct Fixed {
@@ -2127,14 +2585,10 @@ final class ImageLayer: LoomLayer {
     private var generation = 0
     private var deliveredNow = false
     private(set) var offersShown = true
-    private var firstName: String?
-    private var kept: (image: CGImage?, animated: Bool)?
-    private(set) var released = false
-    private var releasedThumbnail: CGImage?
-    private var fadesFromThumbnail = false
-    private(set) var swapFade: Double = 0
+    var released: Bool { picture.released }
+    var swapFade: Double { picture.swapFade }
 
-    var isSourceBacked: Bool { sourceKey != nil }
+    var isSourceBacked: Bool { picture.key != nil }
 
     var stateImage: String?
     var stateTint: CGColor?
@@ -2148,25 +2602,19 @@ final class ImageLayer: LoomLayer {
 
     func reset(keepContents: Bool = false) {
         endRequest()
-        firstName = nil
-        kept = nil
+        picture = .init()
         if plainKey != nil, contentsCenter != ImageLayer.fullCenter { contentsCenter = ImageLayer.fullCenter }
         fixed = nil
         plainKey = nil
-        sourceKey = nil
         if !keepContents, contents != nil { contents = nil }
         bakesTransforms = false
         stateImage = nil
         stateTint = nil
         shownTint = nil
-        released = false
-        releasedThumbnail = nil
-        fadesFromThumbnail = false
-        swapFade = 0
     }
 
     var releasableImage: CGImage? {
-        guard isSourceBacked, !released, swapFade == 0, source != nil, let shown = contents else { return nil }
+        guard picture.canRelease, source != nil, let shown = contents else { return nil }
         let object = shown as AnyObject
         guard CFGetTypeID(object) == CGImage.typeID else { return nil }
         return (object as! CGImage)
@@ -2177,33 +2625,30 @@ final class ImageLayer: LoomLayer {
         endRequest()
         removeAnimation(forKey: "contents")
         contents = nil
-        released = true
-        releasedThumbnail = thumbnail
+        picture.release(showing: thumbnail)
         return true
     }
 
     func restoreContents() {
         guard released else { return }
-        let fallback = releasedThumbnail
-        released = false
-        releasedThumbnail = nil
+        let fallback = picture.restore()
         guard let e = owner, let source, source.handles(e.style.image) else {
             contents = fallback
             return
         }
         plainKey = nil
-        sourceKey = nil
+        picture.key = nil
         load(e, from: source, tint: sourceTint)
         guard contents == nil, let thumbnail = source.thumbnailImage(e.style.image, size: bounds.size, scale: contentsScale).map({ image in sourceTint.flatMap { ImageLayer.tinted(image, $0, grey: e.style.greyTint) } ?? (e.style.linearGray ? LoomLinearGray.image(image) : image) }) ?? fallback else { return }
         contents = thumbnail
-        fadesFromThumbnail = true
+        picture.fadesFromThumbnail = true
     }
 
     func reloadThemed(_ e: Element, theme: LoomTheme) {
         if let source, source.handles(stateImage ?? e.style.image) { return }
         fixed = nil
         plainKey = nil
-        sourceKey = nil
+        picture.key = nil
         configure(e, theme: theme)
     }
 
@@ -2235,7 +2680,7 @@ final class ImageLayer: LoomLayer {
         }
     }
 
-    static func clips(_ mode: String) -> Bool { mode == "center" || mode == "fill" || mode == "aspectFill" }
+    static func clips(_ mode: String) -> Bool { LoomImageTransform.clips(mode) }
 
     static func options(_ e: Element) -> LoomImageOptions {
         let s = e.style
@@ -2272,24 +2717,22 @@ final class ImageLayer: LoomLayer {
             hasFilters = false
         }
         let space = sourceRasterSpace(e, source)
-        let k = SourceKey(name: name, width: size.width, height: size.height, scale: scale, options: transforms ? options : nil, space: space, tint: tint.map(ImageLayer.colorKey), gray: e.style.linearGray, greyTint: e.style.greyTint)
-        guard k != sourceKey else { return }
-        let recoloured = sourceKey.map { $0.gray != k.gray || $0.tint != k.tint || $0.greyTint != k.greyTint } ?? false
-        offersShown = sourceKey.map { $0.gray == k.gray && $0.greyTint == k.greyTint } ?? true
-        defer { offersShown = true }
+        let k = LoomSourceImageKey(name: name, width: size.width, height: size.height, scale: scale, options: transforms ? options : nil, space: space, tint: tint.map(ImageLayer.colorKey), gray: e.style.linearGray, greyTint: e.style.greyTint)
+        guard k != sourceKey else {
+            picture.postponed = nil
+            return
+        }
+        guard !postpones(k, from: source, tint: tint) else { return }
         let sameContent = contents != nil && sourceKey.map { source.contentIdentity($0.name) == source.contentIdentity(name) } == true
-        let hideClearImage = k.hasBakedBlur && sourceKey?.hasBakedBlur != true
-        var resampling = sameContent && !hideClearImage && sourceKey?.scale != scale
-        let fade = resampling ? 0 : hostedSwapFade(e, to: name, sameContent: sameContent)
-        if isSourceBacked || plainKey != nil, !sameContent || hideClearImage { removeAnimation(forKey: "contents") }
+        let change = picture.change(to: k, hasPicture: contents != nil, sameContent: sameContent, crossfade: e.style.crossfadesHosted ? e.style.crossfade : nil)
+        offersShown = change.offersPicture
+        defer { offersShown = true }
+        if isSourceBacked || plainKey != nil, change.endsFade { removeAnimation(forKey: "contents") }
         if plainKey != nil, animation(forKey: "opacity")?.value(forKey: Self.iconFadeKey) as? Bool == true {
             removeAnimation(forKey: "opacity")
         }
-        let first = sourceKey?.name == name && !hideClearImage && !recoloured ? firstName : nil
-        reset(keepContents: !hideClearImage)
-        firstName = first
-        sourceKey = k
-        swapFade = fade
+        reset(keepContents: change.keepsPicture)
+        picture.start(change)
         sourceTint = tint
         guard size.width > 0, size.height > 0 else {
             contents = nil
@@ -2297,20 +2740,13 @@ final class ImageLayer: LoomLayer {
         }
         let handedOff = imageRenderer?.handedOffImage(for: k, source: source)
         if let previous = handedOff {
-            if fade > 0 {
-                crossfade(fade)
-                swapFade = 0
-            }
+            if let fade = picture.takeOver() { crossfade(fade) }
             contents = previous
-            firstName = name
         }
         let g = generation
         deliveredNow = false
         let deliver: (CGImage?, Bool) -> Void = { [weak self] image, animated in
-            guard let self = self, self.generation == g else { return }
-            guard image != nil || !resampling else { return }
-            let animated = animated && !resampling
-            resampling = false
+            guard let self = self, self.generation == g, let animated = self.picture.accept(hasImage: image != nil, animated: animated) else { return }
             let loading = LoomImageLoad.loading === self
             if loading {
                 self.deliveredNow = true
@@ -2319,7 +2755,7 @@ final class ImageLayer: LoomLayer {
             let shade = k.gray && tint == nil ? image.map(LoomLinearGray.image) : image
             let drawn = space.flatMap { space in shade.map { LoomRasterSpace.drawn($0, space: space) } } ?? shade
             let image = tint.flatMap { tint in drawn.flatMap { ImageLayer.tinted($0, tint, grey: k.greyTint) } } ?? drawn
-            guard !loading, LoomFrameCommit.queuesHostWork else {
+            guard !loading, LoomFrameCommit.queuesHostWork || LoomFrameCommit.waitsForFrame() else {
                 self.applyLoaded(image, animated: animated)
                 return
             }
@@ -2334,13 +2770,25 @@ final class ImageLayer: LoomLayer {
         request = transforms ? source.loadImage(name, size: size, scale: scale, options: options, update: deliver) : source.loadImage(name, size: size, scale: scale, update: deliver)
         (LoomImageLoad.loading, LoomImageLoad.offered) = outer
         if request?.tracksViewportPriority == true { imageRenderer?.trackImagePriority(self) }
-        if !deliveredNow, handedOff == nil, !sameContent, fade == 0, generation == g, contents != nil { contents = nil }
+        if !deliveredNow, handedOff == nil, change.clearsWhilePending, generation == g, contents != nil { contents = nil }
     }
 
-    private func hostedSwapFade(_ e: Element, to name: String, sameContent: Bool) -> Double {
-        guard e.style.crossfadesHosted, contents != nil, let shown = sourceKey?.name else { return 0 }
-        if shown == name { return swapFade }
-        return sameContent && swapFade == 0 ? 0 : e.style.crossfade
+    private func postpones(_ k: LoomSourceImageKey, from source: LoomImageSource, tint: CGColor?) -> Bool {
+        guard let renderer = imageRenderer, renderer.postponesImages else { return false }
+        switch picture.turn(of: k, hasPicture: contents != nil) {
+        case .loads: return false
+        case .waits: break
+        case .dependsOnHandoff:
+            if let previous = renderer.handedOffResize(for: k, source: source) {
+                contents = previous.contents
+                picture.borrow(previous.key, for: k)
+                sourceTint = tint
+            } else {
+                guard renderer.distantImagesResize, renderer.handedOffImage(for: k, source: source) == nil else { return false }
+            }
+        }
+        if picture.wait(for: k) { renderer.postpone(self) }
+        return true
     }
 
     override func layoutSublayers() {
@@ -2349,22 +2797,12 @@ final class ImageLayer: LoomLayer {
     }
 
     func applyLoaded(_ image: CGImage?, animated: Bool) {
-        if owner?.style.holdsFirst == true, paintedContents != nil, let firstName, firstName == sourceKey?.name {
-            kept = (image, animated)
-            return
-        }
-        if image != nil { firstName = sourceKey?.name }
-        let fromThumbnail = fadesFromThumbnail
-        fadesFromThumbnail = false
-        let swapDuration = image == nil ? 0 : swapFade
-        if image != nil { swapFade = 0 }
-        if image != nil, let renderer = imageRenderer, renderer.imagesReleased { (renderer.hostView as? LoomView)?.rearmImageRelease() }
-        if image == nil {
-            removeAnimation(forKey: "contents")
-        } else if animated || fromThumbnail || swapDuration > 0 {
-            let fade = CABasicAnimation(keyPath: "contents")
-            fade.duration = swapDuration > 0 ? swapDuration : 0.2
-            add(fade, forKey: "contents")
+        switch picture.arrive(image, animated: animated, holdsFirst: owner?.style.holdsFirst == true && paintedContents != nil) {
+        case .held: return
+        case .cleared: removeAnimation(forKey: "contents")
+        case let .shown(fade):
+            if let renderer = imageRenderer, renderer.imagesReleased { (renderer.hostView as? LoomView)?.rearmImageRelease() }
+            if let fade { crossfade(fade) }
         }
         if animating {
             CATransaction.begin()
@@ -2377,6 +2815,7 @@ final class ImageLayer: LoomLayer {
         if LoomShaders.live > 0 { LoomShaders.contentsChanged() }
         LoomNativeSnapshotState.contentsChanged()
         LoomPanelContents.contentsChanged()
+        LoomMetalGlass.contentsChanged()
     }
 
     static func image(for e: Element, size frame: CGSize, theme: LoomTheme, scale: CGFloat) -> CGImage? {
@@ -2446,10 +2885,7 @@ final class ImageLayer: LoomLayer {
         }
         if let source = source, source.handles(e.style.image) {
             load(e, from: source, tint: stateTint ?? ImageLayer.ownTint(e, theme: theme))
-            if !e.style.holdsFirst, let kept {
-                self.kept = nil
-                applyLoaded(kept.image, animated: false)
-            }
+            if !e.style.holdsFirst, let held = picture.letGo() { applyLoaded(held.image, animated: false) }
             return
         }
         bakesTransforms = false
@@ -2589,10 +3025,9 @@ final class ImageLayer: LoomLayer {
         guard let (pw, ph) = LoomRuntimeLimits.bitmap(width: size.width, height: size.height, scale: scale, rounding: .towardZero),
               !symbolsOnly || pw * ph <= 512 * 512 else { return (nil, true) }
         let scheme = name.utf8.contains(58)
-        var image: NSImage? = symbolsOnly || scheme ? nil : icons?.image(named: name)
+        var image: LoomImage? = symbolsOnly || scheme ? nil : icons?.image(named: name)
         if image == nil, #available(macOS 11.0, *), !scheme, isSymbolName(name) {
-            let config = NSImage.SymbolConfiguration(pointSize: symbolSize > 0 ? symbolSize : min(size.width, size.height) * 0.8, weight: LoomTheme.weight(weight ?? "regular"))
-            image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+            image = LoomImage(symbol: name, size: symbolSize > 0 ? symbolSize : min(size.width, size.height) * 0.8, weight: LoomTheme.weight(weight ?? "regular"))
         }
         if symbolsOnly && image == nil { return (nil, true) }
         let symbol = image != nil
@@ -2605,10 +3040,7 @@ final class ImageLayer: LoomLayer {
         let canvas = pixels ? CGRect(x: 0, y: 0, width: pw, height: ph) : CGRect(origin: .zero, size: size)
         if let img = image {
             let r = pixels ? canvas : LoomSymbolStyle.drawRect(natural: img.size, in: size, shrinkOnly: symbolSize > 0)
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-            img.draw(in: r)
-            NSGraphicsContext.restoreGraphicsState()
+            img.draw(in: r, of: ctx)
             if !original || symbol {
                 ctx.setBlendMode(.sourceIn)
                 ctx.setFillColor(color)
@@ -2677,7 +3109,7 @@ enum LoomSwitchMotion {
         return LoomTheme.rgb(0x8a8a8a, c.alpha)
     }
 
-    static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    static var reduceMotion: Bool { LoomMotionPreferences.reduceMotion }
 }
 
 final class ToggleLayer: LoomLayer {
@@ -2854,8 +3286,7 @@ final class ToggleLayer: LoomLayer {
             self.lens = nil
             lens.reset()
             lens.root.removeFromSuperlayer()
-        } else if enabled, lens == nil, let runtime = LoomLensRuntime.shared {
-            let created = LoomLensLayers(runtime: runtime)
+        } else if enabled, lens == nil, let created = LoomLensLayers.make() {
             lens = created
             lensHost.addSublayer(created.root)
             created.layoutHost(lensHost.bounds)
@@ -2952,22 +3383,19 @@ final class BarLayer: LoomLayer {
             configure(e, style: s, theme: theme())
             return
         }
-        let span = s.maxValue - s.minValue
-        fraction = CGFloat(span > 0 ? max(0, min(1, (s.value - s.minValue) / span)) : 0)
+        fraction = LoomSliderLayout.fraction(of: s.value, from: s.minValue, to: s.maxValue)
         let width = max(0, lw)
         lineWidth = width
         bar.motion(playback: s.playback, fraction: fraction, lineWidth: width, bounds: bounds, scale: contentsScale, curve: curve)
     }
 
     func configure(_ e: Element, style s: ElementStyle, theme: LoomTheme) {
-        let span = s.maxValue - s.minValue
-        let low = s.minValue
-        fraction = CGFloat(span > 0 ? max(0, min(1, (s.value - low) / span)) : 0)
+        fraction = LoomSliderLayout.fraction(of: s.value, from: s.minValue, to: s.maxValue)
         hasKnob = e.kind == .slider
         lineWidth = e.kind == .slider ? s.lineWidth.map { max(0, $0) } : nil
         verticalPadding = e.kind == .slider && s.vertical ? s.padding : nil
         knobSize = e.kind == .slider && lineWidth == nil && verticalPadding == nil ? s.knob : nil
-        originFraction = knobSize == nil ? nil : s.origin.map { CGFloat(span > 0 ? max(0, min(1, ($0 - low) / span)) : 0) }
+        originFraction = knobSize == nil ? nil : s.origin.map { LoomSliderLayout.fraction(of: $0, from: s.minValue, to: s.maxValue) }
         if let lw = lineWidth, s.linear != .null {
             let bar = linear ?? LoomLinearBar()
             if linear == nil {
@@ -3000,7 +3428,11 @@ final class BarLayer: LoomLayer {
             trackPainted = trackColor
         }
         if linear != nil { resetLinear() }
-        if hasKnob && knob.superlayer == nil { addSublayer(knob) }
+        if !hasKnob {
+            knob.removeFromSuperlayer()
+        } else if knob.superlayer == nil {
+            addSublayer(knob)
+        }
         layoutContent()
     }
 
@@ -3020,6 +3452,7 @@ final class BarLayer: LoomLayer {
             return
         }
         if verticalPadding != nil {
+            if knobShape != nil { resetKnob() }
             layoutVertical()
             return
         }
@@ -3034,11 +3467,9 @@ final class BarLayer: LoomLayer {
             return
         }
         linearShape = nil
-        let trackH: CGFloat = hasKnob ? 4 : bounds.height
-        let y = (bounds.height - trackH) / 2
-        let w = bounds.width * fraction
+        let layout = LoomSliderLayout(hasKnob ? .plain : .bar, in: bounds.size, fraction: fraction)
         if let p = plainShape, p.size == bounds.size, p.knob == hasKnob, fill.superlayer === self {
-            if p.fill == w { return }
+            if p.fill == layout.fill.width { return }
         } else {
             if hasKnob {
                 knob.contents = nil
@@ -3052,18 +3483,15 @@ final class BarLayer: LoomLayer {
                 fill.cornerCurve = .circular
                 track.cornerCurve = .circular
             }
-            fill.cornerRadius = trackH / 2
-            fill.position = CGPoint(x: 0, y: y)
-            track.frame = CGRect(x: 0, y: y, width: bounds.width, height: trackH)
-            track.cornerRadius = trackH / 2
+            fill.cornerRadius = layout.track.height / 2
+            fill.position = layout.fill.origin
+            track.frame = layout.track
+            track.cornerRadius = layout.track.height / 2
             if hasKnob { knob.cornerRadius = bounds.height / 2 }
         }
-        plainShape = (bounds.size, hasKnob, w)
-        fill.bounds = CGRect(x: 0, y: 0, width: w, height: trackH)
-        if hasKnob {
-            let d = bounds.height
-            knob.frame = CGRect(x: max(0, min(bounds.width - d, w - d / 2)), y: 0, width: d, height: d)
-        }
+        plainShape = (bounds.size, hasKnob, layout.fill.width)
+        fill.bounds = CGRect(origin: .zero, size: layout.fill.size)
+        if let place = layout.knob { knob.frame = place }
     }
 
     func verticalGeometry() -> (knob: CGFloat, top: CGFloat, length: CGFloat, content: CGRect)? {
@@ -3078,10 +3506,7 @@ final class BarLayer: LoomLayer {
         return (v * s).rounded() / s
     }
 
-    func knobFraction(atX x: CGFloat) -> CGFloat {
-        guard let d = knobSize else { return max(0, min(1, x / max(1, bounds.width))) }
-        return max(0, min(1, (x - d / 2) / max(1, bounds.width - d)))
-    }
+    func knobFraction(atX x: CGFloat) -> CGFloat { LoomSliderLayout.fraction(atX: x, width: bounds.width, knob: knobSize) }
 
     private func resetKnob() {
         knobShape = nil
@@ -3097,7 +3522,6 @@ final class BarLayer: LoomLayer {
     private func layoutKnob(_ d: CGFloat) {
         plainShape = nil
         linearShape = nil
-        let trackH: CGFloat = 2
         let shape = CGSize(width: d, height: bounds.height)
         if knobShape != shape {
             knobShape = shape
@@ -3113,31 +3537,27 @@ final class BarLayer: LoomLayer {
             knob.cornerRadius = 0
             knob.shadowOpacity = 0
         }
-        let trackFrame = CGRect(x: d / 2, y: ((bounds.height - trackH) / 2).rounded(.down), width: max(1, bounds.width - d), height: trackH)
-        if track.frame != trackFrame { track.frame = trackFrame }
-        let current = trackFrame.minX + trackFrame.width * fraction
-        let start = originFraction.map { trackFrame.minX + trackFrame.width * $0 } ?? trackFrame.minX
-        let fillFrame = CGRect(x: min(start, current), y: trackFrame.minY, width: abs(current - start), height: trackH)
-        if fill.frame != fillFrame { fill.frame = fillFrame }
-        if originFraction != nil {
+        let layout = LoomSliderLayout(.knob(d), in: bounds.size, fraction: fraction, origin: originFraction)
+        if track.frame != layout.track { track.frame = layout.track }
+        if fill.frame != layout.fill { fill.frame = layout.fill }
+        if let place = layout.tick {
             let t = tick ?? CALayer()
             if tick == nil {
                 tick = t
                 t.backgroundColor = fillPainted
                 insertSublayer(t, below: knob)
             }
-            let tickFrame = CGRect(x: start - 2, y: ((bounds.height - 12) / 2).rounded(.down), width: 4, height: 12)
-            if t.frame != tickFrame { t.frame = tickFrame }
+            if t.frame != place { t.frame = place }
         } else if let t = tick {
             t.removeFromSuperlayer()
             tick = nil
         }
+        guard let place = layout.knob else { return }
         let scale = max(1, contentsScale)
-        let x = current - d / 2
-        let snapped = (x * scale).rounded(.down) / scale
-        let shift = ((x - snapped) * scale * 16).rounded() / 16
+        let snapped = (place.minX * scale).rounded(.down) / scale
+        let shift = ((place.minX - snapped) * scale * 16).rounded() / 16
         let pad = BarLayer.knobPad
-        let knobFrame = CGRect(x: snapped - pad, y: ((bounds.height - d) / 2).rounded(.down) - pad, width: d + pad * 2 + 1 / scale, height: d + pad * 2)
+        let knobFrame = CGRect(x: snapped - pad, y: place.minY - pad, width: d + pad * 2 + 1 / scale, height: d + pad * 2)
         if knob.frame != knobFrame { knob.frame = knobFrame }
         if knob.contentsScale != contentsScale { knob.contentsScale = contentsScale }
         let clipLeft = max(0, -knobFrame.minX), clipRight = max(0, knobFrame.maxX - bounds.width)
@@ -3237,15 +3657,12 @@ final class BarLayer: LoomLayer {
             knob.backgroundColor = nil
             knob.shadowOpacity = 0
         }
-        let y = pixelFloor((bounds.height - lineWidth) / 2)
-        let w = pixelFloor(bounds.width * fraction)
-        let trackFrame = CGRect(x: 0, y: y, width: bounds.width, height: lineWidth)
-        if track.frame != trackFrame { track.frame = trackFrame }
-        let fillFrame = CGRect(x: 0, y: 0, width: w, height: lineWidth)
+        let layout = LoomSliderLayout(.line(lineWidth), in: bounds.size, fraction: fraction, scale: contentsScale)
+        if track.frame != layout.track { track.frame = layout.track }
+        let fillFrame = CGRect(origin: .zero, size: layout.fill.size)
         if fill.frame != fillFrame { fill.frame = fillFrame }
         let d = bounds.height
-        let knobFrame = CGRect(x: max(0, min(w - d / 2, bounds.width - d)), y: 0, width: d, height: d)
-        if knob.frame != knobFrame { knob.frame = knobFrame }
+        if let place = layout.knob, knob.frame != place { knob.frame = place }
         if knob.contentsScale != contentsScale { knob.contentsScale = contentsScale }
         guard let colors = knobColors else { return }
         if let drawn = knobDrawn, knob.contents != nil, drawn.d == d, drawn.scale == contentsScale, drawn.ring == colors.ring, drawn.disc == colors.disc { return }
@@ -3269,37 +3686,18 @@ final class BarLayer: LoomLayer {
         knobs.set(key, image)
         return image
     }
-
-    func trackFrame() -> CGRect {
-        CGRect(x: 0, y: (bounds.height - (hasKnob ? 4 : bounds.height)) / 2, width: bounds.width, height: hasKnob ? 4 : bounds.height)
-    }
 }
 
 final class SpinnerLayer: LoomLayer {
-    static let step = SpinnerDrawing.stepInterval
-    private static var frameCache: [SpinnerKey: [CGImage]] = [:]
-    private static var phases: [ObjectIdentifier: CFTimeInterval] = [:]
+    private static var frameCache = LoomSpinnerFrames<CGImage>()
+    private static var phases = LoomSpinnerPhases<ObjectIdentifier>()
     private var color: CGColor?
     private var phaseStart: CFTimeInterval = 0
-    private var key: SpinnerKey?
-
-    struct SpinnerKey: Hashable {
-        let color: UInt64
-        let width: CGFloat
-        let height: CGFloat
-        let scale: CGFloat
-    }
+    private var run = LoomSpinnerRun()
 
     override func configure(_ e: Element, theme: LoomTheme) {
         color = theme.color(e.style.foreground ?? e.style.tint, default: "text")
-        let id = ObjectIdentifier(e)
-        if let start = SpinnerLayer.phases[id] {
-            phaseStart = start
-        } else {
-            if SpinnerLayer.phases.count > 64 { SpinnerLayer.phases.removeAll() }
-            phaseStart = convertTime(CACurrentMediaTime(), from: nil)
-            SpinnerLayer.phases[id] = phaseStart
-        }
+        phaseStart = SpinnerLayer.phases.start(of: ObjectIdentifier(e), now: convertTime(CACurrentMediaTime(), from: nil))
         updateFins()
     }
 
@@ -3309,48 +3707,27 @@ final class SpinnerLayer: LoomLayer {
         removeAnimation(forKey: "spin")
         contents = nil
         color = nil
-        key = nil
+        run.stop()
     }
 
     private func updateFins() {
         guard let color = color else { return }
-        let k = SpinnerKey(color: ImageLayer.colorKey(color), width: bounds.width, height: bounds.height, scale: contentsScale)
-        if k == key, let a = animation(forKey: "spin"), a.beginTime == phaseStart { return }
-        key = k
-        guard let frames = SpinnerLayer.frames(k, color: color) else {
+        let key = LoomSpinnerKey(color: ImageLayer.colorKey(color), width: bounds.width, height: bounds.height, scale: contentsScale)
+        guard run.restarts(key, isRunning: animation(forKey: "spin")?.beginTime == phaseStart) else { return }
+        guard let frames = SpinnerLayer.frames(key, color: color) else {
             removeAnimation(forKey: "spin")
             contents = nil
             return
         }
-        contents = frames[0]
-        let a = CAKeyframeAnimation(keyPath: "contents")
-        a.values = frames
-        a.calculationMode = .discrete
-        a.keyTimes = (0...frames.count).map { NSNumber(value: Double($0) / Double(frames.count)) }
-        a.duration = SpinnerLayer.step * Double(frames.count)
-        a.repeatCount = .infinity
-        a.beginTime = phaseStart
-        a.isRemovedOnCompletion = false
-        if #available(macOS 12.0, *) {
-            a.preferredFrameRateRange = CAFrameRateRange(minimum: 25, maximum: 25, preferred: 25)
-        }
-        add(a, forKey: "spin")
+        spin(frames, from: phaseStart)
     }
 
     static func purgeFrames() {
         frameCache.removeAll()
     }
 
-    static func frames(_ k: SpinnerKey, color: CGColor) -> [CGImage]? {
-        if let cached = frameCache[k] { return cached }
-        var result: [CGImage] = []
-        for phase in 0..<SpinnerDrawing.finCount {
-            guard let image = drawFins(width: k.width, height: k.height, scale: k.scale, color: color, phase: phase) else { return nil }
-            result.append(image)
-        }
-        if frameCache.count >= 16 { frameCache.removeAll() }
-        frameCache[k] = result
-        return result
+    static func frames(_ key: LoomSpinnerKey, color: CGColor) -> [CGImage]? {
+        frameCache.frames(key) { drawFins(width: key.width, height: key.height, scale: key.scale, color: color, phase: $0) }
     }
 
     static func drawFins(width: CGFloat, height: CGFloat, scale: CGFloat, color: CGColor, phase: Int) -> CGImage? {
@@ -3360,10 +3737,28 @@ final class SpinnerLayer: LoomLayer {
         ctx.translateBy(x: 0, y: height)
         ctx.scaleBy(x: 1, y: -1)
         SpinnerDrawing.draw(in: ctx, size: CGSize(width: width, height: height)) { index in
-            let alpha = max(SpinnerDrawing.alpha(at: SpinnerDrawing.finCount - index, phase: phase), SpinnerDrawing.stoppedAlpha)
-            return color.copy(alpha: alpha) ?? color
+            color.copy(alpha: SpinnerDrawing.frameAlpha(fin: index, phase: phase)) ?? color
         }
         return bitmap.makeImage()
+    }
+}
+
+extension CALayer {
+    func spin(_ frames: [CGImage], from start: CFTimeInterval = 0) {
+        let cycle = LoomSpinnerCycle(frames: frames.count)
+        contents = frames[0]
+        let a = CAKeyframeAnimation(keyPath: "contents")
+        a.values = frames
+        a.calculationMode = .discrete
+        a.keyTimes = cycle.keyTimes.map { NSNumber(value: $0) }
+        a.duration = cycle.duration
+        a.repeatCount = .infinity
+        a.beginTime = start
+        a.isRemovedOnCompletion = false
+        if #available(macOS 12.0, *) {
+            a.preferredFrameRateRange = CAFrameRateRange(minimum: LoomSpinnerCycle.framesPerSecond, maximum: LoomSpinnerCycle.framesPerSecond, preferred: LoomSpinnerCycle.framesPerSecond)
+        }
+        add(a, forKey: "spin")
     }
 }
 
@@ -3386,7 +3781,7 @@ final class ScrollLayer: LoomLayer {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             defer { CATransaction.commit() }
-            if bendsBottom, let bend = LoomScrollBend() {
+            if bendsBottom, let bend = LoomScrollBend(portal: LoomLensRuntime.portalType) {
                 self.bend = bend
                 insertSublayer(bend.clip, below: indicator)
                 insertSublayer(bend.edge, below: indicator)
@@ -3414,30 +3809,17 @@ final class ScrollLayer: LoomLayer {
     var glideLead: CGFloat = 0
     var glideBehind: CGFloat = 0
     var glideReach: CGFloat = 0
-    private static let glideOriginKey = "loomGlideOrigin"
-
-    func shiftGlideOrigin(by delta: CGFloat) {
-        let origin = (content.value(forKey: Self.glideOriginKey) as? CGFloat) ?? 0
-        content.setValue(origin + delta, forKey: Self.glideOriginKey)
-    }
-
-    var presentedGlideOffset: CGFloat? {
-        guard let presented = content.presentation() else { return nil }
-        let current = (content.value(forKey: Self.glideOriginKey) as? CGFloat) ?? 0
-        let previous = (presented.value(forKey: Self.glideOriginKey) as? CGFloat) ?? 0
-        return -presented.position.y + current - previous
-    }
     private var appliedOffset = CGPoint.zero
     private var appliedContentSize = CGSize.zero
-    var contentStamp = LoomFollowStamp(serial: 0, at: 0)
+    var contentStamp = LoomFollowStamp.none
     var minimalRevealActive = false
-    weak var pendingRevealFlash: CALayer?
+    weak var pendingRevealFlash: LoomHostLayer?
 
     override func commonInit() {
         super.commonInit()
         masksToBounds = true
         content.anchorPoint = .zero
-        content.actions = ["position": NSNull(), "bounds": NSNull(), "sublayers": NSNull(), Self.glideOriginKey: NSNull()]
+        content.actions = ["position": NSNull(), "bounds": NSNull(), "sublayers": NSNull()]
         indicator.actions = ["position": NSNull(), "bounds": NSNull(), "opacity": NSNull()]
         indicator.cornerRadius = 1.5
         indicator.opacity = 0
@@ -3449,7 +3831,7 @@ final class ScrollLayer: LoomLayer {
 
     override func configure(_ e: Element, theme: LoomTheme) {
         let style = LoomScrollIndicator.style
-        indicator.backgroundColor = (theme.isDark ? style?.night : style?.day) ?? theme.color(nil, default: "secondary").copy(alpha: 0.6)
+        indicator.backgroundColor = (theme.isDark ? style?.night : style?.day) ?? LoomTheme.faded(theme.color(nil, default: "secondary"), to: 0.6)
         if !indicatorExpanded, indicator.cornerRadius != restingRadius { indicator.cornerRadius = restingRadius }
     }
 
@@ -3718,6 +4100,14 @@ final class ScrollLayer: LoomLayer {
         }
     }
 
+    func presentedRect(offset: CGPoint, size: CGSize) -> CGRect {
+        var rect = CGRect(origin: offset, size: size)
+        if let from = revealFrom { rect = rect.union(CGRect(origin: from, size: size)) }
+        if let trail = activeTrail { rect = rect.union(CGRect(x: offset.x, y: trail.lowerBound, width: size.width, height: trail.upperBound - trail.lowerBound + size.height)) }
+        if hasResiduals { rect = rect.union(CGRect(x: offset.x, y: offset.y + residualOffsetY(), width: size.width, height: size.height)) }
+        return rect
+    }
+
     func glideAhead(at y: CGFloat) -> ClosedRange<CGFloat>? {
         guard glideReach != 0 || glideBehind != 0 else { return nil }
         return (y + min(0, glideReach, glideBehind))...(y + max(0, glideReach, glideBehind))
@@ -3749,7 +4139,7 @@ final class ScrollLayer: LoomLayer {
         glideReach = 0
         glideBehind = 0
         clearGlideLead()
-        for key in content.animationKeys() ?? [] where key.hasPrefix(ScrollLayer.residualPrefix) || key.hasPrefix(LoomView.revealKey) {
+        for key in content.animationKeys() ?? [] where key.hasPrefix(ScrollLayer.residualPrefix) || key.hasPrefix(LoomRevealMotion.key) {
             content.removeAnimation(forKey: key)
             mirror?.removeAnimation(forKey: key)
             followHub?.note(self)
@@ -3863,6 +4253,14 @@ public enum LoomScrollIndicator {
     public static var style: Style?
 }
 
+final class LetterLayer: CALayer {
+    override func action(forKey event: String) -> CAAction? { NSNull() }
+}
+
+final class LoomBakedGlassLayer: CALayer {
+    override func action(forKey event: String) -> CAAction? { NSNull() }
+}
+
 open class SimpleLayer: CALayer {
     public var didEnterHierarchy: (() -> Void)?
     public var didExitHierarchy: (() -> Void)?
@@ -3910,4 +4308,53 @@ open class SimpleLayer: CALayer {
         super.draw(in: ctx)
         onDraw?(self, ctx)
     }
+}
+
+public final class LoomLayerHostRootLayer: CALayer {
+    weak var host: LoomLayerHost?
+    fileprivate var foreground: CALayer?
+
+    public override func layoutSublayers() {
+        super.layoutSublayers()
+        host?.rootLayerDidLayout()
+    }
+}
+
+extension LoomLayerHost {
+    public var foreground: CALayer {
+        if let plane = layer.foreground { return plane }
+        let plane = LoomPlaneLayer.make()
+        plane.anchorPoint = .zero
+        layer.foreground = plane
+        renderer.raisedClipsToRoot = false
+        renderer.raisedHost = { [weak plane] in plane }
+        rebuild()
+        return plane
+    }
+}
+
+open class LoomDocumentLayer: CALayer {
+    public var host: LoomLayerHost? {
+        didSet {
+            if host === oldValue { return }
+            oldValue?.layer.removeFromSuperlayer()
+            if let host {
+                host.scale = contentsScale
+                addSublayer(host.layer)
+            }
+        }
+    }
+
+    open override var contentsScale: CGFloat {
+        didSet { host?.scale = contentsScale }
+    }
+
+    public override func display() {}
+
+    public override func draw(in context: CGContext) {
+        guard let host else { return }
+        LoomLayerSnapshot.render(host, in: context)
+    }
+
+    public override class func defaultAction(forKey event: String) -> CAAction? { NSNull() }
 }

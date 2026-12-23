@@ -13,6 +13,14 @@ final class ChartMathTests: XCTestCase {
         XCTAssertEqual(ChartMath.formatScaleNumber(0.006), "0.01")
     }
 
+    func testScaleLabelsMoveToTheNextUnitWhenRoundingReachesAThousand() {
+        XCTAssertEqual(ChartMath.formatScaleNumber(999.96), "1K")
+        XCTAssertEqual(ChartMath.formatScaleNumber(999_960), "1M")
+        XCTAssertEqual(ChartMath.formatScaleNumber(-999_960), "-1M")
+        XCTAssertEqual(ChartMath.formatScaleNumber(999_960_000), "1B")
+        XCTAssertEqual(ChartMath.formatScaleNumber(999_900), "999.9K")
+    }
+
     private final class FixedMeasurer: TextMeasurer {
         func measureText(_ element: Element, maxWidth: CGFloat) -> CGSize { CGSize(width: 40, height: 16) }
         func imageSize(_ element: Element) -> CGSize { CGSize(width: 16, height: 16) }
@@ -97,6 +105,65 @@ final class ChartMathTests: XCTestCase {
         XCTAssertEqual(ChartMath.pieSlices(data: chart, visible: [true, true], range: 0...1, selectedIndex: 1).map(\.sum), [2, 20])
     }
 
+    func testPieSlicesHandleOverflowingSumsNonFiniteValuesAndShortSeries() {
+        let pair = ChartData(x: [0], series: [
+            ChartSeries(id: "a", name: "A", color: nil, darkColor: nil, values: [1e308]),
+            ChartSeries(id: "b", name: "B", color: nil, darkColor: nil, values: [1e308]),
+        ])
+        let pairSlices = ChartMath.pieSlices(data: pair, visible: [true, true], range: 0...1)
+        XCTAssertEqual(pairSlices.count, 2)
+        XCTAssertEqual(pairSlices.map(\.percentText), ["50%", "50%"])
+        XCTAssertEqual(pairSlices[0].fraction, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(pairSlices[1].fraction, 0.5, accuracy: 1e-9)
+
+        let overflowingSingle = ChartData(x: [0, 1], series: [
+            ChartSeries(id: "a", name: "A", color: nil, darkColor: nil, values: [1e308, 1e308]),
+        ])
+        let singleSlices = ChartMath.pieSlices(data: overflowingSingle, visible: [true], range: 0...1)
+        XCTAssertEqual(singleSlices.count, 1)
+        XCTAssertEqual(singleSlices[0].percentText, "100%")
+        XCTAssertEqual(singleSlices[0].fraction, 1.0, accuracy: 1e-9)
+
+        let weighted = ChartData(x: [0], series: [
+            ChartSeries(id: "a", name: "A", color: nil, darkColor: nil, values: [1e100]),
+            ChartSeries(id: "b", name: "B", color: nil, darkColor: nil, values: [3e100]),
+        ])
+        let weightedSlices = ChartMath.pieSlices(data: weighted, visible: [true, true], weights: [1e308, 1e308], range: 0...1)
+        XCTAssertEqual(weightedSlices.map(\.percentText), ["25%", "75%"])
+
+        let nonFinite = ChartData(x: [0, 1], series: [
+            ChartSeries(id: "a", name: "A", color: nil, darkColor: nil, values: [.infinity, 10]),
+        ])
+        let nonFiniteSlices = ChartMath.pieSlices(data: nonFinite, visible: [true], range: 0...1)
+        XCTAssertEqual(nonFiniteSlices.count, 1)
+        XCTAssertEqual(nonFiniteSlices[0].sum, 10)
+        XCTAssertEqual(nonFiniteSlices[0].percentText, "100%")
+
+        let short = ChartData(x: [0, 1, 2], series: [
+            ChartSeries(id: "a", name: "A", color: nil, darkColor: nil, values: [10]),
+        ])
+        let shortSlices = ChartMath.pieSlices(data: short, visible: [true], range: 0...1)
+        XCTAssertEqual(shortSlices.count, 1)
+        XCTAssertEqual(shortSlices[0].sum, 10)
+        XCTAssertEqual(shortSlices[0].percentText, "100%")
+    }
+
+    func testPieSlicesPreserveFiniteWeightedSumWhenWeightReducesOverflow() {
+        let data = ChartData(x: [0, 1], series: [
+            ChartSeries(id: "a", name: "A", color: nil, darkColor: nil, values: [1e308, 1e308]),
+            ChartSeries(id: "b", name: "B", color: nil, darkColor: nil, values: [1e308, 1e308]),
+        ])
+        let slices = ChartMath.pieSlices(data: data, visible: [true, true], weights: [0.5, 0.5], range: 0...1)
+        XCTAssertEqual(slices.count, 2)
+        XCTAssertTrue(slices[0].sum.isFinite)
+        XCTAssertTrue(slices[1].sum.isFinite)
+        XCTAssertEqual(slices[0].sum, 1e308, accuracy: 1e299)
+        XCTAssertEqual(slices[1].sum, 1e308, accuracy: 1e299)
+        XCTAssertEqual(slices.map(\.percentText), ["50%", "50%"])
+        XCTAssertEqual(slices[0].fraction, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(slices[1].fraction, 0.5, accuracy: 1e-9)
+    }
+
     func testBlockMinMaxMatchesBruteForceOnTenThousandPoints() {
         let count = 10_000
         var values: [Double] = []
@@ -130,6 +197,22 @@ final class ChartMathTests: XCTestCase {
         XCTAssertEqual(samples, [0, 2, 3, 5, 6, 8, 9])
         ChartMath.pixelColumnSamples(x: x, y: y, window: 2..<5, lowerX: 0, upperX: 2, columns: 8, into: &samples)
         XCTAssertEqual(samples, [2, 3, 4])
+    }
+
+    func testPixelColumnSamplersHandleNaNXWithoutTrapping() {
+        let x = [0.0, 0.5, .nan, 1.5, 2.0]
+        let y = [1.0, 2.0, 3.0, 4.0, 5.0]
+        var samples: [Int] = []
+        ChartMath.pixelColumnSamples(x: x, y: y, window: x.indices, lowerX: 0, upperX: 2, columns: 2, into: &samples)
+        XCTAssertEqual(samples.first, 0)
+        XCTAssertEqual(samples.last, 4)
+        XCTAssertTrue(zip(samples, samples.dropFirst()).allSatisfy(<))
+
+        var runs: [Range<Int>] = []
+        ChartMath.pixelColumnRuns(x: x, window: x.indices, lowerX: 0, upperX: 2, columns: 2, into: &runs)
+        XCTAssertEqual(runs.first?.lowerBound, 0)
+        XCTAssertEqual(runs.last?.upperBound, 5)
+        XCTAssertTrue(zip(runs, runs.dropFirst()).allSatisfy { $0.upperBound == $1.lowerBound })
     }
 
     func testLineDecimationClipsUnequalArraysWithExtremeBucketCounts() {
@@ -221,14 +304,32 @@ final class ChartMathTests: XCTestCase {
         let series = [a, b, a].map { ChartSeries(id: "", name: "", color: nil, darkColor: nil, values: $0) }
         let data = ChartData(x: (0..<n).map { Double($0) }, series: series)
         for window in [0..<n, 1..<(n - 1), 17..<933, 32..<932, 64..<128, 933..<934] {
-            var peak = 1e-9
+            var peak = 0.0
             for i in window {
                 peak = max(peak, max(0, a[i]) * 0.75 + max(0, b[i]) * 0.5)
             }
             for type in [ChartType.stackedArea, .stackedBars] {
                 let range = ChartMath.visibleYRange(data: data, type: type, visible: [], weights: [0.75, 0.5, 0], window: window, dualAxis: false)
-                XCTAssertEqual(range.left, 0...peak)
+                XCTAssertEqual(range.left, 0...(peak > 0 ? peak : 1))
             }
+        }
+    }
+
+    func testBarsAndStacksWithoutPositiveValuesKeepReadableTicks() {
+        let sep = Locale.current.decimalSeparator ?? "."
+        for values: Value in [[0, 0, 0], [-4, 0, -2]] {
+            let data = ChartData.parse(x: [0, 1, 2], series: [["values": values], ["values": values]])
+            for type in [ChartType.bars, .stackedBars, .stackedArea, .step] {
+                for visible in [[true, true], [true, false], [false, false]] {
+                    let range = ChartMath.visibleYRange(data: data, type: type, visible: visible, window: 0..<3, dualAxis: false).left
+                    let scale = ChartMath.verticalScale(range: range, plotHeight: 180)
+                    XCTAssertEqual(ChartMath.verticalTicks(scale: scale, displayedRange: scale.range).map(\.label),
+                                   ["0", "0\(sep)25", "0\(sep)5", "0\(sep)75"], "\(type) \(visible)")
+                }
+            }
+            let step = ChartMath.visibleYRange(data: data, type: .step, visible: [true, true], window: 0..<3, dualAxis: true)
+            XCTAssertEqual(step.left, 0...1)
+            XCTAssertEqual(step.right, 0...1)
         }
     }
 
@@ -267,6 +368,37 @@ final class ChartMathTests: XCTestCase {
         XCTAssertTrue(ChartMath.verticalTicks(scale: solo.right, displayedRange: solo.right.range).isEmpty)
     }
 
+    func testNarrowRangesKeepAbbreviatedTicksDistinct() {
+        let sep = Locale.current.decimalSeparator ?? "."
+        let million = ChartMath.verticalScale(range: 1_000_000...1_001_000, plotHeight: 350)
+        XCTAssertEqual(ChartMath.verticalTicks(scale: million, displayedRange: million.range).map(\.label),
+                       ["1M", "1\(sep)0002M", "1\(sep)0004M", "1\(sep)0006M", "1\(sep)0008M"])
+        let quarters = ChartMath.verticalScale(range: 1_000_000...1_001_000, plotHeight: 300)
+        XCTAssertEqual(ChartMath.verticalTicks(scale: quarters, displayedRange: quarters.range).map(\.label),
+                       ["1M", "1\(sep)00025M", "1\(sep)0005M", "1\(sep)00075M"])
+        let crossover = ChartMath.verticalScale(range: 999_998...1_000_002, plotHeight: 171)
+        XCTAssertEqual(ChartMath.verticalTicks(scale: crossover, displayedRange: crossover.range).map(\.label),
+                       ["999\(sep)998K", "999\(sep)999K", "1M", "1\(sep)000001M"])
+        let thousands = ChartMath.verticalScale(range: -10_010 ... -10_000, plotHeight: 350)
+        XCTAssertEqual(ChartMath.verticalTicks(scale: thousands, displayedRange: thousands.range).map(\.label),
+                       ["-10\(sep)01K", "-10\(sep)008K", "-10\(sep)006K", "-10\(sep)004K", "-10\(sep)002K"])
+    }
+
+    func testAlreadyDistinctAbbreviatedTicksKeepTheirPrecision() {
+        let scale = ChartMath.verticalScale(range: 123_450_000...123_570_000, plotHeight: 350)
+        let ticks = ChartMath.verticalTicks(scale: scale, displayedRange: scale.range)
+        XCTAssertEqual(ticks.map(\.value), [123_450_000, 123_475_000, 123_500_000, 123_525_000, 123_550_000])
+        XCTAssertEqual(Set(ticks.map(\.label)).count, ticks.count)
+        XCTAssertEqual(ticks.map { $0.label.count }.max(), "123.45M".count)
+    }
+
+    func testNegativeTickLabelsAreShortened() {
+        let thousands = ChartMath.verticalScale(range: -25_000...0, plotHeight: 175)
+        XCTAssertEqual(ChartMath.verticalTicks(scale: thousands, displayedRange: thousands.range).map(\.label), ["-30K", "-20K", "-10K"])
+        let millions = ChartMath.verticalScale(range: -2_500_000...0, plotHeight: 175)
+        XCTAssertEqual(ChartMath.verticalTicks(scale: millions, displayedRange: millions.range).map(\.label), ["-3M", "-2M", "-1M"])
+    }
+
     func testPercentAndCurrencyTickLabels() {
         let pct = ChartMath.verticalScale(range: 0...100, plotHeight: 175, percent: true)
         XCTAssertEqual(ChartMath.verticalTicks(scale: pct, displayedRange: pct.range).map(\.label), ["0", "25", "50", "75", "100"])
@@ -276,6 +408,16 @@ final class ChartMathTests: XCTestCase {
         let usdTicks = ChartMath.verticalTicks(scale: ton, displayedRange: ton.range, currency: "TON", rate: 5.2)
         XCTAssertEqual(tonTicks.map(\.label), ["0", "2", "4"])
         XCTAssertEqual(usdTicks.map(\.label), ["~$0.000", "~$10.4", "~$20.8"])
+    }
+
+    func testTONAxisWithoutRevenueShowsASingleZero() {
+        let data = ChartData.parse(x: [0, 1, 2], series: [["values": [0, 0, 0]]])
+        for type in [ChartType.line, .area, .bars, .stackedBars, .stackedArea, .step] {
+            let range = ChartMath.visibleYRange(data: data, type: type, visible: [true], window: 0..<3, dualAxis: false).left
+            let scale = ChartMath.verticalScale(range: range, plotHeight: 175)
+            XCTAssertEqual(ChartMath.verticalTicks(scale: scale, displayedRange: scale.range, currency: "TON").map(\.label), ["0"], "\(type)")
+            XCTAssertEqual(ChartMath.verticalTicks(scale: scale, displayedRange: scale.range, currency: "TON", rate: 5.2).map(\.label), ["~$0.000"], "\(type)")
+        }
     }
 
     func testExplicitDateFormatsKeepSmallEpochValuesInSeconds() {
@@ -303,6 +445,56 @@ final class ChartMathTests: XCTestCase {
         let hourTicks = ChartMath.horizontalTicks(x: hours, plotWidth: 360, sideInset: 16, xFormat: .timeOfDay, stepInterval: 1, range: 0...1, type: .step)
         XCTAssertEqual(hourTicks.last?.label, "23:00")
         XCTAssertEqual(ChartMath.formatRangeTitle(x: hours, range: 0...1, xFormat: .timeOfDay, stepInterval: 1), "")
+    }
+
+    func testLineLabelsKeepTheirSpacingForEverySampleInterval() {
+        let start = 1_704_067_200.0
+        let intervals: [(seconds: Double, count: Int)] = [
+            (30 * 86_400, 24), (7 * 86_400, 52), (86_400, 60), (43_200, 60), (21_600, 60), (1_800, 96), (60, 240), (1, 120)
+        ]
+        for (seconds, count) in intervals {
+            let x = (0..<count).map { start + Double($0) * seconds }
+            for type in [ChartType.line, .area, .stackedArea] {
+                let ticks = ChartMath.horizontalTicks(x: x, plotWidth: 360, xFormat: .auto, stepInterval: seconds, range: 0...1, type: type)
+                XCTAssertTrue((4...9).contains(ticks.count), "\(type) \(seconds): \(ticks.count)")
+            }
+        }
+    }
+
+    func testLabelsFollowTheSamplesAfterAnUnusualFirstInterval() {
+        let start = 1_704_067_200.0
+        let x = [start - 3 * 86_400] + (0..<59).map { start + Double($0) * 86_400 }
+        for type in [ChartType.line, .bars] {
+            let ticks = ChartMath.horizontalTicks(x: x, plotWidth: 360, xFormat: .day, stepInterval: 3 * 86_400, range: 0...1, type: type)
+            XCTAssertEqual(ticks.map(\.index), [11, 27, 43, 59], "\(type)")
+        }
+    }
+
+    func testClusteredDatesSeparateWhenZoomingIn() {
+        let day = 86_400.0
+        let x = [0, 8, 13, 15, 16, 17, 31, 40, 55, 60].map { 1_704_067_200 + Double($0) * day }
+        func ticks(_ range: ClosedRange<Double>) -> [Int] {
+            ChartMath.horizontalTicks(x: x, plotWidth: 420, sideInset: 16, xFormat: .day, stepInterval: 8 * day, range: range).map(\.index)
+        }
+        XCTAssertEqual(ticks(0...1), [1, 5, 7, 9])
+        XCTAssertEqual(ticks(0.2...0.3), [2, 3, 4, 5, 6])
+    }
+
+    func testRepeatedTimestampsShareALabelAndExactSpacingFits() {
+        let x = [0.0, 10, 20, 32, 40, 40, 80]
+        var indices: [Int] = []
+        func ticks(_ format: ChartXFormat) -> [Int] {
+            ChartMath.horizontalTickIndices(x: x, plotWidth: 400, sideInset: 0, format: format, stepInterval: 10, range: 0...1, type: .line, into: &indices)
+            return indices
+        }
+        XCTAssertEqual(ticks(.day), [1, 2, 3, 6])
+        XCTAssertEqual(ticks(.hour), [1, 2, 3, 4, 6])
+    }
+
+    func testAClippedTickDoesNotDisplaceTheLastVisibleLabel() {
+        let x = [0.0, 20, 40, 49, 50, 53, 100]
+        let ticks = ChartMath.horizontalTicks(x: x, plotWidth: 400, sideInset: 16, xFormat: .day, stepInterval: 20, range: 0...0.5)
+        XCTAssertEqual(ticks.map(\.index), [0, 1, 2, 4])
     }
 
     func testDateFormattingUsesGraphUICalendarAndDateStyles() {
@@ -368,6 +560,29 @@ final class ChartMathTests: XCTestCase {
         XCTAssertEqual(exact.height, 30)
         XCTAssertEqual(layout(208).height, 30)
         XCTAssertEqual(layout(199).height, 68)
+    }
+
+    func testLegendLongChipStaysInsideItsWrappingRow() {
+        let width: CGFloat = 120
+        let layout = ChartLegendLayout.frames(width: width, titles: ["Very long series", "Short"]) {
+            $0 == "Very long series" ? 280 : 26
+        }
+        XCTAssertEqual(layout.frames.count, 2)
+        XCTAssertLessThanOrEqual(layout.frames[0].maxX, width - ChartLegendLayout.sidePadding)
+        XCTAssertLessThanOrEqual(layout.frames[1].maxX, width - ChartLegendLayout.sidePadding)
+        XCTAssertEqual(layout.height, 68)
+    }
+
+    func testLegendReusesTheWidthOfTheFittedTitle() {
+        var measured: [String] = []
+        let layout = ChartLegendLayout.frames(width: 112, titles: ["abcdef", "AB"]) { title in
+            measured.append(title)
+            return CGFloat(title.count) * 10
+        }
+        XCTAssertEqual(measured.filter { $0 == "abc…" }.count, 1)
+        XCTAssertEqual(measured.filter { $0 == "AB" }.count, 1)
+        XCTAssertEqual(layout.frames.map(\.width), [80, 60])
+        XCTAssertEqual(layout.height, 68)
     }
 
     func testLegendLayoutAndSkeletonHeight() {
@@ -565,6 +780,9 @@ final class ChartMathTests: XCTestCase {
         XCTAssertEqual(ChartMath.formatDetailNumber(12_345), "12 345")
         XCTAssertEqual(ChartMath.formatDetailNumber(1_234_567), "1 234 567")
         XCTAssertEqual(ChartMath.formatDetailNumber(-12_345_678), "-12 345 678")
+        XCTAssertEqual(ChartMath.formatDetailNumber(12_345.67), "12 345.67")
+        XCTAssertEqual(ChartMath.formatDetailNumber(-1_234_567.5), "-1 234 567.5")
+        XCTAssertEqual(ChartMath.formatDetailNumber(999.996), "1 000")
         XCTAssertEqual(ChartMath.formatDetailNumber(12.34), "12.34")
         XCTAssertEqual(ChartMath.formatDetailNumber(12.30), "12.3")
         XCTAssertEqual(ChartMath.formatDetailNumber(-0.001), "-0")
@@ -586,6 +804,12 @@ final class ChartMathTests: XCTestCase {
         XCTAssertEqual(ChartMath.formatUsd(2_000_000_000, currency: "TON", rate: 5.2), "~$10.4")
         XCTAssertEqual(ChartMath.formatUsd(1, currency: "XTR", rate: 1.0), "~$1.000")
         XCTAssertEqual(ChartMath.formatUsd(1, currency: "XTR", rate: 1.01), "~$1.0")
+    }
+
+    func testNegativeUsdAmountsKeepTheDecimalsOfPositiveOnes() {
+        XCTAssertEqual(ChartMath.formatUsd(-500, currency: "XTR", rate: 1.0), "~$-500.0")
+        XCTAssertEqual(ChartMath.formatUsd(-2_000_000_000, currency: "TON", rate: 5.2), "~$-10.4")
+        XCTAssertEqual(ChartMath.formatUsd(-0.5, currency: "XTR", rate: 1.0), "~$-0.500")
     }
 
     func testVerticalTicksCoverSuffixesCurrenciesRatesAndEmptySpan() {

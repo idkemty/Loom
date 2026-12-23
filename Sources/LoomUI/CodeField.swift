@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCore
 
 extension LoomView {
@@ -7,11 +7,7 @@ extension LoomView {
         return responder.field is CodeFieldLayer && responder.view === self
     }
 
-    var codeFieldDigitName: String {
-        let key = "VoiceOver.Common.DigitOf"
-        let s = runtime.environment?.localized(key) ?? key
-        return s == key ? "Digit %d of %d" : s
-    }
+    var codeFieldNames: LoomCodeFieldNames { LoomCodeFieldNames { runtime.environment?.localized($0) } }
 
     func codeField(at p: CGPoint) -> (CodeFieldLayer, Int)? {
         guard renderer.codeFieldsCount > 0, let e = hit(runtime.root, p, { $0.kind == .codeField })?.0, let layer = e.renderObject as? CodeFieldLayer else { return nil }
@@ -33,13 +29,7 @@ extension LoomView {
 
 }
 
-final class LoomCodeFieldResponder: LoomKeyFieldResponder {
-    @objc func paste(_ sender: Any?) {
-        (field as? CodeFieldLayer)?.paste()
-    }
-}
-
-final class CodeFieldLayer: LoomLayer, LoomKeyFieldLayer {
+final class CodeFieldLayer: LoomLayer {
     struct Style: Equatable {
         var text: CGColor
         var locked: CGColor
@@ -54,27 +44,17 @@ final class CodeFieldLayer: LoomLayer, LoomKeyFieldLayer {
         }
     }
 
-    static let cell: CGFloat = 40
-    static let gap: CGFloat = 8
-    static let inset: CGFloat = 10
-    static let font: NSFont = {
-        if #available(macOS 10.15, *) { return .monospacedSystemFont(ofSize: 24, weight: .medium) }
-        return NSFont(name: "Menlo-Regular", size: 24) ?? .systemFont(ofSize: 24)
-    }()
-
     weak var view: LoomView?
     let responder = LoomCodeFieldResponder()
     private(set) var palette = Style(.light)
     private(set) var label = ""
     private weak var secret: LoomSecretField?
 
-    private(set) var digits: [Int?] = []
-    private(set) var focusedCell: Int?
+    private var entry = LoomCodeEntry()
     private(set) var locked = false
-    private(set) var cellLayers: [CALayer] = []
-    private var texts: [LoomTimeTextLayer?] = []
+    private(set) var cells: [LoomCodeCell] = []
     private var axCells: [LoomCodeCellElement] = []
-    private(set) lazy var accessibilityGroup = LoomCodeFieldAccessibility(field: self)
+    private(set) lazy var accessibilityGroup = LoomCodeFieldAccessibility(self)
 
     override init() {
         super.init()
@@ -90,26 +70,22 @@ final class CodeFieldLayer: LoomLayer, LoomKeyFieldLayer {
     }
 
     var acceptsFocus: Bool { true }
-    var code: String { digits.compactMap { $0 }.map(String.init).joined() }
-    var isComplete: Bool { !digits.isEmpty && digits.allSatisfy { $0 != nil } }
+    var digits: [Int?] { entry.digits }
+    var focusedCell: Int? { entry.focused }
+    var code: String { entry.code }
     var isFocused: Bool { view?.window?.firstResponder === responder }
-    var digitName: String { view?.codeFieldDigitName ?? "Digit %d of %d" }
-    private var firstEmpty: Int? { digits.firstIndex { $0 == nil } }
+    var names: LoomCodeFieldNames { view?.codeFieldNames ?? LoomCodeFieldNames { _ in nil } }
+    private var places: LoomCodeCells { LoomCodeCells(count: cells.count, in: bounds.size) }
     private var scale: CGFloat { max(1, contentsScale) }
 
     func reset() {
         if isFocused { view?.window?.makeFirstResponder(nil) }
         secret?.detach(self)
         secret = nil
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for cell in cellLayers { cell.removeFromSuperlayer() }
-        CATransaction.commit()
-        cellLayers = []
-        texts = []
-        digits = []
+        LoomLayerTransaction.still { cells.forEach { $0.layer.removeFromSuperlayer() } }
+        cells = []
+        entry = LoomCodeEntry()
         axCells = []
-        focusedCell = nil
         locked = false
         label = ""
     }
@@ -134,207 +110,95 @@ final class CodeFieldLayer: LoomLayer, LoomKeyFieldLayer {
     }
 
     func configure(count: Int, locked: Bool, code: String, animated: Bool) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        if count != digits.count {
-            rebuild(count)
-            layoutCells()
+        LoomLayerTransaction.still {
+            if count != digits.count {
+                rebuild(count)
+                layoutCells()
+            }
+            if locked != self.locked {
+                self.locked = locked
+                restyle()
+            }
+            if code != self.code { apply(code: code, animated: animated) }
         }
-        if locked != self.locked {
-            self.locked = locked
-            restyle()
-        }
-        if code != self.code { apply(code: code, animated: animated) }
-        CATransaction.commit()
     }
 
     private func rebuild(_ count: Int) {
-        while cellLayers.count > count {
-            cellLayers.removeLast().removeFromSuperlayer()
-            texts.removeLast()
+        while cells.count > count { cells.removeLast().layer.removeFromSuperlayer() }
+        while cells.count < count {
+            let cell = LoomCodeCell()
+            addSublayer(cell.layer)
+            cells.append(cell)
         }
-        while cellLayers.count < count {
-            let cell = CALayer()
-            cell.anchorPoint = .zero
-            cell.cornerRadius = 10
-            if #available(macOS 10.15, *) { cell.cornerCurve = .continuous }
-            cell.masksToBounds = true
-            cell.borderWidth = 1
-            cell.delegate = LoomActionlessDelegate.shared
-            addSublayer(cell)
-            cellLayers.append(cell)
-            texts.append(nil)
-        }
-        digits = Array(digits.prefix(count)) + Array(repeating: nil, count: max(0, count - digits.count))
-        if let f = focusedCell, f >= count { focusedCell = count - 1 }
-        axCells = (0..<count).map { LoomCodeCellElement(field: self, index: $0) }
+        entry.resize(to: count)
+        axCells = (0..<count).map { LoomCodeCellElement(self, index: $0) }
         restyle()
         setNeedsLayout()
     }
 
     private func apply(code: String, animated: Bool) {
-        let incoming = code.compactMap { $0.wholeNumberValue }
+        let incoming = LoomCodeEntry.digits(in: code)
         for i in digits.indices {
             set(i, i < incoming.count ? incoming[i] : nil, animated: animated)
         }
-        if focusedCell != nil { focusedCell = firstEmpty ?? digits.count - 1 }
+        if entry.focused != nil { entry.focused = entry.restingFocus }
         restyle()
     }
 
     private func restyle() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        let focused = (isFocused || becoming) && !locked ? focusedCell : nil
-        for (i, cell) in cellLayers.enumerated() {
-            cell.backgroundColor = palette.fill
-            cell.borderColor = focused == i ? palette.accent : CGColor.clear
-            if let t = texts[i], let d = digits[i] {
-                t.configure(string: "\(d)", color: locked ? palette.locked : palette.text, fill: nil, scale: scale)
+        let outlined = entry.outlined(isFocused: isFocused || becoming, locked: locked)
+        LoomLayerTransaction.still {
+            for (i, cell) in cells.enumerated() {
+                cell.paint(digits[i], fill: palette.fill, border: outlined == i ? palette.accent : .clear, color: digitColor, scale: scale)
             }
         }
-        CATransaction.commit()
     }
 
-    private var origin: CGPoint {
-        let n = CGFloat(cellLayers.count)
-        let width = n * CodeFieldLayer.cell + max(0, n - 1) * CodeFieldLayer.gap + CodeFieldLayer.inset * 2
-        return CGPoint(x: ((bounds.width - width) / 2).rounded() + CodeFieldLayer.inset, y: ((bounds.height - CodeFieldLayer.cell) / 2).rounded())
-    }
+    private var digitColor: CGColor { locked ? palette.locked : palette.text }
 
-    func cellFrame(_ i: Int) -> CGRect {
-        let o = origin
-        return CGRect(x: o.x + CGFloat(i) * (CodeFieldLayer.cell + CodeFieldLayer.gap), y: o.y, width: CodeFieldLayer.cell, height: CodeFieldLayer.cell)
-    }
-
-    private func textFrame(_ t: LoomTimeTextLayer) -> CGRect {
-        let size = t.measure()
-        return CGRect(x: ((CodeFieldLayer.cell - size.width) / 2).rounded(), y: 7, width: size.width, height: size.height)
-    }
+    func cellFrame(_ i: Int) -> CGRect { places.frame(i) }
 
     override func layoutSublayers() {
         super.layoutSublayers()
-        if let last = cellLayers.last, sublayers?.last !== last {
-            for cell in cellLayers { addSublayer(cell) }
+        if let last = cells.last, sublayers?.last !== last.layer {
+            for cell in cells { addSublayer(cell.layer) }
         }
         layoutCells()
     }
 
     private func layoutCells() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for (i, cell) in cellLayers.enumerated() {
-            let f = cellFrame(i)
-            cell.bounds = CGRect(origin: .zero, size: f.size)
-            cell.position = f.origin
-            if let t = texts[i] {
-                let tf = textFrame(t)
-                t.bounds = CGRect(origin: .zero, size: tf.size)
-                t.position = tf.origin
-            }
+        LoomLayerTransaction.still {
+            let places = self.places
+            for (i, cell) in cells.enumerated() { cell.place(in: places.frame(i), scale: scale) }
         }
-        CATransaction.commit()
     }
 
     private func set(_ i: Int, _ digit: Int?, animated: Bool) {
-        guard i < digits.count, digits[i] != digit else { return }
-        digits[i] = digit
-        if let old = texts[i] {
-            texts[i] = nil
-            remove(old, animated: animated)
-        }
-        guard let digit else { return }
-        let t = LoomTimeTextLayer()
-        t.font = CodeFieldLayer.font
-        t.anchorPoint = .zero
-        t.configure(string: "\(digit)", color: locked ? palette.locked : palette.text, fill: nil, scale: scale)
-        let f = textFrame(t)
-        t.bounds = CGRect(origin: .zero, size: f.size)
-        t.position = f.origin
-        cellLayers[i].addSublayer(t)
-        texts[i] = t
-        if animated { appear(t, frame: f) }
-    }
-
-    private func appear(_ t: LoomTimeTextLayer, frame f: CGRect) {
-        let alpha = CABasicAnimation(keyPath: "opacity")
-        alpha.fromValue = 0
-        alpha.toValue = 1
-        alpha.duration = 0.2
-        alpha.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        t.add(alpha, forKey: "opacity")
-        let move = CABasicAnimation(keyPath: "position")
-        move.fromValue = NSValue(point: CGPoint(x: f.minX, y: f.minY + 5))
-        move.toValue = NSValue(point: f.origin)
-        move.duration = 0.2
-        move.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        t.add(move, forKey: "position")
-        let spring = CASpringAnimation(keyPath: "transform")
-        spring.mass = 5
-        spring.stiffness = 900
-        spring.damping = 88
-        spring.duration = spring.settlingDuration
-        spring.timingFunction = CAMediaTimingFunction(name: .linear)
-        spring.fromValue = NSValue(caTransform3D: CodeFieldLayer.scaled(0.1, f.size, scale))
-        spring.toValue = NSValue(caTransform3D: CodeFieldLayer.scaled(1, f.size, scale))
-        spring.isRemovedOnCompletion = true
-        spring.fillMode = .forwards
-        spring.speed = Float(spring.duration / 0.2)
-        t.add(spring, forKey: "transform")
-    }
-
-    private func remove(_ t: LoomTimeTextLayer, animated: Bool) {
-        guard animated else {
-            t.removeFromSuperlayer()
-            return
-        }
-        let from = t.presentation()?.opacity ?? t.opacity
-        let alpha = CABasicAnimation(keyPath: "opacity")
-        alpha.fromValue = from
-        alpha.toValue = 0
-        alpha.duration = 0.2
-        alpha.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        alpha.isRemovedOnCompletion = false
-        alpha.fillMode = .forwards
-        alpha.delegate = LoomAnimationCompletion { [weak t] _ in t?.removeFromSuperlayer() }
-        t.add(alpha, forKey: "opacity")
-        let shrink = CABasicAnimation(keyPath: "transform")
-        shrink.fromValue = NSValue(caTransform3D: CodeFieldLayer.scaled(1, t.bounds.size, scale))
-        shrink.toValue = NSValue(caTransform3D: CodeFieldLayer.scaled(0.01, t.bounds.size, scale))
-        shrink.duration = 0.2
-        shrink.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        shrink.isRemovedOnCompletion = false
-        shrink.fillMode = .forwards
-        t.add(shrink, forKey: "transform")
-    }
-
-    static func scaled(_ s: CGFloat, _ size: CGSize, _ scale: CGFloat) -> CATransform3D {
-        let cx = floor(size.width / 2 * scale) / scale, cy = floor(size.height / 2 * scale) / scale
-        var t = CATransform3DTranslate(CATransform3DIdentity, cx, cy, 0)
-        t = CATransform3DScale(t, s, s, 1)
-        return CATransform3DTranslate(t, -cx, -cy, 0)
+        guard entry.set(digit, at: i) else { return }
+        cells[i].show(digit, color: digitColor, scale: scale, animated: animated)
     }
 
     func cell(at point: CGPoint) -> Int? {
-        cellLayers.indices.first { cellFrame($0).contains(point) }
+        places.index(at: point)
     }
 
     func focus(_ index: Int) {
-        guard cellLayers.indices.contains(index), responder.acceptsFirstResponder else { return }
+        guard cells.indices.contains(index), responder.acceptsFirstResponder else { return }
         if isFocused {
             guard focusedCell != index else { return }
-            focusedCell = index
+            entry.focused = index
             restyle()
-            NSAccessibility.post(element: axCells[index], notification: .focusedUIElementChanged)
+            axCells[index].announceFocus()
         } else {
-            focusedCell = index
-            if view?.window?.makeFirstResponder(responder) != true { focusedCell = nil }
+            entry.focused = index
+            if view?.window?.makeFirstResponder(responder) != true { entry.focused = nil }
         }
     }
 
     private var becoming = false
 
     func becameFocused() -> Bool {
-        if focusedCell == nil { focusedCell = firstEmpty ?? max(0, digits.count - 1) }
+        if entry.focused == nil { entry.focused = entry.restingFocus }
         becoming = true
         restyle()
         becoming = false
@@ -342,30 +206,8 @@ final class CodeFieldLayer: LoomLayer, LoomKeyFieldLayer {
     }
 
     func resignedFocus() {
-        focusedCell = nil
+        entry.focused = nil
         restyle()
-    }
-
-    private static let digitKeys: [UInt16: Int] = [29: 0, 18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9, 82: 0, 83: 1, 84: 2, 85: 3, 86: 4, 87: 5, 88: 6, 89: 7, 91: 8, 92: 9]
-
-    func keyDown(_ event: NSEvent) -> Bool {
-        guard !locked else { return true }
-        if !event.modifierFlags.intersection([.command, .control]).isEmpty { return false }
-        if let d = CodeFieldLayer.digitKeys[event.keyCode] {
-            type(d)
-            return true
-        }
-        switch event.keyCode {
-        case 51: delete()
-        case 48, 124: move(right: true, wrap: true)
-        case 123: move(right: false, wrap: true)
-        case 36, 76: invoke()
-        default:
-            guard event.characters?.isEmpty == false else { return true }
-            if let i = focusedCell, i < cellLayers.count { LoomView.addShake(to: cellLayers[i]) }
-            NSSound.beep()
-        }
-        return true
     }
 
     private func edited(_ kind: String) {
@@ -392,53 +234,36 @@ final class CodeFieldLayer: LoomLayer, LoomKeyFieldLayer {
     }
 
     private func advance(from i: Int) {
-        if i < digits.count - 1 {
-            focus(i + 1)
-        } else if let e = firstEmpty {
-            focus(e)
-        }
-        if isComplete, i == digits.count - 1 { submit() }
+        let next = entry.advance(from: i)
+        if let index = next.focus { focus(index) }
+        if next.submits { submit() }
     }
 
     func move(right: Bool, wrap: Bool) {
-        let count = cellLayers.count
-        guard count > 0 else { return }
-        let current = focusedCell ?? 0
-        if right {
-            focus(current + 1 < count ? current + 1 : 0)
-            if isComplete, current == count - 1 { submit() }
-        } else {
-            focus(current > 0 ? current - 1 : count - 1)
-        }
+        guard let next = entry.move(right: right) else { return }
+        focus(next.focus)
+        if next.submits { submit() }
     }
 
     func invoke() {
         guard !locked else { return }
-        if isComplete {
+        if entry.isComplete {
             submit()
         } else {
             focusAndShakeEmpty()
         }
     }
 
+    func shake(_ index: Int) { LoomView.addShake(to: cells[index].layer) }
+
     func focusAndShakeEmpty() {
-        guard let i = firstEmpty else { return }
+        guard let i = entry.firstEmpty else { return }
         focus(i)
-        LoomView.addShake(to: cellLayers[i])
+        shake(i)
     }
 
     func setSecretText(_ text: String) {
         configure(count: digits.count, locked: locked, code: text, animated: true)
-    }
-
-    func paste() {
-        guard !locked, let items = NSPasteboard.general.pasteboardItems else { return }
-        for item in items {
-            let digits = (item.string(forType: .string) ?? "").compactMap { $0.wholeNumberValue }
-            guard !digits.isEmpty else { continue }
-            insert(digits)
-            return
-        }
     }
 
     func insert(_ values: [Int]) {
@@ -452,7 +277,7 @@ final class CodeFieldLayer: LoomLayer, LoomKeyFieldLayer {
     func isCellFocused(_ index: Int) -> Bool { isFocused && focusedCell == index }
 
     func screenFrame(_ index: Int) -> CGRect {
-        guard index < cellLayers.count, let view else { return .zero }
+        guard index < cells.count, let view else { return .zero }
         return view.screenRect(cellFrame(index), in: self)
     }
 
@@ -460,54 +285,9 @@ final class CodeFieldLayer: LoomLayer, LoomKeyFieldLayer {
         view?.screenRect(bounds, in: self) ?? .zero
     }
 
-    func cellValue(_ index: Int) -> String {
-        guard index < digits.count, let d = digits[index] else { return "" }
-        return "\(d)"
-    }
+    func cellValue(_ index: Int) -> String { entry.text(at: index) }
+
+    func cellName(_ index: Int) -> String { names.cell(index, of: digits.count) }
 
     var accessibilityCells: [LoomCodeCellElement] { axCells }
-}
-
-final class LoomCodeFieldAccessibility: NSAccessibilityElement {
-    weak var field: CodeFieldLayer?
-
-    init(field: CodeFieldLayer) {
-        self.field = field
-        super.init()
-    }
-
-    override func isAccessibilityElement() -> Bool { true }
-    override func accessibilityRole() -> NSAccessibility.Role? { .group }
-    override func accessibilityLabel() -> String? {
-        guard let label = field?.label, !label.isEmpty else { return nil }
-        return label
-    }
-    override func accessibilityValue() -> Any? { field?.code }
-    override func accessibilityChildren() -> [Any]? { field?.accessibilityCells }
-    override func accessibilityFrame() -> NSRect { field?.screenFrame ?? .zero }
-    override func accessibilityParent() -> Any? { field?.view }
-}
-
-final class LoomCodeCellElement: NSAccessibilityElement {
-    weak var field: CodeFieldLayer?
-    let index: Int
-
-    init(field: CodeFieldLayer, index: Int) {
-        self.field = field
-        self.index = index
-        super.init()
-    }
-
-    override func accessibilityParent() -> Any? { field?.accessibilityGroup }
-    override func accessibilityRole() -> NSAccessibility.Role? { .textField }
-    override func accessibilityLabel() -> String? {
-        guard let field else { return nil }
-        return String(format: field.digitName, index + 1, field.digits.count)
-    }
-    override func accessibilityValue() -> Any? { field?.cellValue(index) }
-    override func accessibilityFrame() -> NSRect { field?.screenFrame(index) ?? .zero }
-    override func isAccessibilityFocused() -> Bool { field?.isCellFocused(index) ?? false }
-    override func setAccessibilityFocused(_ focused: Bool) {
-        if focused { field?.focus(index) }
-    }
 }

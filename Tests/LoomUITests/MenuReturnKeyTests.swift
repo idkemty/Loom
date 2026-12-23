@@ -1,6 +1,15 @@
 import AppKit
+import LoomCore
 import XCTest
 @testable import LoomUI
+
+private extension LoomMenuNavigation {
+    static func returnKeySelection(_ entries: [LoomMenuEntry], selected: Int?, event: NSEvent) -> Int? {
+        var keyboard = LoomMenuKeyboard(submenus: false)
+        guard case let .activate(row) = keyboard.press(LoomMenuKeyPress(event), entries: entries, selected: selected) else { return nil }
+        return row
+    }
+}
 
 final class MenuReturnKeyTests: XCTestCase {
     private func event(_ key: UInt16 = 36, _ flags: NSEvent.ModifierFlags = [], repeatKey: Bool = false, type: NSEvent.EventType = .keyDown) -> NSEvent {
@@ -89,5 +98,25 @@ final class MenuReturnKeyTests: XCTestCase {
         XCTAssertEqual(LoomMenuNavigation.keyEquivalent(entries, key: "⌘S"), 1)
         XCTAssertEqual(LoomMenuNavigation.keyEquivalent(for: event(8, .command)), "⌘C")
         XCTAssertEqual(LoomMenuNavigation.search(entries, query: "sa"), 1)
+    }
+
+    func testLetterEquivalentsFollowTheKeyboardLayout() {
+        func command(_ key: UInt16, _ character: String) -> String? {
+            LoomMenuNavigation.keyEquivalent(for: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil, characters: character, charactersIgnoringModifiers: character, isARepeat: false, keyCode: key)!)
+        }
+        XCTAssertEqual(command(1, "r"), "⌘R")
+        XCTAssertEqual(command(2, "s"), "⌘S")
+        XCTAssertEqual(command(34, "c"), "⌘C")
+        XCTAssertNil(command(8, "j"))
+        XCTAssertNil(command(14, "."))
+        XCTAssertEqual(command(8, "с"), "⌘C")
+    }
+
+    func testLetterEquivalentsDoNotMatchWithExtraModifiers() {
+        for extra in [NSEvent.ModifierFlags.shift, .option, .control] {
+            XCTAssertNil(LoomMenuNavigation.keyEquivalent(for: event(8, [.command, extra])))
+            XCTAssertNil(LoomMenuNavigation.keyEquivalent(for: event(1, [.command, extra])))
+        }
+        XCTAssertEqual(LoomMenuNavigation.keyEquivalent(for: event(8, [.command, .capsLock])), "⌘C")
     }
 }

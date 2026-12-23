@@ -153,7 +153,7 @@ For a lazy list, `for r in rows key r.id { Row(r) }.rowHeight(r.height)` gives t
   A loop whose rows move or animate (an `offset`, `animation`, `transition`, `keyframes` or `matchedGeometry` in the row) over records without an id gets a warning; write `key item.<field>` with a field that stays the same, or `key i` to keep position keys on purpose.
 - **Bounded loops.** Outside `List` and `LazyGrid` the linter wants a compile-time bound when the collection comes from state: a literal list, `slice(items, 0, 50)` with literal numbers, or `filter`, `map` or `sortBy` over one of those;
   otherwise `This for loop builds every row at once and its collection has no compile-time bound`. A top-level `let` holding a list literal that no action assigns is bounded; one that an action changes needs the bound too.
-- **Host edits.** When a loop key reads the row position or document state, `applyListOps` resolves each key against the current context. An earlier move in the batch can change which row has a positional key.
+- **Host edits.** When a loop key reads the row position or document state, `applyListOps` resolves each key against the current context. An earlier move in the batch can change which row has a positional key. When several loops show the same list, the operations use the keys of the first one.
 - **Order.** Outside lazy lists a reorder also restacks the rows' layers, so overlapping views draw in list order.
 
 ### inline for
@@ -222,6 +222,38 @@ ScrollView {
 
 With header records, a filter must drop the headers whose rows it removed.
 
+### rowPin
+
+`.rowPin(id: "d1", from: firstKey, to: lastKey, line: 8, edge: .top, top: 0, bottom: 0, level: 0)`
+
+Keeps a view of one document beside a run of rows in the list of another: a date over its day's messages, or a photo beside the messages of one sender. Use it when the pinned view can't be a row, because it spans several rows, sits over hosted native rows, or has its own look while it floats; otherwise use `.sticky`.
+
+- `from` and `to` are `key` values of the list's rows, first and last of the run; without `to` the run is one row. `until: nextKey` ends the run where that row begins, and `until: nil` with the list, which suits a header that lasts to the next one. `top` and `bottom` inset the run at its ends.
+- The view stays inside its run. Between the ends it holds `line` points from the viewport's top (`edge: .top`, the default) or bottom (`edge: .bottom`), and leaves with the last row.
+- Views with a higher `level` stay below the lower ones that hold at the same place, like a topic under its date. When such a view has to pass from one of them to the next, it slides there.
+- `on rowPinHeld(id, held, away)` runs when a view leaves its own row to float and when it returns or is gone, so the row can hide its copy. `away` tells that the view is at least half its height from its place; the handler also runs when that changes.
+- `on rowPinScroll(moving)` runs when the list starts to scroll and once it has stood still for 0.2 seconds, for a view that shows only then. Rows that arrive without moving the reader don't count.
+- `on rowPinRows(first, last)` runs when other rows come near the viewport, about once per screenful, with the positions of the first and last of them in the list. Build only the views whose runs touch them.
+- The host names the list with `overlay.pinRows(to: listView)`. Give the overlay the same frame as the list's view and put the pinned views in a `ZStack(alignment: .topLeading)` that fills it; a view whose rows aren't in the list stays out of sight.
+- Scrolling, flings and clicks need no code: the engine moves the view with the list, on the render server during a fling, and the list keeps its fast scrolling. Around a change that moves rows the host calls `holdRowPins()` first and `releaseRowPins(duration:timing:)` after, and the views travel with their rows, also the ones the change adds.
+
+```loom
+state days = []
+state floating = [:]
+state near = []
+
+on rowPinHeld(id, held, away) { floating[id] = held }
+on rowPinRows(first, last) { near = slice(filter(days, day => day.end >= first && day.start <= last), 0, 40) }
+
+ZStack(alignment: .topLeading) {
+    for day in slice(near, 0, 40) key day.id {
+        Text(day.title).padding(6).background(.card)
+            .rowPin(id: day.id, from: day.first, to: day.last, line: 8)
+            .opacity(floating[day.id] ? 1 : 0)
+    }
+}.fillWidth().fillHeight()
+```
+
 ### section
 
 `.section(cond)` on a row's top element in a `LazyGrid`'s `for` makes that row a full-width section header: it ends the current grid row and the cells after it start in the first column. Add `.sticky()` to pin it.
@@ -250,10 +282,11 @@ Before an update, every vertical scroll view picks an anchor and keeps it where 
 
 ### loadMore
 
-`.loadMore(id: "items", threshold: 1500, hasMore: data.hasMore, loading: data.loading, token: count(data.rows))` on a `ScrollView`, or on a `List`, `VStack` or `LazyGrid` inside one
+`.loadMore(id: "items", threshold: 1500, hasMore: data.hasMore, loading: data.loading, token: count(data.rows))` on a `ScrollView`, or on a `List`, `VStack`, `HStack` or `LazyGrid` inside one
 
 When the end of the scroll view comes within `threshold` pt (default 1500), the screen's `on loadMore(id) { … }` runs once. It runs again after the page lands: `token` changes or `loading` goes back to false. No call while `loading` or without `hasMore`; `enabled: false` turns it off.
-A hidden target also suppresses requests, including when a parent view is hidden. It pages only at the end. Tests call `handle("loadMore", args: ["items"])`.
+Lists without an `id` in the same scroll view page together: one call with the id `list` for all of them, again when any of their tokens changes. In separate scroll views each pages on its own.
+A hidden target also suppresses requests, including when a parent view is hidden. It pages only at the end. On a `ScrollView(.horizontal)`, or on an `HStack` or `List(.horizontal)` inside it, that is the trailing end; a `List`, `VStack` or `LazyGrid` follows the vertical scroll view around it, or the horizontal one when there is no vertical one. Tests call `handle("loadMore", args: ["items"])`.
 
 ### reveal
 

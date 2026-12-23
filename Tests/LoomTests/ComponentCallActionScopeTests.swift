@@ -61,6 +61,85 @@ final class ComponentCallActionScopeTests: XCTestCase {
         XCTAssertEqual(events.first?.1, [.string("a"), .bool(true)])
     }
 
+    func testLocalsOfAnOnTapKeepTheirValuesWhenTheControlPassesOne() throws {
+        let source = """
+        state draft = "  hello  "
+        state tab = 0
+        VStack {
+            for row in ["a"] {
+                TextField("Message", text: $draft).onTap {
+                    let text = trim(draft)
+                    if text != "" { let line = row + ": " + text; emit("send", text, line) }
+                }.id("field")
+                Segments(titles: ["One", "Two"], binding: $tab).onTap { let name = "tab"; emit("pick", name) }.id("tabs")
+                Slider(value: $tab).onChange { let doubled = newValue * 2; emit("change", newValue, doubled) }.id("slider")
+            }
+        }
+        """
+        let submitted = try run(source, id: "field", kind: { $0.style.onTap }, arguments: [.string("  hello  ")])
+        XCTAssertEqual(submitted.first?.1, [.string("hello"), .string("a: hello")])
+        let picked = try run(source, id: "tabs", kind: { $0.style.onTap }, arguments: [.int(1)])
+        XCTAssertEqual(picked.first?.1, [.string("tab")])
+        let changed = try run(source, id: "slider", kind: { $0.style.onChange }, arguments: [.int(3)])
+        XCTAssertEqual(changed.first?.1, [.int(3), .int(6)])
+        let point = "VStack { Text(\"x\").onTap { let across = x * 2; emit(\"tap\", across, y) }.id(\"text\") }"
+        let tapped = try run(point, id: "text", kind: { $0.style.onTap }, arguments: [.int(4), .int(5), .int(6), .int(7), .list([])])
+        XCTAssertEqual(tapped.first?.1, [.int(8), .int(5)])
+    }
+
+    func testJointOnComponentCallKeepsTheComponentsOwnJointArguments() throws {
+        let document = try LoomCompiler.compile("""
+        component Box(anchor) { Rect().frame(width: 4, height: 4).body(.dynamic).joint(anchor, kind: .rope) }
+        VStack { Box("a").joint("b").id("box") }
+        """)
+        let runtime = LoomRuntime(document: document)
+        _ = runtime.flush()
+        var box: Element?
+        runtime.root.forEachDescendant { if $0.style.id == "box" { box = $0 } }
+        let joints = try XCTUnwrap(box?.style.joint.asList)
+        let targets = joints.compactMap { joint -> String? in
+            guard case let .record(fields) = joint else { return nil }
+            return fields["to"]?.asString
+        }
+        XCTAssertEqual(targets, ["a", "b"])
+    }
+
+    func testTypedLocalsInModuleComponentActionsUseTheirOwnModuleTypes() throws {
+        let modules = [
+            "./ui.loom": """
+            export type Pick { label: string }
+            component Picker(selected) {
+                Button("pick") {
+                    let next: Pick = ["label": "A"]
+                    let all: [Pick] = [next]
+                    selected = all[0].label
+                }.id("pick")
+            }
+            """,
+            "./mid.loom": """
+            import "./ui.loom"
+            component Panel(selected) { Picker(selected: selected) }
+            """,
+        ]
+        let cases = [
+            ("import ui from \"./ui.loom\"", "ui.Picker(selected: $chosen)"),
+            ("import \"./mid.loom\"", "Panel(selected: $chosen)"),
+            ("import ui from \"./ui.loom\"\ntype Pick { count: int }", "ui.Picker(selected: $chosen)"),
+        ]
+        for (header, call) in cases {
+            let document = try LoomCompiler.compile("\(header)\nstate chosen = \"\"\nVStack { \(call) }", modules: { path, _ in
+                LoomModuleSource(id: path, text: try XCTUnwrap(modules[path]))
+            })
+            let runtime = LoomRuntime(document: document)
+            _ = runtime.flush()
+            var button: Element?
+            runtime.root.forEachDescendant { if $0.style.id == "pick" { button = $0 } }
+            let element = try XCTUnwrap(button)
+            runtime.perform(action: try XCTUnwrap(element.style.onTap), on: element)
+            XCTAssertEqual(runtime.value(of: "chosen"), .string("A"), header)
+        }
+    }
+
     func testPreparedPreludeKeepsLocalOverridesAndImportedScreenOriginsSeparate() throws {
         let prelude = try LoomCompiler.PreparedPrelude(#"""
         component Screen { Text("default") }

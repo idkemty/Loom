@@ -19,6 +19,18 @@ final class ReentrantSourceLifecycleTests: XCTestCase {
         return LoomRuntime(document: doc, libraries: libraries)
     }
 
+    func testPublishOnTheMainThreadReachesTheReplacementRuntime() throws {
+        let document = try LoomCompiler.compile("""
+        state status = "old"
+        Text(status)
+        """)
+        let retired = LoomRuntime(document: document)
+        let current = LoomRuntime(document: document)
+        retired.replacement = current
+        retired.publish("status", .string("new"))
+        XCTAssertEqual(current.value(of: "status"), .string("new"))
+    }
+
     func testSuspendingDuringActivationSkipsRemainingSubscriptions() throws {
         var starts: [Value] = []
         var cancels: [Value] = []
@@ -95,5 +107,36 @@ final class ReentrantSourceLifecycleTests: XCTestCase {
         instance.suspendSources()
         XCTAssertEqual(cancels.sorted(), [0, 1, 2])
         XCTAssertEqual(instance.activeSubscriptions, 0)
+    }
+
+    func testASourceFollowsAnotherSourceWhenEverythingChangedBeforeTheUpdate() throws {
+        let feed = LoomLibrary(name: "feed", summary: "", functions: [
+            LoomFunction("double", ["value"], kind: .source, access: .public, summary: "")
+        ])
+        let libraries = LoomLibraries([feed])
+        var publish: [Value: (Value) -> Void] = [:]
+        libraries.implementSource("feed.double") { args, _, emit in
+            publish[args[0]] = emit
+            emit(.int((args[0].asInt ?? 0) * 2))
+            return {}
+        }
+        let doc = try LoomCompiler.compile("""
+        import feed
+        state page = 1
+        state details = 0 from feed.double(summary)
+        state summary = 0 from feed.double(page)
+        Text(str(details))
+        """, libraries: libraries)
+        let runtime = LoomRuntime(document: doc, libraries: libraries)
+        runtime.activateSources()
+        _ = runtime.flush()
+        XCTAssertEqual(runtime.value(of: "details"), .int(4))
+        try XCTUnwrap(publish[.int(2)])(.int(100))
+        try XCTUnwrap(publish[.int(1)])(.int(7))
+        runtime.set("page", .int(5))
+        _ = runtime.flush()
+        XCTAssertEqual(runtime.value(of: "summary"), .int(10))
+        XCTAssertEqual(runtime.value(of: "details"), .int(20))
+        XCTAssertFalse(runtime.hasPendingChanges)
     }
 }

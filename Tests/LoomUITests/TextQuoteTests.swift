@@ -49,6 +49,15 @@ final class TextQuoteTests: XCTestCase {
         XCTAssertEqual(b.size.height, 4 + spacing + b.lineHeight + spacing)
     }
 
+    func testATruncatedQuoteStaysInsideTheWidth() throws {
+        let b = try box("[[\"text\": \"A quote truncated to two lines in the reply panel, which is much longer than both of the lines\", \"quote\": \(quote)]]", limit: 2)
+        XCTAssertEqual(b.lines.count, 2)
+        XCTAssertTrue(b.truncated)
+        XCTAssertLessThanOrEqual(b.size.width, 240)
+        let last = try XCTUnwrap(b.lines.last)
+        XCTAssertLessThanOrEqual(CGFloat(CTLineGetTypographicBounds(last, nil, nil, nil)), 240 - 28, "the last line breaks 28 pt narrower too")
+    }
+
     func testTwoColourBarAndIconResolveFromTheSpan() throws {
         let b = try box("[[\"text\": \"Quoted\", \"quote\": [\"id\": \"q\", \"color\": \"accent\", \"secondary\": \"#ff9500\", \"icon\": \"missing\"]]]")
         let q = try XCTUnwrap(b.quotes.first)
@@ -64,8 +73,8 @@ final class TextQuoteTests: XCTestCase {
         let plainCode = "[\"id\": \"c\", \"color\": \"accent\", \"tertiary\": \"#000000\", \"code\": true]"
         let headed = try box("[[\"text\": \"let x = 1\", \"mono\": true, \"quote\": \(code)]]")
         let bare = try box("[[\"text\": \"let x = 1\", \"mono\": true, \"quote\": \(plainCode)]]")
-        XCTAssertEqual(headed.size.height, bare.size.height + TextSystem.quoteHeaderSpace, "the header adds 20 pt above the first line")
-        XCTAssertEqual(headed.origins.first?.y, (bare.origins.first?.y ?? 0) + TextSystem.quoteHeaderSpace)
+        XCTAssertEqual(headed.size.height, bare.size.height + TextQuoteMetrics.headerSpace, "the header adds 20 pt above the first line")
+        XCTAssertEqual(headed.origins.first?.y, (bare.origins.first?.y ?? 0) + TextQuoteMetrics.headerSpace)
         let q = try XCTUnwrap(headed.quotes.first)
         XCTAssertTrue(q.code)
         XCTAssertNotNil(q.header)
@@ -73,7 +82,7 @@ final class TextQuoteTests: XCTestCase {
         let bar = try XCTUnwrap(q.headerFrame)
         XCTAssertEqual(bar.minY, q.frame.minY)
         XCTAssertEqual(bar.height, TextSystem.quoteHeaderBar)
-        XCTAssertEqual(q.frame.height, try XCTUnwrap(bare.quotes.first).frame.height + TextSystem.quoteHeaderSpace)
+        XCTAssertEqual(q.frame.height, try XCTUnwrap(bare.quotes.first).frame.height + TextQuoteMetrics.headerSpace)
         XCTAssertEqual(headed.link(at: CGPoint(x: bar.midX, y: bar.midY)), "copy:0")
         XCTAssertNil(headed.link(at: CGPoint(x: bar.midX, y: bar.maxY + 6)))
         XCTAssertNil(try XCTUnwrap(bare.quotes.first).headerFrame)
@@ -88,6 +97,12 @@ final class TextQuoteTests: XCTestCase {
         XCTAssertEqual(parsed?.header, "swift")
         XCTAssertEqual(parsed?.link, "copy:0")
         let rich = LoomSpans.parse(.list([.record(["text": "x", "quote": .record(["id": "c", "color": "accent", "code": true, "header": "swift", "link": "copy:0"])])]))
+        XCTAssertEqual(LoomSpans.parse(LoomParsedSpans(rich).asValueList()), rich)
+    }
+
+    func testCollapsibleQuoteSurvivesTheValueListRoundTrip() {
+        let rich = LoomSpans.parse(.list([.record(["text": "x", "quote": .record(["id": "q", "color": "accent", "collapsible": true])])]))
+        XCTAssertEqual(rich.runs.first?.quote?.collapsible, true)
         XCTAssertEqual(LoomSpans.parse(LoomParsedSpans(rich).asValueList()), rich)
     }
 

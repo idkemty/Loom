@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCore
 import LoomCompiler
 @_spi(LoomTools) import LoomUI
@@ -12,116 +12,11 @@ public struct LoomPreviewSkin {
     }
 }
 
-struct LoomPreviewSheet {
-    typealias Row = [String: Any]
-    struct Candidate {
-        let source: String
-        let skin: String
-        let scenario: LoomScenario
-        let label: String
-        let scale: CGFloat
-    }
-    struct Tile {
-        let image: CGImage
-        let label: String
-        let rows: [Row]
-    }
-
+extension LoomPreviewSheet {
     static func candidates(_ variants: [Row], source: String, file: URL?, skins: [String]) throws -> [Candidate] {
-        let mocks = try file.map { try LoomScenarioFile.load(beside: $0) }
-        guard !variants.isEmpty, variants.count <= 12 else { throw LoomToolError("Expected 1 to 12 variants") }
-        var result = [Candidate]()
-        for item in variants {
-            let key = item["skin"] as? String ?? "builtin"
-            let theme = item["theme"] as? String ?? "light"
-            guard key == "builtin" || key == "all" || skins.contains(key), ["light", "dark", "both"].contains(theme) else {
-                throw LoomToolError("Unknown skin or theme")
-            }
-            let scale = (item["scale"] as? NSNumber)?.doubleValue ?? 1
-            var scenario = try mocks?.resolve(item["scenario"] as? String) ?? LoomScenario()
-            scenario.width = (item["width"] as? NSNumber)?.doubleValue ?? scenario.width
-            scenario.height = (item["height"] as? NSNumber)?.doubleValue ?? scenario.height
-            guard (0.5...3).contains(scale), (1...2048).contains(scenario.width ?? 400),
-                  (1...2048).contains(scenario.height ?? 700) else { throw LoomToolError("Scale must be 0.5–3 and dimensions 1–2048") }
-            var text = source
-            if let edits = item["edits"] {
-                guard let changes = edits as? [Row], !changes.isEmpty else { throw LoomToolError("Expected candidate edits") }
-                text = try LoomAgentTools.apply(changes, to: source)
-            }
-            for skin in key == "all" ? ["builtin"] + skins.sorted() : [key] {
-                for name in theme == "both" ? ["light", "dark"] : [theme] {
-                    guard result.count < 12 else { throw LoomToolError("Expanded sheet exceeds 12 variants") }
-                    scenario.theme = name
-                    let title = String((item["label"] as? String ?? "").prefix(48))
-                    let label = [title, skin, name].filter { !$0.isEmpty }.joined(separator: " · ")
-                    result.append(Candidate(source: text, skin: skin, scenario: scenario, label: label, scale: scale))
-                }
-            }
+        try candidates(variants, source: source, scenarios: file.map { try LoomScenarioFile.load(beside: $0) }, skins: skins) {
+            try LoomAgentTools.apply($0, to: $1)
         }
-        return result
-    }
-
-    static func render(_ candidates: [Candidate], output: URL? = nil, make: (Candidate) throws -> LoomDeveloperSession) throws -> Row {
-        var tiles = [Tile]()
-        var pixels = 0
-        for candidate in candidates {
-            try autoreleasepool {
-                let tile = try LoomView.withSoftwareSnapshot {
-                    let session = try make(candidate)
-                    try session.playScenario()
-                    let view = session.view
-                    let size = view.bounds.size
-                    let area = size.width * size.height * candidate.scale * candidate.scale
-                    guard area.isFinite, area > 0, area <= CGFloat(16000000 - pixels),
-                          let image = view.snapshotImage(scale: candidate.scale, drawsNativeControls: true) else {
-                        throw LoomToolError("Preview exceeds 16 megapixels or cannot render")
-                    }
-                    pixels += image.width * image.height
-                    let label = candidate.label + " · \(Int(size.width))×\(Int(size.height)) @\(candidate.scale)x"
-                    return Tile(image: image, label: label, rows: view.inspectionRows())
-                }
-                tiles.append(tile)
-            }
-        }
-        guard let first = tiles.first else { throw LoomToolError("Empty sheet") }
-        let columns = tiles.count == 4 ? 2 : min(3, tiles.count)
-        let rows = (tiles.count + columns - 1) / columns
-        let w = max(290, min(520, tiles.map { $0.image.width }.max() ?? 0))
-        let h = min(760, tiles.map { $0.image.height }.max() ?? 0)
-        let width = columns * (w + 16) + 16, height = rows * (h + 50) + 12
-        guard let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-            throw LoomToolError("Could not allocate preview sheet")
-        }
-        canvas.setFillColor(CGColor(gray: 0.14, alpha: 1))
-        canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        NSGraphicsContext.saveGraphicsState()
-        defer { NSGraphicsContext.restoreGraphicsState() }
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: canvas, flipped: false)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byTruncatingTail
-        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor.white, .paragraphStyle: paragraph]
-        var reports = [Row]()
-        for (index, tile) in tiles.enumerated() {
-            let x = 16 + index % columns * (w + 16), top = height - index / columns * (h + 50)
-            (tile.label as NSString).draw(in: CGRect(x: x, y: top - 31, width: w, height: 18), withAttributes: attributes)
-            let scale = min(CGFloat(w) / CGFloat(tile.image.width), CGFloat(h) / CGFloat(tile.image.height), 1)
-            let size = CGSize(width: CGFloat(tile.image.width) * scale, height: CGFloat(tile.image.height) * scale)
-            canvas.draw(tile.image, in: CGRect(x: CGFloat(x) + (CGFloat(w) - size.width) / 2, y: CGFloat(top - 40) - size.height, width: size.width, height: size.height))
-            reports.append(["label": tile.label, "changes": index == 0 ? [] : LoomElementDiff.compare(first.rows, tile.rows, limit: 25)])
-        }
-        guard let image = canvas.makeImage(), let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
-            throw LoomToolError("Failed to encode the contact sheet")
-        }
-        var reply: Row = ["variants": reports, "width": width, "height": height]
-        if let output {
-            try data.write(to: output, options: .atomic)
-            reply["png"] = output.path
-        } else {
-            guard data.count <= 2 << 20 else { throw LoomToolError("Reduce the preview size or number of variants") }
-            reply["images"] = [["base64": data.base64EncodedString()]]
-        }
-        return reply
     }
 }
 

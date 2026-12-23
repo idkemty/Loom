@@ -105,6 +105,21 @@ final class ViewportImageTests: XCTestCase {
         XCTAssertEqual(visualTop, (moved.minY - attached.minY) / attached.height, accuracy: 1e-6)
     }
 
+    func testAnImageInAViewTakenOutOfItsWindowKeepsItsSlice() throws {
+        let (view, _) = try view(mode: "viewport 0 -30 200 460"), (parent, _) = try self.view(mode: "stretch")
+        let image = try layers(view).image, slice = image.contentsRect
+        let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView?.addSubview(parent)
+        parent.addSubview(view)
+        window.displayIfNeeded()
+        XCTAssertEqual(Renderer.contentsAreFlipped(image), image.contentsAreFlipped())
+        view.removeFromSuperview()
+        view.renderer.placeViewportImages()
+        XCTAssertEqual(image.contentsRect, slice)
+    }
+
     func testOrdinaryImagesAreNotTrackedAndARemovedImageLeavesTheRegistry() throws {
         let (plain, _) = try view(mode: "stretch")
         XCTAssertTrue(plain.renderer.viewportImages.isEmpty)
@@ -225,5 +240,30 @@ final class ViewportImageTests: XCTestCase {
                                                        vouchedKeys: [NSAttributedString.Key.link.rawValue]))
         XCTAssertEqual(vouched.links.map(\.target), ["chat#0"])
         XCTAssertEqual(vouched.string as String, "Vouched link")
+    }
+
+    func testAnAttachedImageInAListKeepsItsSliceWhileTheListScrolls() throws {
+        let image = try gradient()
+        var theme = LoomTheme.light
+        theme.images = { name in name == "grad" ? image : nil }
+        for followsContent in [false, true] {
+            let view = LoomView(document: try LoomCompiler.compile("""
+            ScrollView {
+                List(spacing: 0) { for i in range(40) key i { Image("grad").contentMode("viewport 0 0 200 400").frame(width: 200, height: 100).id("v\\(i)") } }
+            }.frame(width: 200, height: 400)
+            """), theme: theme, frame: NSRect(x: 0, y: 0, width: 200, height: 400), trust: .app, rendersInitially: false)
+            view.updatesNativeContentOnScroll = !followsContent
+            view.updateNow()
+            let scroll = try XCTUnwrap(view.firstScroll())
+            for step in [15, 15, 15, 60, 60, 60, 60, 60, 60, -20, -20, -20] as [CGFloat] {
+                view.scrollByUser(scroll, by: step)
+                for row in Int(scroll.scrollOffset.y / 100)..<Int(scroll.scrollOffset.y / 100) + 4 {
+                    let element = try XCTUnwrap(view.element(id: "v\(row)"))
+                    let layer = try XCTUnwrap(element.renderObject as? CALayer)
+                    let slice = layer.contentsAreFlipped() ? layer.contentsRect.minY : 1 - layer.contentsRect.maxY
+                    XCTAssertEqual(slice, view.rect(of: element).minY / 400, accuracy: 0.0001, "row \(row) at \(scroll.scrollOffset.y), follows native content \(followsContent)")
+                }
+            }
+        }
     }
 }

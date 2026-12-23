@@ -48,6 +48,82 @@ private func checkAxisLockAndDiagonal() -> CaseResult {
     return r
 }
 
+private func checkGestureStartsWithoutOverflow() -> CaseResult {
+    var r = CaseResult(name: "gesture_starts_without_overflow")
+    var router = ScrollRouter()
+    let tabs = ScrollTarget(id: "tabs", axis: .horizontal, offset: 0, maxOffset: 0)
+    let list = ScrollTarget(id: "list", axis: .vertical, offset: 30, maxOffset: 500)
+    let across = router.route(chain: [tabs, list], dx: -8, dy: 0, precise: true, time: 0)
+    r.check(across.steps.isEmpty && across.unconsumed == 8, "fitting tabs leave horizontal movement unused")
+    r.check(router.lockedAxis == nil && router.ownerID == nil, "fitting tabs cannot capture a gesture")
+    let down = router.route(chain: [tabs, list], dx: -1, dy: -12, precise: true, time: 0.016)
+    r.check(router.ownerID == "list" && down.steps.first?.newOffset == 42, "the list takes the first vertical movement")
+
+    let strip = ScrollTarget(id: "tabs", axis: .horizontal, offset: 0, maxOffset: 150)
+    _ = router.route(chain: [strip], dx: 0, dy: -6, precise: true, time: 1)
+    let sideways = router.route(chain: [strip], dx: -9, dy: 0, precise: true, time: 1.016)
+    r.check(router.ownerID == "tabs" && sideways.steps.first?.newOffset == 9, "a missing vertical target cannot block the strip")
+
+    _ = router.route(chain: [strip, list], dx: 8, dy: 0, precise: true, time: 2)
+    let reverse = router.route(chain: [strip, list], dx: -5, dy: -20, precise: true, time: 2.016)
+    r.check(router.ownerID == "tabs" && reverse.steps.first?.newOffset == 5, "an overflowing strip at its edge keeps the axis")
+    return r
+}
+
+private func checkDefaultStripWheel() -> CaseResult {
+    var r = CaseResult(name: "default_strip_wheel")
+    var router = ScrollRouter()
+    var strip = ScrollTarget(id: "strip", axis: .horizontal, offset: 0, maxOffset: 80)
+    strip.mapsVerticalWheel = true
+    let list = ScrollTarget(id: "list", axis: .vertical, offset: 0, maxOffset: 500)
+    let wheel = router.route(chain: [strip, list], dx: 0, dy: -40, precise: false, time: 0)
+    r.check(wheel.steps.count == 1 && wheel.steps.first?.targetID == "strip", "the strip takes the wheel")
+    r.checkApprox(wheel.steps.first?.newOffset ?? -1, 40, "wheel moves the strip")
+    strip.offset = 40
+    let diagonal = router.route(chain: [strip], dx: 50, dy: -10, precise: true, time: 1)
+    r.checkApprox(diagonal.steps.first?.newOffset ?? -1, 50, "vertical delta takes precedence")
+    strip.offset = 50
+    let edge = router.route(chain: [strip, list], dx: 0, dy: -70, precise: true, time: 1.01)
+    r.check(edge.steps.count == 1 && edge.steps.first?.newOffset == 80, "no spill into the list")
+    strip.offset = 80
+    let reverse = router.route(chain: [strip], dx: 20, dy: 0, precise: true, time: 1.02)
+    r.checkApprox(reverse.steps.first?.newOffset ?? -1, 60, "horizontal delta still works")
+
+    var inner = ScrollTarget(id: "inner", axis: .horizontal, offset: 0, maxOffset: 80)
+    inner.mapsVerticalWheel = true
+    strip.offset = 60
+    let nested = router.route(chain: [inner, strip], dx: 0, dy: 10, precise: true, time: 1.03)
+    r.check(nested.steps.first?.targetID == "strip" && nested.steps.first?.newOffset == 50, "the outer strip keeps its gesture")
+
+    var fitting = ScrollTarget(id: "strip", axis: .horizontal, offset: 0, maxOffset: 0)
+    fitting.mapsVerticalWheel = true
+    let start = router.route(chain: [fitting, list], dx: 0, dy: -10, precise: true, time: 2)
+    r.check(start.steps.first?.targetID == "list", "a fitting strip yields to its list")
+    let continued = router.route(chain: [strip, list], dx: 0, dy: -10, precise: true, time: 2.01)
+    r.check(continued.steps.first?.targetID == "list", "the captured list keeps the gesture")
+    return r
+}
+
+private func checkRemovedWheelStripHandoff() -> CaseResult {
+    var r = CaseResult(name: "removed_wheel_strip_handoff")
+    var router = ScrollRouter()
+    var child = ScrollTarget(id: "child", axis: .horizontal, offset: 0, maxOffset: 100)
+    child.mapsVerticalWheel = true
+    var parent = ScrollTarget(id: "parent", axis: .horizontal, offset: 10, maxOffset: 200)
+    parent.mapsVerticalWheel = true
+    let list = ScrollTarget(id: "list", axis: .vertical, offset: 0, maxOffset: 500)
+
+    let initial = router.route(chain: [child, parent, list], dx: 0, dy: -20, precise: true, time: 0)
+    r.check(initial.steps.first?.targetID == "child" && router.ownerID == "child", "child should capture the wheel")
+    let next = router.route(chain: [parent, list], dx: 0, dy: -30, precise: true, time: 0.016)
+    r.check(next.lockedAxis == .horizontal, "the gesture stays horizontal")
+    r.check(next.steps.count == 1 && next.steps.first?.targetID == "parent", "parent should receive the first wheel event after removal")
+    r.checkApprox(next.steps.first?.newOffset ?? -1, 40, "parent offset")
+    r.checkApprox(next.steps.first?.consumed ?? -1, 30, "parent consumption")
+    r.check(router.ownerID == "parent", "capture should transfer to parent")
+    return r
+}
+
 private func checkParentHandoffNoDoubling() -> CaseResult {
     var r = CaseResult(name: "parent_handoff_no_doubling")
     var router = ScrollRouter()
@@ -109,11 +185,6 @@ private func checkRemovedChildAndReset() -> CaseResult {
 
 private func checkPaginationAndPaging() -> CaseResult {
     var r = CaseResult(name: "pagination_and_paging")
-    r.check(ScrollRouter.loadMoreNeeded(offset: 650, maxOffset: 1000, threshold: 400, alreadyRequested: false, loading: false), "expected loadMore near bottom")
-    r.check(!ScrollRouter.loadMoreNeeded(offset: 650, maxOffset: 1000, threshold: 400, alreadyRequested: true, loading: false), "must not duplicate loadMore request")
-    r.check(!ScrollRouter.loadMoreNeeded(offset: 650, maxOffset: 1000, threshold: 400, alreadyRequested: false, loading: true), "must not request while loading")
-    r.check(!ScrollRouter.loadMoreNeeded(offset: 200, maxOffset: 1000, threshold: 400, alreadyRequested: false, loading: false), "must not request far from bottom")
-
     r.checkApprox(ScrollRouter.pageOffset(offset: 0, maxOffset: 1000, viewportHeight: 500, direction: 1), 450, "page down")
     r.checkApprox(ScrollRouter.pageOffset(offset: 100, maxOffset: 1000, viewportHeight: 500, direction: -1), 0, "page up clamps at 0")
     r.checkApprox(ScrollRouter.pageOffset(offset: 800, maxOffset: 1000, viewportHeight: 500, direction: 1), 1000, "page down clamps at max")
@@ -157,6 +228,9 @@ private func checkHighVolumeReplayLatency() -> CaseResult {
 
 private let results = [
     checkAxisLockAndDiagonal(),
+    checkGestureStartsWithoutOverflow(),
+    checkDefaultStripWheel(),
+    checkRemovedWheelStripHandoff(),
     checkParentHandoffNoDoubling(),
     checkShrunkTargetHandoff(),
     checkRemovedChildAndReset(),

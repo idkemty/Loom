@@ -3,7 +3,7 @@ import CoreText
 import XCTest
 @testable import LoomCompiler
 @testable import LoomCore
-@testable import LoomUI
+@_spi(LoomBench) @testable import LoomUI
 
 final class TextMorphTests: XCTestCase {
     override func tearDown() {
@@ -128,6 +128,21 @@ final class TextMorphTests: XCTestCase {
         XCTAssertEqual(a, b)
     }
 
+    func testColoursWithTheSameHashStillDiffer() throws {
+        func style(_ color: String) throws -> Int {
+            let document = try LoomCompiler.compile("Text { Span(\"a\").color(\"\(color)\") }.id(\"t\")")
+            let view = LoomView(document: document, frame: NSRect(x: 0, y: 0, width: 40, height: 40))
+            view.updateNow()
+            let box = try XCTUnwrap(layer(view).box)
+            let atlas = LoomGlyphAtlas.make(box: box, color: .black, bounds: CGRect(origin: .zero, size: box.size), scale: 2, inset: Insets(), align: .start, space: LoomRasterSpace.sRGB, limit: 4)
+            return try XCTUnwrap(atlas?.glyphs.first).style
+        }
+        for (one, other) in [("#000000", "#feb24c"), ("#ffffff", "#a36935"), ("#2481cc", "#e81594")] {
+            XCTAssertNotEqual(try style(one), try style(other), other)
+            XCTAssertEqual(try style(one), try style(one), one)
+        }
+    }
+
     func testAMorphOutlivesNothing() throws {
         let v = try view("One")
         let l = try layer(v)
@@ -156,6 +171,21 @@ final class TextMorphTests: XCTestCase {
         }
         XCTAssertNil(l.morph)
         XCTAssertTrue(l.hasGlyphs)
+    }
+
+    func testAReplayedMorphEndsOnTheSceneClock() throws {
+        TextLayer.reducesMotion = { false }
+        SnapshotReplay.begin(7)
+        defer { SnapshotReplay.end() }
+        let v = try view("18 selected")
+        v.runtime.set("t", .string("19 selected"))
+        v.updateNow()
+        let l = try layer(v)
+        let total = try XCTUnwrap(l.morph).total
+        RunLoop.main.run(until: Date().addingTimeInterval(total + 0.4))
+        XCTAssertNotNil(l.morph)
+        SnapshotReplay.advance(total + 0.01)
+        XCTAssertNil(l.morph)
     }
 
     func testUnchangedTextAndOtherTransitionsDoNotMorph() throws {
@@ -236,9 +266,12 @@ final class TextMorphTests: XCTestCase {
         XCTAssertEqual(tick.type, .fade)
         XCTAssertNil(l.mask)
         XCTAssertFalse(l.superlayer?.sublayers?.contains { $0.name == "loom.stream.outgoing" } ?? true)
-        XCTAssertTrue(TextStream.isNumericUpdate("بقي ١٢:٣٤", "بقي ١٢:٣٥"))
-        XCTAssertTrue(TextStream.isNumericUpdate("بقي ۱۲:۳۴", "بقي ۱۲:۳۵"))
-        XCTAssertFalse(TextStream.isNumericUpdate("Downloading 42 MB", "Installing 42 MB"))
+        XCTAssertTrue(LoomStreamedText.isNumericUpdate("بقي ١٢:٣٤", "بقي ١٢:٣٥"))
+        XCTAssertTrue(LoomStreamedText.isNumericUpdate("بقي ۱۲:۳۴", "بقي ۱۲:۳۵"))
+        XCTAssertFalse(LoomStreamedText.isNumericUpdate("Downloading 42 MB", "Installing 42 MB"))
+        XCTAssertFalse(LoomStreamedText.isNumericUpdate("Saved.", "Saved:"))
+        XCTAssertFalse(LoomStreamedText.isNumericUpdate("Wait...", "Wait."))
+        XCTAssertTrue(LoomStreamedText.isNumericUpdate("Total: 9.5.", "Total: 1,204."))
 
         TextLayer.reducesMotion = { true }
         v.runtime.set("t", .string("Unpacking"))

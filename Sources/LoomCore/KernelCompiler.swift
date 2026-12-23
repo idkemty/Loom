@@ -27,6 +27,22 @@ struct KMemo: Hashable {
     var scalar: Bool
 }
 
+struct KArgAtom: Hashable {
+    var base: UInt8 = 0
+    var a: Int32 = 0
+    var b: Int32 = 0
+    var access: UInt8 = 0
+    var param: Int32 = 0
+}
+
+struct KExprKey: Hashable {
+    var kind: Int32
+    var count: UInt8
+    var a0: KArgAtom
+    var a1: KArgAtom
+    var a2: KArgAtom
+}
+
 struct KEnv {
     var vals: [KV?]
     var root: Bool
@@ -48,13 +64,31 @@ private indirect enum KMerge {
     case rec(Int32, [KMerge])
 }
 
+struct KConstant: Hashable {
+    let value: Value
+
+    static func == (a: KConstant, b: KConstant) -> Bool { identical(a.value, b.value) }
+
+    static func identical(_ a: Value, _ b: Value) -> Bool {
+        switch (a, b) {
+        case let (.list(x), .list(y)): return x.count == y.count && zip(x, y).allSatisfy { identical($0, $1) }
+        case let (.record(x), .record(y)):
+            let sameKeys = x.shape === y.shape || x.count == y.count && zip(x.shape.keys, y.shape.keys).allSatisfy { LoomText.identical($0, $1) }
+            return sameKeys && zip(x.values, y.values).allSatisfy { identical($0, $1) }
+        default: return LazyEdit.identical(a, b)
+        }
+    }
+
+    func hash(into hasher: inout Hasher) { hasher.combine(value) }
+}
+
 struct KCompiler {
     let program: [Expr]
     let speculate: Bool
     var code: [KI] = []
     var prologue: [KI] = []
     var consts: [Value] = []
-    var constIndex: [Value: Int32] = [:]
+    var constIndex: [KConstant: Int32] = [:]
     var names: [String] = []
     var nameIndex: [String: Int32] = [:]
     var caches: Int32 = 0
@@ -62,27 +96,32 @@ struct KCompiler {
     var literalIndex: [ObjectIdentifier: Int32] = [:]
     var operands: [Int32] = []
     var sInit: [KS] = []
-    var scalarConsts: [Value: Int32] = [:]
+    var scalarConsts: [KConstant: Int32] = [:]
     var values: Int32 = 0
     var lists: Int32 = 0
     var memo: [[KMemo: Int32]] = [[:]]
+    var exprMemo: [[KExprKey: (value: KV, cost: Int, operands: Int32, costDelta: Int32)]] = [[:]]
     var strings: Set<Int32> = []
     var inline: [Int32] = []
     var depth = 0
     var usesEnvironment = false
+    var impureOps = 0
     var cost = 0
     var loops = 0
     var looping = false
     var inPlaceSlot: Int32?
     var inPlaceList: Int32 = -1
     var nest = 0
+    var memoIndexReg: Int32 = -1
     var columns: Int32 = 0
     var memos: Int32 = 0
+    var memoIndices: [Int32] = []
     var volatileSlots: Set<Int32> = []
     var homeIndex: [Int32: Int] = [:]
     var homes: [KHome] = []
     var assigned: Set<Int32> = []
     var liveIn: Set<Int32> = []
+    var loopIndex: Int32 = 0
     var pendingSteps = 0
 
     static let inlineDepth = 10
@@ -114,7 +153,7 @@ struct KCompiler {
             try relocate(body, by: prologue.count)
             guard code.count <= Kernel.codeLimit else { return nil }
             return Kernel(code: code, consts: consts, names: names, caches: Int(caches), shapes: literals.map { $0.shape }, operands: operands, callees: [], sInit: sInit,
-                          values: Int(values), lists: Int(lists), result: result, baseCost: cost, usesEnvironment: usesEnvironment, columns: Int(columns), memos: Int(memos))
+                          values: Int(values), lists: Int(lists), result: result, baseCost: cost, usesEnvironment: usesEnvironment, columns: Int(columns), memos: Int(memos), memoIndices: memoIndices)
         } catch {
             return nil
         }
@@ -144,10 +183,11 @@ struct KCompiler {
     }
 
     mutating func constS(_ v: Value) throws -> Int32 {
-        if let r = scalarConsts[v] { return r }
+        let key = KConstant(value: v)
+        if let r = scalarConsts[key] { return r }
         guard let k = KS(v) else { throw KFail() }
         let r = try newS(k)
-        scalarConsts[v] = r
+        scalarConsts[key] = r
         return r
     }
 
@@ -171,9 +211,10 @@ struct KCompiler {
     }
 
     mutating func constant(_ v: Value) -> Int32 {
-        if let i = constIndex[v] { return i }
+        let key = KConstant(value: v)
+        if let i = constIndex[key] { return i }
         consts.append(v)
-        constIndex[v] = Int32(consts.count - 1)
+        constIndex[key] = Int32(consts.count - 1)
         return Int32(consts.count - 1)
     }
 
@@ -190,6 +231,68 @@ struct KCompiler {
 
     mutating func remember(_ k: KMemo, _ r: Int32) {
         memo[memo.count - 1][k] = r
+    }
+
+    mutating func pushScope() {
+        memo.append([:])
+        exprMemo.append([:])
+    }
+
+    mutating func popScope() {
+        memo.removeLast()
+        exprMemo.removeLast()
+    }
+
+    mutating func argAtom(_ k: KV) -> KArgAtom? {
+        switch k {
+        case let .c(v):
+            if case let .double(d) = v, d.isNaN || (d == 0 && d.sign == .minus) { return nil }
+            return KArgAtom(base: 0, a: constant(v), b: 0, access: 0, param: 0)
+        case let .field(base, s):
+            guard let (bk, ba, bb) = baseKey(base) else { return nil }
+            return KArgAtom(base: bk, a: ba, b: bb, access: 1, param: s)
+        case let .indexK(base, n):
+            guard let (bk, ba, bb) = baseKey(base) else { return nil }
+            return KArgAtom(base: bk, a: ba, b: bb, access: 2, param: n)
+        default:
+            guard let (bk, ba, bb) = baseKey(k) else { return nil }
+            return KArgAtom(base: bk, a: ba, b: bb, access: 0, param: 0)
+        }
+    }
+
+    mutating func makeExprKey(kind: Int32, _ args: [KV]) -> KExprKey? {
+        guard !looping, inPlaceSlot == nil, volatileSlots.isEmpty, args.count <= 3 else { return nil }
+        var a0 = KArgAtom(), a1 = KArgAtom(), a2 = KArgAtom()
+        if args.count > 0 {
+            guard let x = argAtom(args[0]) else { return nil }
+            a0 = x
+        }
+        if args.count > 1 {
+            guard let x = argAtom(args[1]) else { return nil }
+            a1 = x
+        }
+        if args.count > 2 {
+            guard let x = argAtom(args[2]) else { return nil }
+            a2 = x
+        }
+        return KExprKey(kind: kind, count: UInt8(args.count), a0: a0, a1: a1, a2: a2)
+    }
+
+    func recallExpr(_ k: KExprKey) -> (value: KV, cost: Int, operands: Int32, costDelta: Int32)? {
+        guard !looping, inPlaceSlot == nil, volatileSlots.isEmpty else { return nil }
+        for level in exprMemo.reversed() { if let r = level[k] { return r } }
+        return nil
+    }
+
+    mutating func rememberExpr(_ k: KExprKey, _ r: KV, _ c: Int, operands start: Int32 = -1, costDelta: Int32 = -1) {
+        guard !looping, inPlaceSlot == nil, volatileSlots.isEmpty, !aggregate(r) else { return }
+        exprMemo[exprMemo.count - 1][k] = (r, Swift.max(0, c), start, costDelta)
+    }
+
+    mutating func addCost(_ delta: Int) throws {
+        let (next, overflow) = cost.addingReportingOverflow(delta)
+        guard !overflow, next <= LoomRuntimeLimits.appExpressionSteps else { throw KFail() }
+        cost = next
     }
 
     func loopInvariant(_ k: KV) -> Bool {
@@ -640,7 +743,7 @@ struct KCompiler {
             switch op {
             case .not: return .c(.bool(!x.isTruthy))
             case .neg:
-                if case let .int(i) = x { return .c(.int(0 &- i)) }
+                if case let .int(i) = x, i != .min { return .c(.int(0 &- i)) }
                 return .c(.double(-(x.asDouble ?? 0)))
             }
         }
@@ -662,8 +765,10 @@ struct KCompiler {
     static let memoLimit: Int32 = 16
 
     static let foldable: Set<Builtin> = [.min, .max, .abs, .round, .floor, .ceil, .sin, .cos, .tan, .atan2, .pow, .sqrt, .clamp, .str, .upper, .lower, .count, .hex]
+    static let pureCalls: Set<Builtin> = [.lower, .upper, .trim, .count, .indexOf, .contains, .substring, .startsWith, .endsWith, .isEmpty, .utf16, .abs, .round, .floor, .ceil, .min, .max, .clamp, .sqrt, .sin, .cos, .tan, .atan2, .pow, .str, .fixed, .hex, .compact, .parseInt, .parseDouble]
 
     mutating func call(_ fn: Builtin, _ args: [KV]) throws -> KV {
+        if !KCompiler.pureCalls.contains(fn), fn != .range { impureOps += 1 }
         if fn == .range, args.count == 1 || args.count == 2 { return .range(args) }
         if KCompiler.foldable.contains(fn) {
             var values: [Value] = []
@@ -677,6 +782,15 @@ struct KCompiler {
             }
         }
         if fn == .count, args.count == 1, case let .tuple(items) = args[0] { return .c(.int(items.count)) }
+        let exprKey = KCompiler.pureCalls.contains(fn) ? makeExprKey(kind: Int32(fn.rawValue), args) : nil
+        if let exprKey, let hit = recallExpr(exprKey) {
+            try addCost(hit.cost)
+            if hit.operands >= 0 {
+                try emit(KI(op: .costV, a: hit.operands, b: Int32(args.count), c: Int32(fn.rawValue)))
+            }
+            return hit.value
+        }
+        let savedCost = cost
         if looping, fn == .count, args.count == 1, loopInvariant(args[0]) {
             let start = try operandList(args)
             let d = try newV()
@@ -706,17 +820,24 @@ struct KCompiler {
             if let op {
                 let a = try toScalar(args[0])
                 let b = args.count > 1 ? try toScalar(args[1]) : 0
-                return .s(try pure(op, a, b))
+                let out = KV.s(try pure(op, a, b))
+                if let exprKey { rememberExpr(exprKey, out, cost - savedCost) }
+                return out
             }
         }
-        if fn.requiresEnvironment { usesEnvironment = true }
+        if fn.requiresEnvironment {
+            usesEnvironment = true
+            impureOps += 1
+        }
         if nest > 0 || looping, KCompiler.invariantText.contains(fn), args.count == 1, loopInvariant(args[0]) {
             let start = try operandList(args)
             let d = try newV()
             guard prologue.count < Kernel.codeLimit else { throw KFail() }
             prologue.append(KI(op: .callV, d: d, a: start, b: 1, c: Int32(fn.rawValue)))
             strings.insert(d)
-            return .v(d)
+            let out = KV.v(d)
+            if let exprKey { rememberExpr(exprKey, out, cost - savedCost, operands: start) }
+            return out
         }
         let start = try operandList(args)
         let d = try newV()
@@ -724,13 +845,16 @@ struct KCompiler {
         if nest > 0, fn == .lower || fn == .upper, args.count == 1, memos < KCompiler.memoLimit {
             memos += 1
             memo = memos
+            memoIndices.append(memoIndexReg)
         }
         try emit(KI(op: .callV, d: d, a: start, b: Int32(args.count), c: Int32(fn.rawValue), e: memo))
         switch fn {
         case .str, .upper, .lower, .trim, .join, .fixed, .hex, .compact, .substring, .padStart, .padEnd, .replace, .format, .l10n, .plural, .emojiStripSkinTone, .emojiWithSkinTone, .emojiNormalize: strings.insert(d)
         default: break
         }
-        return .v(d)
+        let out = KV.v(d)
+        if let exprKey { rememberExpr(exprKey, out, cost - savedCost, operands: start) }
+        return out
     }
 
     mutating func relocate(_ buffer: [KI], by offset: Int) throws {
@@ -742,7 +866,7 @@ struct KCompiler {
     }
 
     fileprivate mutating func plan(_ a: KV, _ b: KV) throws -> KMerge {
-        if case let .c(x) = a, case let .c(y) = b, x == y { return .same(a) }
+        if case let .c(x) = a, case let .c(y) = b, KConstant.identical(x, y) { return .same(a) }
         if scalarish(a) && scalarish(b) { return .scalar(try newS()) }
         if speculate, scalarish(a) || scalarish(b), maybeScalar(a), maybeScalar(b) { return .scalar(try newS()) }
         if case let .tuple(xs) = a, case let .tuple(ys) = b, xs.count == ys.count {
@@ -796,32 +920,32 @@ struct KCompiler {
         let before = cost
         let saved = code
         code = []
-        memo.append([:])
+        pushScope()
         cost = 0
         var envA = env
         let x = try run(code0, a.lowerBound, a.upperBound, &envA)
         let costA = cost
         var bufA = code
-        memo.removeLast()
+        popScope()
         code = []
-        memo.append([:])
+        pushScope()
         cost = 0
         var envB = env
         let y = try run(code0, b.lowerBound, b.upperBound, &envB)
         let costB = cost
         var bufB = code
-        memo.removeLast()
+        popScope()
         guard envA.stores == env.stores, envB.stores == env.stores else { throw KFail() }
         let p = try plan(x, y)
         code = bufA
-        memo.append([:])
+        pushScope()
         try fill(x, p)
-        memo.removeLast()
+        popScope()
         bufA = code
         code = bufB
-        memo.append([:])
+        pushScope()
         try fill(y, p)
-        memo.removeLast()
+        popScope()
         bufB = code
         code = saved
         cost = before + 2 + Swift.max(costA, costB)
@@ -860,24 +984,24 @@ struct KCompiler {
         let before = cost
         let saved = code
         code = []
-        memo.append([:])
+        pushScope()
         cost = 0
         var envRight = env
         let y = try run(code0, right.lowerBound, right.upperBound, &envRight)
         let costRight = cost
         var evaluated = code
-        memo.removeLast()
+        popScope()
         guard envRight.stores == env.stores else { throw KFail() }
         let p = try plan(left, y)
         code = evaluated
-        memo.append([:])
+        pushScope()
         try fill(y, p)
-        memo.removeLast()
+        popScope()
         evaluated = code
         code = []
-        memo.append([:])
+        pushScope()
         try fill(left, p)
-        memo.removeLast()
+        popScope()
         let kept = code
         code = saved
         cost = before + 1 + costRight
@@ -893,31 +1017,108 @@ struct KCompiler {
         return merged(p)
     }
 
-    private mutating func apply(_ f: Int32, _ args: [KV]) throws -> KV {
+    private mutating func apply(_ f: Int32, _ args: [KV], tail: Bool) throws -> KV {
         cost += 1
         guard f >= 0, Int(f) < program.count else { return .c(.null) }
+        guard tail ? depth / VM.tailDepthUnit < VM.tailDepthLimit : depth % VM.tailDepthUnit < VM.callDepthLimit else { throw KFail() }
+        let calleeDepth = depth + (tail ? VM.tailDepthUnit : 1)
+        let key = makeExprKey(kind: -1 - f, args)
+        if let key, let hit = recallExpr(key) {
+            try addCost(hit.cost)
+            if hit.costDelta >= 0 {
+                try emit(KI(op: .stAdd, a: hit.costDelta))
+            }
+            return hit.value
+        }
         if inline.count < KCompiler.inlineDepth, !inline.contains(f), code.count < Kernel.codeLimit / 2 {
             let callee = program[Int(f)]
             var size = args.count
             if case let .frame(s)? = callee.code.first { size = Swift.max(size, Int(s)) }
             var env = KEnv(vals: args.map { Optional($0) }, root: false, size: size)
+            let callerDepth = depth
+            let savedCost = cost
+            let savedImpure = impureOps
             inline.append(f)
-            depth += 1
+            depth = calleeDepth
             defer {
                 inline.removeLast()
-                depth -= 1
+                depth = callerDepth
             }
-            return try run(callee.code, 0, callee.code.count, &env)
+            let mark = key == nil ? -1 : try newS()
+            if mark >= 0 {
+                try emit(KI(op: .stMark, d: mark))
+            }
+            let result = try run(callee.code, 0, callee.code.count, &env)
+            try charge(result)
+            if let key, impureOps == savedImpure {
+                let delta = try newS()
+                try emit(KI(op: .stDiff, d: delta, a: mark))
+                rememberExpr(key, result, cost - savedCost, costDelta: delta)
+            }
+            return result
         }
+        impureOps += 1
         let start = try operandList(args)
         let d = try newV()
-        try emit(KI(op: .applyV, d: d, a: start, b: Int32(args.count), c: f, e: Int32(depth + 1)))
+        try emit(KI(op: .applyV, d: d, a: start, b: Int32(args.count), c: f, e: Int32(calleeDepth)))
         return .v(d)
+    }
+
+    private mutating func charge(_ result: KV) throws {
+        switch result {
+        case let .c(v): cost += VM.cost(v)
+        case let .tuple(items): cost += items.count
+        case let .rec(lit, _): cost += literals[Int(lit)].source.count
+        case let .v(r): try emit(KI(op: .charge, a: r))
+        default: break
+        }
     }
 
     private mutating func each(_ op: EachOp, _ f: Int32, _ base: Int, _ source: KV, _ initial: KV?, _ env: KEnv) throws -> KV {
         guard f >= 0, Int(f) < program.count, op != .groupBy else { throw KFail() }
-        guard depth + 1 < VM.callDepthLimit else { throw KFail() }
+        guard depth % VM.tailDepthUnit + 1 < VM.callDepthLimit else { throw KFail() }
+        if (op == .sum || op == .sortBy), !looping, nest == 0, inPlaceSlot == nil, case let .slot(slot) = source {
+            let body = program[Int(f)].code
+            var field: LoomFieldSite?
+            if body.count == 2, case let .local(local) = body[0], local == Int32(base), case let .field(site) = body[1] { field = site }
+            if body.count == 1, case let .localField(local, site) = body[0], local == Int32(base) { field = site }
+            if let field {
+                let name = site(field), cache = newCache()
+                cost += 2
+                if op == .sortBy {
+                    let result = try newV()
+                    try emit(KI(op: .sortSlotFieldV, d: result, a: slot, c: cache, e: name))
+                    return .v(result)
+                }
+                if speculate {
+                    let result = try newS()
+                    try emit(KI(op: .sumSlotFieldS, d: result, a: slot, c: cache, e: name))
+                    return .s(result)
+                }
+                let result = try newV()
+                try emit(KI(op: .sumSlotFieldV, d: result, a: slot, c: cache, e: name))
+                return .v(result)
+            }
+        }
+        if op == .filter, speculate, !looping, nest == 0, inPlaceSlot == nil, case let .slot(slot) = source {
+            let body = program[Int(f)].code
+            var field: LoomFieldSite?
+            var start = 0
+            if body.count == 7, case let .local(local) = body[0], local == Int32(base), case let .field(site) = body[1] { field = site; start = 2 }
+            if body.count == 6, case let .localField(local, site) = body[0], local == Int32(base) { field = site; start = 1 }
+            if let field, case let .slot(center) = body[start],
+               case .binary(.sub) = body[start + 1], case .call(.abs, 1) = body[start + 2],
+               case let .push(limit) = body[start + 3], case .binary(.lt) = body[start + 4],
+               KCompiler.isScalar(limit) {
+                let name = site(field), cache = newCache()
+                let centerReg = try toScalar(.slot(center))
+                let args = try operandList([.s(centerReg), .c(limit)])
+                let result = try newV()
+                cost += 2
+                try emit(KI(op: .filterSlotFieldDistanceS, d: result, a: slot, b: args, c: cache, e: name))
+                return .v(result)
+            }
+        }
         // sortBy collects the keys like map, then sorts the loaded source list by them (`sortList`), so it needs that list.
         if op == .sortBy, case .range = source { throw KFail() }
         let i = try newS()
@@ -981,15 +1182,27 @@ struct KCompiler {
         var bodyEnv = KEnv(vals: vals, root: false, size: vals.count)
         let saved = code
         let savedCost = cost
+        let savedMemoIndexReg = memoIndexReg
         code = []
-        memo.append([:])
+        pushScope()
         cost = 0
         depth += 1
         loops += 1
         nest += 1
+        memoIndexReg = i
         if lo >= 0 { try emit(KI(op: .rangeItem, d: itemReg, a: lo, b: i)) }
         let callee = program[Int(f)]
-        let r = try run(callee.code, 0, callee.code.count, &bodyEnv)
+        var r = try run(callee.code, 0, callee.code.count, &bodyEnv)
+        let scalarResult = scalarish(r) || (speculate && (accScalar || op == .sum) && !aggregate(r) && !stringy(r))
+        if !scalarResult {
+            switch r {
+            case .c, .tuple, .rec: break
+            default:
+                let loaded = try operand(r)
+                r = loaded < 0 ? .s(-1 - loaded) : .v(loaded)
+            }
+            try charge(r)
+        }
         var exits: [Int] = []
         var out: Int32 = -1
         var result: KV = .c(.null)
@@ -1070,7 +1283,7 @@ struct KCompiler {
             try emit(KI(op: .jmp, a: 0))
             code[skip].a = Int32(code.count)
         case .sum:
-            if scalarish(r) || (speculate && !aggregate(r) && !stringy(r)) {
+            if scalarResult || scalarish(r) {
                 let accS = try newS()
                 setup.append(KI(op: .smov, d: accS, a: try constS(.int(0))))
                 let x = try toScalar(r)
@@ -1093,7 +1306,7 @@ struct KCompiler {
             result = .v(accV)
         case .reduce:
             if accScalar {
-                guard scalarish(r) || (speculate && !aggregate(r) && !stringy(r)) else { throw KFail() }
+                guard scalarResult || scalarish(r) else { throw KFail() }
                 try emit(KI(op: .smov, d: acc, a: try toScalar(r)))
                 result = .s(acc)
             } else {
@@ -1116,7 +1329,8 @@ struct KCompiler {
         let bodyCost = cost + 1
         depth -= 1
         nest -= 1
-        memo.removeLast()
+        memoIndexReg = savedMemoIndexReg
+        popScope()
         code = saved
         cost = savedCost + 2
         for s in setup { try emit(s) }
@@ -1214,13 +1428,14 @@ struct KCompiler {
             case let .host(index, argc):
                 let args = try popN(Int(argc))
                 usesEnvironment = true
+                impureOps += 1
                 let start = try operandList(args)
                 let d = try newV()
                 try emit(KI(op: .hostV, d: d, a: start, b: Int32(args.count), c: index))
                 stack.append(.v(d))
             case let .apply(f, argc):
                 let args = try popN(Int(argc))
-                stack.append(try apply(f, args))
+                stack.append(try apply(f, args, tail: pc == code0.count - 1))
             case let .each(op, f, base):
                 let initial = op == .reduce ? try pop() : nil
                 let source = try pop()

@@ -1,29 +1,22 @@
-import AppKit
 import LoomCore
+import LoomGeometry
 
 public enum LoomRaster {
-    static func capture(_ layer: CALayer, size: CGSize, scale: CGFloat, flipped: Bool, pixelLimit: Int = LoomRuntimeLimits.bitmapPixels) -> CGImage? {
+    static func capture(size: CGSize, scale: CGFloat, flipped: Bool, pixelLimit: Int = LoomRuntimeLimits.bitmapPixels, render: (CGContext) -> Void) -> CGImage? {
         guard let pixels = LoomRuntimeLimits.bitmap(width: size.width, height: size.height, scale: scale),
-              pixels.width * pixels.height <= pixelLimit else { return nil }
-        let rect = CGRect(x: 0, y: 0, width: pixels.width, height: pixels.height)
+              let rect = LoomRasterPolicy.captureRect(pixelWidth: pixels.width, pixelHeight: pixels.height, limit: pixelLimit) else { return nil }
         return image(in: rect, scale: 1, flipped: flipped, space: LoomRasterSpace.sRGB) { context in
             context.scaleBy(x: scale, y: scale)
-            layer.render(in: context)
+            render(context)
         }
     }
 
     public static func image(in rect: CGRect, scale: CGFloat, flipped: Bool = true, space: CGColorSpace = CGColorSpaceCreateDeviceRGB(),
                              draw: (CGContext) -> Void) -> CGImage? {
-        guard LoomRuntimeLimits.isSane(rect), scale > 0, space.model == .rgb,
-              let pixels = LoomRuntimeLimits.bitmap(width: rect.size.width, height: rect.size.height, scale: scale),
-              let context = CGContext(data: nil, width: pixels.width, height: pixels.height, bitsPerComponent: 8, bytesPerRow: 0,
+        guard space.model == .rgb, let plan = LoomRasterPlan(rect, scale: scale, flipped: flipped),
+              let context = CGContext(data: nil, width: plan.width, height: plan.height, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: space, bitmapInfo: LoomBitmap.bgra) else { return nil }
-        context.scaleBy(x: scale, y: scale)
-        if flipped {
-            context.translateBy(x: 0, y: rect.height)
-            context.scaleBy(x: 1, y: -1)
-        }
-        context.translateBy(x: -rect.minX, y: -rect.minY)
+        plan.place(scaleBy: { context.scaleBy(x: $0, y: $1) }, translateBy: { context.translateBy(x: $0, y: $1) })
         draw(context)
         return context.makeImage()
     }

@@ -108,8 +108,8 @@ public struct LoomSpriteAnimator: Equatable {
         guard c.fps.isFinite, c.fps > 0, !c.frames.isEmpty else { return }
         let seconds = max(0, seconds)
         let rate = Double(c.fps)
-        let framePosition = seconds * rate
-        let raw = framePosition.rounded(.down)
+        let nearest = (seconds * rate).rounded()
+        let raw = seconds < nearest / rate ? nearest - 1 : nearest
         let last = c.frames.count - 1
         if c.loop {
             if let total = Int(exactly: raw) {
@@ -123,7 +123,7 @@ public struct LoomSpriteAnimator: Equatable {
             index = Int(min(Double(last), raw))
         }
         if Int(exactly: raw) != nil {
-            time = (framePosition - raw) / rate
+            time = min(1 / rate, max(0, seconds - raw / rate))
         } else {
             time = seconds.truncatingRemainder(dividingBy: 1 / rate)
         }
@@ -136,7 +136,7 @@ public struct LoomSpriteAnimator: Equatable {
         let start = (clip, index)
         var budget = 2 * LoomSpriteSheet.maxFramesPerClip
         let elapsed = dt * Double(max(0, speed))
-        guard elapsed.isFinite, (time + elapsed).isFinite else { return false }
+        guard elapsed > 0, elapsed.isFinite, (time + elapsed).isFinite else { return false }
         time += elapsed
         var clipTime = time
         var advanced = 0
@@ -145,9 +145,9 @@ public struct LoomSpriteAnimator: Equatable {
             let c = sheet.clips[clip]
             guard c.fps.isFinite, c.fps > 0, !c.frames.isEmpty else { break }
             let boundary = Double(advanced + 1) / Double(c.fps)
-            guard clipTime >= boundary else { break }
+            guard clipTime.nextUp >= boundary else { break }
             advanced += 1
-            time = clipTime - boundary
+            time = max(0, clipTime - boundary)
             if index + 1 < c.frames.count {
                 index += 1
             } else if c.loop {

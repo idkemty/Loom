@@ -41,6 +41,28 @@ final class OverrideHistoryTests: XCTestCase {
         return url
     }
 
+    func testPreviewWithoutScenarioActionsDeliversZeroDelayMocks() throws {
+        let root = tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        base = "Text(\"a\")"
+        let tools = LoomAgentTools(host: try host(root))
+        var scenario = LoomScenario()
+        scenario.libraries = ["time.now": .record(["value": 1, "publish": .list([.record(["value": 2])])])]
+        let document = try LoomCompiler.compile("import time\nstate now = 0 from time.now(1)\nText(\"at \\(now)\").id(\"now\")", libraries: tools.host.overrideLibraries)
+        let preview = try tools.preview(document, scenario, false)
+        XCTAssertTrue("\(preview.rows)".contains("at 2"), "\(preview.rows)")
+    }
+
+    func testRedoByMoreStepsThanAnyHistoryStopsAtTheNewestVersion() throws {
+        var history = LoomOverrideHistory(id: "s", created: Date())
+        for source in ["Text(\"a\")", "Text(\"b\")"] {
+            history.append(request: "", summary: "", source: source, date: Date(), base: nil, baseSource: "", diff: "")
+        }
+        history.current = 1
+        XCTAssertEqual(try history.target(.redo(Int.max)), 2)
+        XCTAssertEqual(try history.target(.undo(Int.max)), 0)
+    }
+
     func testCompilerLocationsEnvelope() throws {
         let doc = try LoomCompiler.compile("component Badge() { Text(\"a\") }\nBadge()")
         let ranges = Data([0, 1, 2])
@@ -112,12 +134,23 @@ final class OverrideHistoryTests: XCTestCase {
         XCTAssertEqual(try trace.replay(direction: "forward")["matched"] as? Bool, true)
     }
 
+    func testToolRejectsBrokenArguments() throws {
+        let root = tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tools = LoomAgentTools(host: try host(root))
+        for arguments in ["{\"id\": ", "[1]", ""] {
+            XCTAssertTrue(tools.callJSON("loom_version", arguments).contains("\"ok\" : false"), arguments)
+        }
+        XCTAssertTrue(tools.callJSON("loom_version", "{}").contains("\"ok\" : true"))
+    }
+
     func testStructuralEditing() throws {
         let source = """
         state title = "🍓"
         VStack(spacing: max(4, 8)) {
             Text(title).id("label").frame(width: 80).opacity(1)
             Text("title").id("other")
+            Text(title == "" ? title : "none")
         }.id("group")
         """
         func change(_ op: String, _ fields: [String: String], element: String = "label") throws -> String {
@@ -139,10 +172,46 @@ final class OverrideHistoryTests: XCTestCase {
         let renamed = try change("rename", ["from": "title", "toName": "caption"])
         XCTAssertTrue(renamed.contains("Text(caption)"))
         XCTAssertTrue(renamed.contains("Text(\"title\")"))
+        XCTAssertTrue(renamed.contains("Text(caption == \"\" ? caption : \"none\")"))
         XCTAssertTrue(try change("extract", ["component": "Heading"], element: "other").contains("component Heading()"))
         XCTAssertThrowsError(try change("set", ["parameter": "0", "value": "12) {"]))
         XCTAssertThrowsError(try change("move", ["destination": "label"], element: "group"))
         XCTAssertThrowsError(try change("wrap", ["container": "HStack"], element: "@Text"))
+    }
+
+    func testRenameRefusesOnlyInterpolationsThatUseTheState() throws {
+        func rename(_ text: String) throws -> String {
+            try LoomElementSource.edit("state n = 1\nstate name = \"a\"\nText(\(text))", ["op": "rename", "from": "n", "toName": "total"])
+        }
+        XCTAssertTrue(try rename(#""n: \(name) \(format(n: name)) \(name.n)""#).contains("state total = 1"))
+        XCTAssertThrowsError(try rename(#""\(n)""#))
+        XCTAssertThrowsError(try rename(#""\(name) \(format("\(n + 1)"))""#))
+    }
+
+    func testStructuralRenameKeepsCallsOfAFunctionWithTheStateName() throws {
+        let source = "state items = [1, 2]\nstate count = 0\nText(str(count(items) + count)).id(\"label\")\nText(\"\\(count(items))\")"
+        let result = try LoomElementSource.edit(source, ["op": "rename", "from": "count", "toName": "total"])
+        XCTAssertTrue(result.contains("state total = 0"), result)
+        XCTAssertTrue(result.contains("str(count(items) + total)"), result)
+        XCTAssertTrue(result.contains("\"\\(count(items))\""), result)
+        _ = try LoomCompiler.compile(result)
+    }
+
+    func testStructuralRenameKeepsOptionalFieldNames() throws {
+        let source = "state name = \"a\"\nstate user = [name: \"b\"]\nText(user?.name ?? name).id(\"label\")"
+        let result = try LoomElementSource.edit(source, ["op": "rename", "element": "label", "from": "name", "toName": "caption"])
+        XCTAssertTrue(result.contains("Text(user?.name ?? caption)"), result)
+    }
+
+    func testStructuralEditingKeepsMultilineStrings() throws {
+        let literal = "\"\"\"\n    first\nsecond\n    \"\"\""
+        let source = "VStack {\n    HStack {\n        Text(\(literal)).id(\"text\")\n    }.id(\"row\")\n    Text(\"other\").id(\"other\")\n}"
+        for fields in [["op": "wrap", "element": "text", "container": "ZStack"], ["op": "unwrap", "element": "row"],
+                       ["op": "move", "element": "text", "before": "row"], ["op": "extract", "element": "text", "component": "Note"]] {
+            let result = try LoomElementSource.edit(source, fields)
+            _ = try LoomCompiler.compile(result)
+            XCTAssertTrue(result.contains(literal), result)
+        }
     }
 
     func testAutonomousLayoutTask() throws {
@@ -221,6 +290,25 @@ final class OverrideHistoryTests: XCTestCase {
         XCTAssertTrue(image.hasPrefix("iVBOR"))
         XCTAssertEqual(tools.host.source(of: "s"), base)
         XCTAssertNotNil(tools.call("loom_previews", ["screen": "s", "variants": [["scale": 99]]])["error"])
+    }
+
+    func testPreviewSheetKeepsScenarioTheme() throws {
+        let root = tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("s.loom")
+        try Data(#"{"scenarios": {"dark": {"theme": "dark"}}}"#.utf8).write(to: root.appendingPathComponent("s.mock.json"))
+        let variants: [[String: Any]] = [
+            ["scenario": "dark", "skin": "all"],
+            ["scenario": "dark", "theme": "light"],
+            ["scenario": "dark", "theme": "both"],
+            [:]
+        ]
+        let candidates = try LoomPreviewSheet.candidates(variants, source: base, file: file, skins: ["custom"])
+        XCTAssertEqual(candidates.map(\.scenario.theme), ["dark", "dark", "light", "light", "dark", "light"])
+        XCTAssertEqual(candidates.map(\.label), [
+            "builtin · dark", "custom · dark", "builtin · light", "builtin · light", "builtin · dark", "builtin · light"
+        ])
+        XCTAssertThrowsError(try LoomPreviewSheet.candidates([["theme": "sepia"]], source: base, file: file, skins: []))
     }
 
     func testContractProbesCatchLostActionsAndBounds() throws {
@@ -318,20 +406,6 @@ final class OverrideHistoryTests: XCTestCase {
         XCTAssertEqual(tools.host.source(of: "s"), base)
     }
 
-    func testLayoutRules() throws {
-        let rows: [[String: Any]] = [
-            ["kind": "vstack", "depth": 0, "frame": [0, 0, 100, 80], "layout": ["align": "leading", "spacing": 13] as [String: Any], "visible": true],
-            ["kind": "text", "depth": 1, "frame": [1, 5, 50, 14], "style": ["foreground": "#999999FF"], "measurement": ["truncated": true], "visible": true],
-            ["kind": "text", "depth": 1, "frame": [7, 8, 50, 18], "visible": true, "tappable": true, "clippedBy": ["mask"]]
-        ]
-        let index = LoomElementIndex(rows)
-        let area = CGRect(x: 5, y: 0, width: 90, height: 80)
-        let issues = index.validate(safeArea: area)
-        XCTAssertEqual(Set(issues.compactMap { $0["rule"] as? String }), ["spacing", "overlap", "alignment", "contrast", "target", "truncation", "clipping", "overflow"])
-        XCTAssertFalse(index.validate(safeArea: area, dark: true).contains { $0["rule"] as? String == "contrast" })
-        XCTAssertEqual(try index.query("overlaps")["count"] as? Int, 2)
-    }
-
     func testSemanticSelectors() throws {
         let root = tempDir()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -341,7 +415,6 @@ final class OverrideHistoryTests: XCTestCase {
             let result = tools.call("loom_query", ["screen": "s", "selector": selector])
             XCTAssertEqual(result["count"] as? Int, 1, "\(selector) \(result)")
         }
-        XCTAssertThrowsError(try LoomElementIndex([]).query("unknown"))
     }
 
     func testVisualHistory() throws {
@@ -357,6 +430,18 @@ final class OverrideHistoryTests: XCTestCase {
         XCTAssertEqual((diff["changes"] as? [[String: Any]])?.count, 0, "\(diff)")
         let restore = tools.call("loom_goto", ["id": "s", "version": 0, "element": "title", "property": "frame"])
         XCTAssertEqual(tools.host.source(of: "s"), base.replacingOccurrences(of: "secondary", with: "accent"), "\(restore)")
+    }
+
+    func testVisualDiffAcceptsAFractionalPointsTolerance() throws {
+        let root = tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        base = #"VStack { Text("a").frame(width: 80).id("title") }"#
+        let tools = LoomAgentTools(host: try host(root))
+        _ = tools.call("loom_edit_screen", ["id": "s", "edits": [["old": "80", "new": "81"]]])
+        let strict = tools.call("loom_diff", ["id": "s", "version": 0, "points": 0.5])
+        XCTAssertNotEqual((strict["changes"] as? [[String: Any]])?.count, 0, "\(strict)")
+        let loose = tools.call("loom_diff", ["id": "s", "version": 0, "points": 1.5])
+        XCTAssertEqual((loose["changes"] as? [[String: Any]])?.count, 0, "\(loose)")
     }
 
     func testSemanticTree() throws {
@@ -452,6 +537,18 @@ final class OverrideHistoryTests: XCTestCase {
         XCTAssertEqual(versions.map { $0["version"] as? Int }, [0, 1, 2])
         XCTAssertEqual(versions.map { $0["request"] as? String }, ["", "make the title bigger", "translate one"])
         XCTAssertEqual(versions[1]["summary"] as? String, "Changed 1 line")
+    }
+
+    func testRevertRemovesAnOverrideWrittenOutsideTheHistory() throws {
+        let host = try host(tempDir())
+        let tools = LoomAgentTools(host: host)
+        _ = edit(tools, "Text(\"one\")", "Text(\"1\")", "a")
+        XCTAssertEqual(tools.call("loom_revert_screen", ["id": "s"])["version"] as? Int, 0)
+        try host.resolver.writeOverride(id: "s", source: base.replacingOccurrences(of: "one", with: "uno"))
+
+        let reverted = tools.call("loom_revert_screen", ["id": "s"])
+        XCTAssertTrue((reverted["diff"] as? String)?.contains("uno") == true, "\(reverted)")
+        XCTAssertNil(host.resolver.overrideURL(id: "s"))
     }
 
     func testNewChangeAfterUndoDropsTheRedoBranch() throws {

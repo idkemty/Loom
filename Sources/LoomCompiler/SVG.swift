@@ -41,6 +41,8 @@ final class XMLElement {
     let name: String
     var attrs: [String: String]
     var children: [XMLElement] = []
+    weak var parent: XMLElement?
+    var text = ""
 
     init(name: String, attrs: [String: String]) {
         self.name = name
@@ -54,6 +56,8 @@ struct XMLReader {
     let maxDepth: Int
     var i = 0
     var elements = 0
+    var prefixes: Set<Substring> = ["svg"]
+    var linkPrefix: Substring = "xlink"
 
     init(bytes: [UInt8], maxElements: Int, maxDepth: Int) {
         self.bytes = bytes
@@ -109,14 +113,19 @@ struct XMLReader {
         var stack = [document]
         while i < bytes.count {
             guard bytes[i] == UInt8(ascii: "<") else {
+                let start = i
                 while i < bytes.count, bytes[i] != UInt8(ascii: "<") { i += 1 }
+                if let parent = stack.last, parent.name == "style" { parent.text += XMLReader.decodeEntities(bytes[start..<i]) }
                 continue
             }
             if starts("<!--") {
                 i += 4
                 try skip(past: "-->")
             } else if starts("<![CDATA[") {
+                i += 9
+                let start = i
                 try skip(past: "]]>")
+                if let parent = stack.last, parent.name == "style" { parent.text += String(decoding: bytes[start..<i - 3], as: UTF8.self) }
             } else if starts("<!") {
                 var bracket = 0
                 while i < bytes.count {
@@ -132,11 +141,11 @@ struct XMLReader {
                 i += 2
                 let n = try name()
                 try skip(past: ">")
-                guard stack.count > 1, stack.last?.name == XMLReader.local(n) else { throw SVGError(message: "mismatched </\(n)>") }
+                guard stack.count > 1, stack.last?.name == local(n) else { throw SVGError(message: "mismatched </\(n)>") }
                 stack.removeLast()
             } else {
                 i += 1
-                let n = XMLReader.local(try name())
+                let n = try name()
                 var attrs: [String: String] = [:]
                 var closed = false
                 while true {
@@ -145,8 +154,9 @@ struct XMLReader {
                     if bytes[i] == UInt8(ascii: ">") { i += 1; break }
                     if starts("/>") { i += 2; closed = true; break }
                     let key = try name()
+                    guard attrs[key] == nil else { throw SVGError(message: "duplicate attribute \(key)") }
                     skipSpace()
-                    guard i < bytes.count, bytes[i] == UInt8(ascii: "=") else { attrs[key] = ""; continue }
+                    guard i < bytes.count, bytes[i] == UInt8(ascii: "=") else { throw SVGError(message: "unquoted attribute \(key)") }
                     i += 1
                     skipSpace()
                     guard i < bytes.count, bytes[i] == UInt8(ascii: "\"") || bytes[i] == UInt8(ascii: "'") else { throw SVGError(message: "unquoted attribute \(key)") }
@@ -156,13 +166,17 @@ struct XMLReader {
                     while i < bytes.count, bytes[i] != quote { i += 1 }
                     guard i < bytes.count else { throw SVGError(message: "unterminated attribute \(key)") }
                     guard attrs.count < 256 else { throw SVGError(message: "too many attributes") }
-                    attrs[key] = XMLReader.decodeEntities(bytes[start..<i])
+                    attrs[key] = XMLReader.decodeEntities(XMLReader.normalizeSpace(bytes[start..<i]))
                     i += 1
                 }
                 elements += 1
                 guard elements <= maxElements else { throw SVGError(message: "more than \(maxElements) elements") }
-                let e = XMLElement(name: n, attrs: attrs)
-                if let parent = stack.last { parent.children.append(e) }
+                declareNamespaces(&attrs)
+                let e = XMLElement(name: local(n), attrs: attrs)
+                if let parent = stack.last {
+                    e.parent = parent
+                    parent.children.append(e)
+                }
                 if !closed {
                     stack.append(e)
                     guard stack.count <= maxDepth else { throw SVGError(message: "elements nested deeper than \(maxDepth)") }
@@ -176,9 +190,22 @@ struct XMLReader {
         return root
     }
 
-    static func local(_ name: String) -> String {
-        if name.hasPrefix("svg:") { return String(name.dropFirst(4)) }
-        return name
+    private mutating func declareNamespaces(_ attrs: inout [String: String]) {
+        for (key, value) in attrs where key.hasPrefix("xmlns:") {
+            if value == "http://www.w3.org/2000/svg" { prefixes.insert(key.dropFirst(6)) }
+            if value == "http://www.w3.org/1999/xlink" { linkPrefix = key.dropFirst(6) }
+        }
+        if linkPrefix != "xlink", let link = attrs["\(linkPrefix):href"] { attrs["xlink:href"] = link }
+    }
+
+    func local(_ name: String) -> String {
+        guard let colon = name.firstIndex(of: ":"), prefixes.contains(name[..<colon]) else { return name }
+        return String(name[name.index(after: colon)...])
+    }
+
+    static func normalizeSpace(_ raw: ArraySlice<UInt8>) -> ArraySlice<UInt8> {
+        guard raw.contains(where: { $0 != 0x20 && isSpace($0) }) else { return raw }
+        return raw.map { isSpace($0) ? 0x20 : $0 }[...]
     }
 
     static func decodeEntities(_ raw: ArraySlice<UInt8>) -> String {
@@ -239,6 +266,10 @@ struct NumberScanner {
 
     mutating func number() -> Double? {
         skipSeparators()
+        return numberHere()
+    }
+
+    mutating func numberHere() -> Double? {
         let start = i
         var k = i
         if k < b.count, b[k] == UInt8(ascii: "+") || b[k] == UInt8(ascii: "-") { k += 1 }
@@ -275,6 +306,14 @@ struct NumberScanner {
         return v
     }
 
+    mutating func unit(in units: [(String, Double)]) -> Double {
+        for (name, scale) in units where b[i...].starts(with: name.utf8) {
+            i += name.utf8.count
+            return scale
+        }
+        return 1
+    }
+
     mutating func flag() -> Bool? {
         skipSeparators()
         guard i < b.count, b[i] == UInt8(ascii: "0") || b[i] == UInt8(ascii: "1") else { return nil }
@@ -303,7 +342,8 @@ enum SVGPaint {
     case none
     case color(UInt32)
     case current
-    case url(String, fallback: UInt32?)
+    case url(String, fallback: VectorPaint)
+    case context(VectorPaint)
 }
 
 struct SVGStyle {
@@ -316,11 +356,15 @@ struct SVGStyle {
     var cap: UInt8 = 0
     var join: UInt8 = 0
     var miter: Float = 4
+    var strokeFirst = false
+    var markerIndex = 2
+    var markers = SVGMarkers()
     var dash: [Float] = []
     var dashOffset: Float = 0
     var color: UInt32?
     var visible = true
     var clipEvenOdd = false
+    var fontSize: Double = 16
 }
 
 struct SVGBuilder {
@@ -328,11 +372,23 @@ struct SVGBuilder {
     var warnings: [String] = []
     let limits: VectorLimits
     var ids: [String: XMLElement] = [:]
-    var gradientIndex: [ObjectIdentifier: Int32] = [:]
-    var clipIndex: [ObjectIdentifier: Int32] = [:]
+    struct PaintKey: Hashable {
+        let element: ObjectIdentifier
+        let width: CGFloat
+        let height: CGFloat
+        var fontSize: Double = 0
+    }
+
+    var gradientIndex: [PaintKey: Int32] = [:]
+    var clipIndex: [PaintKey: Int32] = [:]
+    var outerClips: [Int32: [Int32]] = [:]
+    var innerClips: [(reference: String, transform: CGAffineTransform)] = []
     var expanding: Set<ObjectIdentifier> = []
     var useDepth = 0
+    var markerContext: VectorNode?
+    var boxClipDepth = 0
     var viewport = CGSize(width: 300, height: 150)
+    var fontSize: Double = 16
     var budget: Int
     let visitLimit: Int
     var visitBudget: Int
@@ -354,11 +410,26 @@ struct SVGBuilder {
         for c in e.children { collectIds(c) }
     }
 
+    mutating func applyStyleSheets(_ root: XMLElement) throws {
+        var sheet = SVGStyleSheet(maximumSteps: limits.maxNodes * 64)
+        func read(_ e: XMLElement) {
+            if e.name == "style" { sheet.add(e) }
+            for child in e.children { read(child) }
+        }
+        read(root)
+        for message in sheet.warnings { warn(message) }
+        try sheet.apply(to: root)
+    }
+
     mutating func build(_ root: XMLElement) throws {
         collectIds(root)
+        try applyStyleSheets(root)
+        if let raw = props(root)["font-size"], let size = SVGBuilder.resolveFontSize(raw, parent: fontSize) {
+            fontSize = size
+        }
         let box = SVGBuilder.numbers(root.attrs["viewBox"] ?? "")
-        let w = root.attrs["width"].flatMap { SVGBuilder.absoluteLength($0) }
-        let h = root.attrs["height"].flatMap { SVGBuilder.absoluteLength($0) }
+        let w = rootLength(root, "width")
+        let h = rootLength(root, "height")
         var vb: [Double]
         if box.count == 4, box[2] > 0, box[3] > 0 {
             vb = box
@@ -377,36 +448,58 @@ struct SVGBuilder {
         try element(root, isRoot: true, style: SVGStyle(), pending: .identity)
     }
 
+    mutating func rootLength(_ root: XMLElement, _ name: String) -> Double? {
+        let styled = props(root)[name].flatMap { SVGBuilder.absoluteLength($0, fontSize: fontSize) }
+        return styled ?? root.attrs[name].flatMap { SVGBuilder.absoluteLength($0, fontSize: fontSize) }
+    }
+
     mutating func scanUnsafe(_ attrs: [String: String]) {
         for k in attrs.keys where k.lowercased().hasPrefix("on") { warn("event attributes are ignored") }
     }
 
-    func props(_ e: XMLElement) -> [String: String] {
+    mutating func props(_ e: XMLElement) -> [String: String] {
         guard let style = e.attrs["style"], !style.isEmpty else { return e.attrs }
         var out = e.attrs
-        for decl in style.split(separator: ";") {
+        var important: Set<String> = []
+        let declarations = SVGStyleSheet.inlineDeclarations(SVGStyleSheet.withoutComments(Array(style.utf8)))
+        for decl in declarations {
             guard let colon = decl.firstIndex(of: ":") else { continue }
             let key = decl[..<colon].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            var value = decl[decl.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
-            if value.hasSuffix("!important") { value = String(value.dropLast(10)).trimmingCharacters(in: .whitespaces) }
             guard !key.isEmpty else { continue }
-            out[key] = value
+            let (value, isImportant) = SVGStyleSheet.stripImportant(decl[decl.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines))
+            guard !SVGStyleSheet.paints.contains(key) || SVGStyleSheet.isPaint(value) else {
+                warn("unknown paint \(value.prefix(32))")
+                continue
+            }
+            for name in SVGStyleSheet.expandedNames(key) {
+                if isImportant { important.insert(name) } else if important.contains(name) { continue }
+                out[name] = value
+            }
         }
         return out
     }
 
     mutating func inherit(_ parent: SVGStyle, _ p: [String: String]) -> SVGStyle {
         var s = parent
-        if let v = p["color"], v != "inherit", let col = SVGBuilder.color(v, current: parent.color) { s.color = col }
-        if let v = p["fill"], v != "inherit" { s.fill = paint(v, current: s.color) }
+        let savedFontSize = fontSize
+        defer { fontSize = savedFontSize }
+        if let v = p["font-size"], let size = SVGBuilder.resolveFontSize(v, parent: parent.fontSize) { s.fontSize = size }
+        fontSize = s.fontSize
+        if let v = p["color"], !SVGBuilder.isInherit(v), let col = SVGBuilder.color(v, current: parent.color) { s.color = col }
+        if let v = p["fill"], !SVGBuilder.isInherit(v), let fill = paint(v, current: s.color) { s.fill = fill }
         if let v = p["fill-opacity"], let f = SVGBuilder.fraction(v) { s.fillOpacity = f }
-        if let v = p["fill-rule"] { s.evenOdd = v.trimmingCharacters(in: .whitespaces) == "evenodd" }
-        if let v = p["clip-rule"] { s.clipEvenOdd = v.trimmingCharacters(in: .whitespaces) == "evenodd" }
-        if let v = p["stroke"], v != "inherit" { s.stroke = paint(v, current: s.color) }
+        if let v = p["fill-rule"], !SVGBuilder.isInherit(v) { s.evenOdd = v.trimmingCharacters(in: .whitespaces).lowercased() == "evenodd" }
+        if let v = p["clip-rule"], !SVGBuilder.isInherit(v) { s.clipEvenOdd = v.trimmingCharacters(in: .whitespaces).lowercased() == "evenodd" }
+        if let v = p["stroke"], !SVGBuilder.isInherit(v), let stroke = paint(v, current: s.color) { s.stroke = stroke }
         if let v = p["stroke-opacity"], let f = SVGBuilder.fraction(v) { s.strokeOpacity = f }
         if let v = p["stroke-width"], let f = length(v, axis: 2), f >= 0 { s.strokeWidth = Float(f) }
+        if let v = p["paint-order"], !SVGBuilder.isInherit(v) {
+            let order = v.lowercased().split(whereSeparator: \.isWhitespace)
+            s.strokeFirst = order.first { $0 == "fill" || $0 == "stroke" } == "stroke"
+            s.markerIndex = order.firstIndex(of: "markers") ?? 2
+        }
         if let v = p["stroke-linecap"] {
-            switch v.trimmingCharacters(in: .whitespaces) {
+            switch v.trimmingCharacters(in: .whitespaces).lowercased() {
             case "butt": s.cap = 0
             case "round": s.cap = 1
             case "square": s.cap = 2
@@ -414,7 +507,7 @@ struct SVGBuilder {
             }
         }
         if let v = p["stroke-linejoin"] {
-            switch v.trimmingCharacters(in: .whitespaces) {
+            switch v.trimmingCharacters(in: .whitespaces).lowercased() {
             case "miter", "miter-clip", "arcs": s.join = 0
             case "round": s.join = 1
             case "bevel": s.join = 2
@@ -422,14 +515,14 @@ struct SVGBuilder {
             }
         }
         if let v = p["stroke-miterlimit"], let f = Double(v.trimmingCharacters(in: .whitespaces)), f >= 1, f < 1e4 { s.miter = Float(f) }
-        if let v = p["stroke-dasharray"], v != "inherit" {
-            if v.trimmingCharacters(in: .whitespaces) == "none" {
+        if let v = p["stroke-dasharray"], !SVGBuilder.isInherit(v) {
+            if v.trimmingCharacters(in: .whitespaces).lowercased() == "none" {
                 s.dash = []
             } else {
                 var parsed: [Float] = []
-                var valid = true
+                var valid = !SVGBuilder.hasEmptyCommaComponent(v)
                 var hasNonZero = false
-                for token in v.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "\t" || $0 == "\n" }) {
+                for token in v.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "\t" || $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) {
                     guard let len = length(String(token), axis: 2), len >= 0 else {
                         valid = false
                         break
@@ -437,58 +530,81 @@ struct SVGBuilder {
                     if len != 0 { hasNonZero = true }
                     parsed.append(Float(len))
                 }
-                if !valid || !hasNonZero {
-                    s.dash = []
-                } else {
-                    if parsed.count % 2 == 1 { parsed += parsed }
-                    if parsed.count > limits.maxDash {
-                        warn("stroke-dasharray longer than \(limits.maxDash) is cut")
-                        parsed = Array(parsed.prefix(limits.maxDash - limits.maxDash % 2))
+                if parsed.isEmpty { valid = false }
+                if valid {
+                    if !hasNonZero {
+                        s.dash = []
+                    } else {
+                        if parsed.count % 2 == 1 { parsed += parsed }
+                        if parsed.count > limits.maxDash {
+                            warn("stroke-dasharray longer than \(limits.maxDash) is cut")
+                            parsed = Array(parsed.prefix(limits.maxDash - limits.maxDash % 2))
+                        }
+                        s.dash = parsed
                     }
-                    s.dash = parsed
                 }
             }
         }
         if let v = p["stroke-dashoffset"], let f = length(v, axis: 2) { s.dashOffset = Float(f) }
-        if let v = p["visibility"] {
-            let trimmed = v.trimmingCharacters(in: .whitespaces)
+        if let v = p["visibility"], !SVGBuilder.isInherit(v) {
+            let trimmed = v.trimmingCharacters(in: .whitespaces).lowercased()
             s.visible = trimmed != "hidden" && trimmed != "collapse"
         }
-        if p["filter"].map({ $0 != "none" }) == true { warn("filters are not supported and are ignored") }
-        if p["mask"].map({ $0 != "none" }) == true { warn("masks are not supported and are ignored") }
-        if p["marker-start"] != nil || p["marker-mid"] != nil || p["marker-end"] != nil || p["marker"] != nil { warn("markers are not supported and are ignored") }
+        if p["filter"].map({ $0.trimmingCharacters(in: .whitespaces).lowercased() != "none" }) == true { warn("filters are not supported and are ignored") }
+        if p["mask"].map({ $0.trimmingCharacters(in: .whitespaces).lowercased() != "none" }) == true { warn("masks are not supported and are ignored") }
+        if let value = p["marker-start"] ?? p["marker"], !Self.isInherit(value) { s.markers.start = reference(value, kind: "marker") }
+        if let value = p["marker-mid"] ?? p["marker"], !Self.isInherit(value) { s.markers.mid = reference(value, kind: "marker") }
+        if let value = p["marker-end"] ?? p["marker"], !Self.isInherit(value) { s.markers.end = reference(value, kind: "marker") }
         return s
     }
 
-    mutating func paint(_ raw: String, current: UInt32?) -> SVGPaint {
+    mutating func inheritedStyle(_ e: XMLElement) -> SVGStyle {
+        let parentStyle = e.parent.map { inheritedStyle($0) } ?? SVGStyle()
+        return inherit(parentStyle, props(e))
+    }
+
+    mutating func paint(_ raw: String, current: UInt32?) -> SVGPaint? {
         let v = raw.trimmingCharacters(in: .whitespaces)
         let lower = v.lowercased()
-        if lower == "none" || lower.hasPrefix("context-") { return .none }
-        if lower == "currentcolor" { return current.map { .color($0) } ?? .current }
+        if let context = markerContext, lower == "context-fill" || lower == "context-stroke" {
+            let paint = lower == "context-fill" ? context.fill : context.stroke
+            if case .gradient = paint {
+                warn("gradient context paint on markers is ignored")
+                return SVGPaint.none
+            }
+            return .context(paint)
+        }
+        if lower == "none" || lower.hasPrefix("context-") { return SVGPaint.none }
+        if lower == "currentcolor" { return .current }
         if lower.hasPrefix("url(") {
-            guard let close = v.firstIndex(of: ")") else { return .none }
+            guard let close = v.firstIndex(of: ")") else { return SVGPaint.none }
             var ref = v[v.index(v.startIndex, offsetBy: 4)..<close].trimmingCharacters(in: .whitespaces)
             if ref.hasPrefix("\"") || ref.hasPrefix("'") { ref = String(ref.dropFirst().dropLast()) }
-            let fallback = SVGBuilder.color(String(v[v.index(after: close)...]).trimmingCharacters(in: .whitespaces), current: current)
+            let spare = v[v.index(after: close)...].trimmingCharacters(in: .whitespaces)
+            let fallback = spare.lowercased() == "currentcolor" ? VectorPaint.current : SVGBuilder.color(spare, current: current).map { .color($0) } ?? .none
             guard ref.hasPrefix("#") else {
                 warn("external references are ignored")
-                return fallback.map { .color($0) } ?? .none
+                switch fallback {
+                case let .color(color): return .color(color)
+                case .current: return .current
+                default: return SVGPaint.none
+                }
             }
             return .url(String(ref.dropFirst()), fallback: fallback)
         }
         if lower.hasPrefix("var(") {
             warn("CSS variables are not supported")
-            return .none
+            return SVGPaint.none
         }
         if let col = SVGBuilder.color(v, current: current) { return .color(col) }
         warn("unknown paint \(v.prefix(32))")
-        return .none
+        return nil
     }
 
     func length(_ raw: String, axis: Int) -> Double? {
         let v = raw.trimmingCharacters(in: .whitespaces)
         if v.hasSuffix("%") {
-            guard let n = Double(v.dropLast()) else { return nil }
+            guard let n = Double(v.dropLast()), n.isFinite else { return nil }
             let base: Double
             switch axis {
             case 0: base = Double(viewport.width)
@@ -497,27 +613,62 @@ struct SVGBuilder {
             }
             return n / 100 * base
         }
-        return SVGBuilder.absoluteLength(v)
+        return SVGBuilder.absoluteLength(v, fontSize: fontSize)
     }
 
     private static let lengthUnits: [(String, Double)] = [
-        ("px", 1), ("pt", 4.0 / 3), ("pc", 16), ("mm", 96 / 25.4), ("cm", 96 / 2.54), ("in", 96), ("em", 16), ("ex", 8), ("rem", 16),
+        ("px", 1), ("pt", 4.0 / 3), ("pc", 16), ("q", 96 / 101.6), ("mm", 96 / 25.4), ("cm", 96 / 2.54), ("in", 96), ("rem", 16), ("em", 16), ("ex", 8),
     ]
 
-    static func absoluteLength(_ raw: String) -> Double? {
-        let v = raw.trimmingCharacters(in: .whitespaces)
+    static func absoluteLength(_ raw: String, fontSize: Double = 16) -> Double? {
+        let v = raw.trimmingCharacters(in: .whitespaces).lowercased()
         if v.hasSuffix("%") { return nil }
         for (u, k) in lengthUnits where v.hasSuffix(u) {
             guard let n = Double(v.dropLast(u.count).trimmingCharacters(in: .whitespaces)), n.isFinite else { return nil }
+            if u == "em" { return n * fontSize }
+            if u == "ex" { return n * fontSize * 0.5 }
             return n * k
         }
         guard let n = Double(v), n.isFinite else { return nil }
         return n
     }
 
+    static func resolveFontSize(_ raw: String, parent: Double) -> Double? {
+        let v = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        if v == "inherit" { return parent }
+        if v.hasSuffix("%") {
+            guard let n = Double(v.dropLast().trimmingCharacters(in: .whitespaces)), n.isFinite, n >= 0 else { return nil }
+            return n / 100 * parent
+        }
+        guard let size = absoluteLength(v, fontSize: parent), size >= 0 else { return nil }
+        return size
+    }
+
+    static func isInherit(_ raw: String) -> Bool {
+        raw.trimmingCharacters(in: .whitespaces).lowercased() == "inherit"
+    }
+
+    static func hasEmptyCommaComponent(_ raw: String) -> Bool {
+        var sawComma = false
+        var hasValue = false
+        for character in raw {
+            if character == "," {
+                guard hasValue else { return true }
+                hasValue = false
+                sawComma = true
+            } else if !(character == " " || character == "\t" || character == "\n" || character == "\r" || character == "\u{000C}") {
+                hasValue = true
+            }
+        }
+        return sawComma && !hasValue
+    }
+
     static func fraction(_ raw: String) -> Float? {
         let v = raw.trimmingCharacters(in: .whitespaces)
-        if v.hasSuffix("%"), let n = Double(v.dropLast()) { return Float(max(0, min(1, n / 100))) }
+        if v.hasSuffix("%") {
+            guard let n = Double(v.dropLast()), n.isFinite else { return nil }
+            return Float(max(0, min(1, n / 100)))
+        }
         guard let n = Double(v), n.isFinite else { return nil }
         return Float(max(0, min(1, n)))
     }
@@ -531,9 +682,11 @@ struct SVGBuilder {
 
     static func aspect(_ raw: String?) -> (UInt8, Bool) {
         guard let raw = raw else { return (5, false) }
-        var alignPart: Substring?
-        var secondPart: Substring?
-        for token in raw.split(separator: " ") where token != "defer" {
+        var alignPart: String?
+        var secondPart: String?
+        for bytes in raw.utf8.split(whereSeparator: XMLReader.isSpace) {
+            let token = String(decoding: bytes, as: UTF8.self)
+            guard token != "defer" else { continue }
             if alignPart == nil {
                 alignPart = token
             } else {
@@ -605,19 +758,96 @@ struct SVGBuilder {
         if let open = lower.firstIndex(of: "("), lower.hasSuffix(")") {
             let fn = lower[..<open]
             let body = lower[lower.index(after: open)..<lower.index(before: lower.endIndex)]
-            let parts = body.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "/" }).map { String($0) }
-            guard parts.count >= 3 else { return nil }
-            func channel(_ s: String, _ scale: Double) -> Double? {
-                if s.hasSuffix("%") { return Double(s.dropLast()).map { $0 / 100 * scale } }
-                return Double(s)
+            var items: [String] = []
+            var item = ""
+            func flushItem() {
+                guard !item.isEmpty else { return }
+                items.append(item)
+                item.removeAll(keepingCapacity: true)
             }
-            let alpha = parts.count >= 4 ? (channel(parts[3], 1) ?? 1) : 1
+            for scalar in body.unicodeScalars {
+                switch scalar {
+                case ",", "/":
+                    flushItem()
+                    items.append(String(scalar))
+                case " ", "\t", "\n", "\r", "\u{000C}":
+                    flushItem()
+                default:
+                    item.unicodeScalars.append(scalar)
+                }
+            }
+            flushItem()
+            func colorValue(_ item: String) -> String? {
+                item == "," || item == "/" ? nil : item
+            }
+            let parts: [String]
+            if items.contains(",") {
+                guard items.count == 5 || items.count == 7 else { return nil }
+                var separated: [String] = []
+                for (index, item) in items.enumerated() {
+                    if index % 2 == 1 {
+                        guard item == "," else { return nil }
+                    } else {
+                        guard let value = colorValue(item) else { return nil }
+                        separated.append(value)
+                    }
+                }
+                parts = separated
+            } else if let slash = items.firstIndex(of: "/") {
+                guard slash == 3, items.count == 5 else { return nil }
+                var separated: [String] = []
+                for item in items[..<slash] + items[(slash + 1)...] {
+                    guard let value = colorValue(item) else { return nil }
+                    separated.append(value)
+                }
+                parts = separated
+            } else {
+                guard items.count == 3 else { return nil }
+                parts = items
+            }
+            let legacyColor = body.contains(",")
+            func channel(_ s: String, _ scale: Double) -> Double? {
+                if !legacyColor && s == "none" { return 0 }
+                if s.hasSuffix("%") {
+                    guard let value = Double(s.dropLast()), value.isFinite else { return nil }
+                    return value / 100 * scale
+                }
+                guard let value = Double(s), value.isFinite else { return nil }
+                return value
+            }
+            let alpha: Double
+            if parts.count == 4 {
+                guard let parsed = channel(parts[3], 1) else { return nil }
+                alpha = parsed
+            } else {
+                alpha = 1
+            }
+            func hslComponent(_ s: String) -> Double? {
+                if !legacyColor && s == "none" { return 0 }
+                if legacyColor, !s.hasSuffix("%") { return nil }
+                let digits = s.hasSuffix("%") ? String(s.dropLast()) : s
+                guard let value = Double(digits), value.isFinite else { return nil }
+                return value / 100
+            }
+            func hue(_ s: String) -> Double? {
+                if !legacyColor && s == "none" { return 0 }
+                for (unit, period) in [("deg", 360.0), ("grad", 400.0), ("rad", 2 * Double.pi), ("turn", 1.0)] where s.hasSuffix(unit) {
+                    guard let value = Double(s.dropLast(unit.count)), value.isFinite else { return nil }
+                    return value.truncatingRemainder(dividingBy: period) * (360 / period)
+                }
+                guard let value = Double(s), value.isFinite else { return nil }
+                return value
+            }
             switch fn {
             case "rgb", "rgba":
+                if legacyColor {
+                    let percentages = parts[..<3].map { $0.hasSuffix("%") }
+                    guard percentages.allSatisfy({ $0 }) || percentages.allSatisfy({ !$0 }) else { return nil }
+                }
                 guard let r = channel(parts[0], 255), let g = channel(parts[1], 255), let b = channel(parts[2], 255) else { return nil }
                 return rgba(r, g, b, max(0, min(1, alpha)))
             case "hsl", "hsla":
-                guard let h = Double(parts[0].replacingOccurrences(of: "deg", with: "")), let s = channel(parts[1], 1), let l = channel(parts[2], 1) else { return nil }
+                guard let h = hue(parts[0]), let s = hslComponent(parts[1]), let l = hslComponent(parts[2]) else { return nil }
                 let (r, g, b) = hsl(h, s, l)
                 return rgba(r * 255, g * 255, b * 255, max(0, min(1, alpha)))
             default: return nil
@@ -637,6 +867,7 @@ struct SVGBuilder {
 
     static func hsl(_ h: Double, _ s: Double, _ l: Double) -> (Double, Double, Double) {
         let hh = (h.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360) / 360
+        let s = max(0, s)
         let q = l < 0.5 ? l * (1 + s) : l + s - l * s
         let p = 2 * l - q
         func f(_ t0: Double) -> Double {
@@ -663,48 +894,110 @@ struct SVGBuilder {
         return out
     }()
 
-    private static func trimTransformName(_ raw: Substring) -> Substring {
-        var start = raw.startIndex
-        var end = raw.endIndex
-        func isSeparator(_ c: Character) -> Bool {
-            c == " " || c == "," || c == "\t" || c == "\n" || c == "\r"
-        }
-        while start < end && isSeparator(raw[start]) { raw.formIndex(after: &start) }
-        while end > start {
-            let prev = raw.index(before: end)
-            if !isSeparator(raw[prev]) { break }
-            end = prev
-        }
-        return raw[start..<end]
-    }
+    private static let transformUnits: [(String, Double)] = lengthUnits + [("deg", 1), ("grad", 0.9), ("rad", 180 / .pi), ("turn", 360)]
 
     static func transform(_ raw: String?) -> CGAffineTransform {
         guard let raw = raw, !raw.isEmpty else { return .identity }
-        var m = CGAffineTransform.identity
-        var rest = Substring(raw)
-        while let open = rest.firstIndex(of: "("), let close = rest[open...].firstIndex(of: ")") {
-            let name = trimTransformName(rest[..<open])
-            let a = numbers(String(rest[rest.index(after: open)..<close])).map { CGFloat($0) }
-            rest = rest[rest.index(after: close)...]
+        var scanner = NumberScanner(raw)
+        var result = CGAffineTransform.identity
+
+        func consume(_ byte: UInt8) -> Bool {
+            guard scanner.i < scanner.b.count, scanner.b[scanner.i] == byte else { return false }
+            scanner.i += 1
+            return true
+        }
+
+        func transformName() -> String? {
+            let start = scanner.i
+            while scanner.i < scanner.b.count {
+                let byte = scanner.b[scanner.i]
+                guard (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte) || (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(byte) else { break }
+                scanner.i += 1
+            }
+            guard scanner.i > start else { return nil }
+            return String(decoding: scanner.b[start..<scanner.i], as: UTF8.self)
+        }
+
+        func arguments() -> [CGFloat]? {
+            var values: [CGFloat] = []
+            scanner.skipSpace()
+            if consume(UInt8(ascii: ")")) { return values }
+            while true {
+                guard let value = scanner.numberHere() else { return nil }
+                values.append(CGFloat(value * scanner.unit(in: transformUnits)))
+                scanner.skipSpace()
+                if consume(UInt8(ascii: ")")) { return values }
+                if consume(UInt8(ascii: ",")) { scanner.skipSpace() }
+            }
+        }
+
+        scanner.skipSpace()
+        while !scanner.atEnd {
+            guard let name = transformName() else { return .identity }
+            scanner.skipSpace()
+            guard consume(UInt8(ascii: "(")), let arguments = arguments() else { return .identity }
+
             var t = CGAffineTransform.identity
             switch name {
-            case "matrix" where a.count == 6: t = CGAffineTransform(a: a[0], b: a[1], c: a[2], d: a[3], tx: a[4], ty: a[5])
-            case "translate" where a.count >= 1: t = CGAffineTransform(translationX: a[0], y: a.count > 1 ? a[1] : 0)
-            case "scale" where a.count >= 1: t = CGAffineTransform(scaleX: a[0], y: a.count > 1 ? a[1] : a[0])
-            case "rotate" where a.count >= 1:
-                let r = a[0] * .pi / 180
-                if a.count >= 3 {
-                    t = CGAffineTransform(translationX: -a[1], y: -a[2]).concatenating(CGAffineTransform(rotationAngle: r)).concatenating(CGAffineTransform(translationX: a[1], y: a[2]))
+            case "matrix" where arguments.count == 6:
+                t = CGAffineTransform(a: arguments[0], b: arguments[1], c: arguments[2], d: arguments[3], tx: arguments[4], ty: arguments[5])
+            case "translate" where arguments.count == 1 || arguments.count == 2:
+                t = CGAffineTransform(translationX: arguments[0], y: arguments.count > 1 ? arguments[1] : 0)
+            case "scale" where arguments.count == 1 || arguments.count == 2:
+                t = CGAffineTransform(scaleX: arguments[0], y: arguments.count > 1 ? arguments[1] : arguments[0])
+            case "translateX" where arguments.count == 1:
+                t = CGAffineTransform(translationX: arguments[0], y: 0)
+            case "translateY" where arguments.count == 1:
+                t = CGAffineTransform(translationX: 0, y: arguments[0])
+            case "scaleX" where arguments.count == 1:
+                t = CGAffineTransform(scaleX: arguments[0], y: 1)
+            case "scaleY" where arguments.count == 1:
+                t = CGAffineTransform(scaleX: 1, y: arguments[0])
+            case "rotate" where arguments.count == 1 || arguments.count == 3:
+                let angle = arguments[0] * .pi / 180
+                if arguments.count == 3 {
+                    t = CGAffineTransform(translationX: -arguments[1], y: -arguments[2]).concatenating(CGAffineTransform(rotationAngle: angle)).concatenating(CGAffineTransform(translationX: arguments[1], y: arguments[2]))
                 } else {
-                    t = CGAffineTransform(rotationAngle: r)
+                    t = CGAffineTransform(rotationAngle: angle)
                 }
-            case "skewX" where a.count == 1: t = CGAffineTransform(a: 1, b: 0, c: tan(a[0] * .pi / 180), d: 1, tx: 0, ty: 0)
-            case "skewY" where a.count == 1: t = CGAffineTransform(a: 1, b: tan(a[0] * .pi / 180), c: 0, d: 1, tx: 0, ty: 0)
-            default: return m
+            case "skewX" where arguments.count == 1:
+                t = CGAffineTransform(a: 1, b: 0, c: tan(arguments[0] * .pi / 180), d: 1, tx: 0, ty: 0)
+            case "skewY" where arguments.count == 1:
+                t = CGAffineTransform(a: 1, b: tan(arguments[0] * .pi / 180), c: 0, d: 1, tx: 0, ty: 0)
+            default:
+                return .identity
             }
-            m = t.concatenating(m)
+            result = t.concatenating(result)
+
+            scanner.skipSpace()
+            if consume(UInt8(ascii: ",")) {
+                scanner.skipSpace()
+                guard !scanner.atEnd else { return .identity }
+            }
         }
-        return m
+        return result
+    }
+
+    mutating func transform(_ p: [String: String]) -> CGAffineTransform {
+        let t = SVGBuilder.transform(p["transform"])
+        guard !t.isIdentity, let raw = p["transform-origin"], let origin = transformOrigin(raw) else { return t }
+        if let box = p["transform-box"]?.trimmingCharacters(in: .whitespaces).lowercased(), box != "view-box" {
+            warn("transform-origin is ignored with transform-box \(box.prefix(32))")
+            return t
+        }
+        return CGAffineTransform(translationX: -origin.x, y: -origin.y).concatenating(t).concatenating(CGAffineTransform(translationX: origin.x, y: origin.y))
+    }
+
+    func transformOrigin(_ raw: String) -> CGPoint? {
+        var parts = raw.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        guard (1...3).contains(parts.count) else { return nil }
+        if parts.count == 1 { parts.append("center") }
+        if ["top", "bottom"].contains(parts[0]) || ["left", "right"].contains(parts[1]) { parts.swapAt(0, 1) }
+        func position(_ part: String, _ axis: Int, _ low: String, _ high: String) -> Double? {
+            length([low: "0%", "center": "50%", high: "100%"][part] ?? part, axis: axis)
+        }
+        guard let x = position(parts[0], 0, "left", "right"), let y = position(parts[1], 1, "top", "bottom") else { return nil }
+        return CGPoint(x: x, y: y)
     }
 
     mutating func addTransform(_ t: CGAffineTransform) -> Int32 {
@@ -725,7 +1018,7 @@ struct SVGBuilder {
         guard visitBudget >= 0 else { throw SVGError(message: "more than \(visitLimit) expanded elements") }
     }
 
-    static let ignoredSilently: Set<String> = ["title", "desc", "metadata", "defs", "linearGradient", "radialGradient", "clipPath", "symbol", "stop"]
+    static let ignoredSilently: Set<String> = ["title", "desc", "metadata", "defs", "linearGradient", "radialGradient", "clipPath", "marker", "symbol", "stop", "style"]
     static let unsupported: [String: String] = [
         "script": "scripts are never run and are ignored",
         "foreignObject": "foreignObject is not supported and is ignored",
@@ -733,9 +1026,7 @@ struct SVGBuilder {
         "filter": "filters are not supported and are ignored",
         "mask": "masks are not supported and are ignored",
         "pattern": "patterns are not supported and are ignored",
-        "style": "CSS style sheets are not supported; use attributes or style=\"…\"",
         "text": "text is not supported; convert it to paths",
-        "marker": "markers are not supported and are ignored",
         "animate": "SVG animations are ignored; animate with Loom modifiers",
         "animateTransform": "SVG animations are ignored; animate with Loom modifiers",
         "animateMotion": "SVG animations are ignored; animate with Loom modifiers",
@@ -745,53 +1036,85 @@ struct SVGBuilder {
         "audio": "audio is not supported and is ignored",
     ]
 
+    static let drawable: Set<String> = ["g", "svg", "a", "switch", "use", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon"]
+
+    static func switchChoice(_ e: XMLElement) -> [XMLElement] {
+        let eligible = e.children.filter { $0.attrs["requiredExtensions"] == nil && !ignoredSilently.contains($0.name) }
+        return (eligible.first { drawable.contains($0.name) } ?? eligible.first).map { [$0] } ?? []
+    }
+
     mutating func element(_ e: XMLElement, isRoot: Bool = false, style parentStyle: SVGStyle, pending: CGAffineTransform, extra: CGAffineTransform = .identity) throws {
+        try spendVisit()
         if SVGBuilder.ignoredSilently.contains(e.name) { return }
         if let message = SVGBuilder.unsupported[e.name] { warn(message); return }
-        try spendVisit()
-        let p = props(e)
+        var p = props(e)
         scanUnsafe(e.attrs)
-        if p["display"]?.trimmingCharacters(in: .whitespaces) == "none" { return }
+        if p["display"]?.trimmingCharacters(in: .whitespaces).lowercased() == "none" { return }
+        let parentFontSize = fontSize
+        defer { fontSize = parentFontSize }
         let style = inherit(parentStyle, p)
-        let local = SVGBuilder.transform(p["transform"]).concatenating(extra)
+        fontSize = style.fontSize
+        var local = transform(p).concatenating(extra), pending = pending
         let opacity = SVGBuilder.fraction(p["opacity"] ?? "1") ?? 1
-        let clip = try clipReference(p["clip-path"])
+        let clip = try clipReference(p["clip-path"]), outer = outerClips[clip] ?? []
+        let clipsToBox = (outer + [clip]).contains { $0 >= 0 && !c.clips[Int($0)].userSpace }
+        if clipsToBox { boxClipDepth += 1 }
+        defer { if clipsToBox { boxClipDepth -= 1 } }
+        let parentViewport = viewport
+        defer { viewport = parentViewport }
+        if e.name == "svg", !isRoot {
+            guard let fit = nestedViewport(e, p) else { return }
+            local = fit.concatenating(local)
+        } else if e.name == "use", !outer.isEmpty {
+            local = usePlacement(p).concatenating(local)
+            (p["x"], p["y"]) = (nil, nil)
+        }
+        var groups: [Int] = []
+        defer { groups.reversed().forEach { closeGroup($0) } }
+        for clip in outer {
+            try spend()
+            var n = VectorNode()
+            n.group = true
+            n.transform = addTransform(local.concatenating(pending))
+            n.clip = clip
+            groups.append(c.nodes.count)
+            c.nodes.append(n)
+            (local, pending) = (.identity, .identity)
+        }
         switch e.name {
         case "g", "svg", "a", "switch":
             if e.name == "a" { warn("links are not followed; <a> draws as a group") }
-            var inner = local
-            if e.name == "svg", !isRoot { inner = nestedViewport(e, p).concatenating(local) }
-            let children = e.name == "switch" ? Array(e.children.prefix(1)) : e.children
+            let children = e.name == "switch" ? SVGBuilder.switchChoice(e) : e.children
             if opacity < 1 || clip >= 0 {
                 try spend()
                 let index = c.nodes.count
                 var n = VectorNode()
                 n.group = true
-                n.transform = addTransform(inner.concatenating(pending))
+                n.transform = addTransform(local.concatenating(pending))
                 n.opacity = opacity
                 n.clip = clip
                 c.nodes.append(n)
                 for child in children { try element(child, style: style, pending: .identity) }
-                c.nodes[index].end = Int32(c.nodes.count)
-                if c.nodes.count == index + 1 { c.nodes.removeLast() }
+                closeGroup(index)
             } else {
-                let t = inner.concatenating(pending)
+                let t = local.concatenating(pending)
                 for child in children { try element(child, style: style, pending: t) }
             }
         case "use":
             try use(e, p, style: style, local: local, pending: pending, opacity: opacity, clip: clip)
         case "path", "rect", "circle", "ellipse", "line", "polyline", "polygon":
-            guard style.visible else { return }
-            let fill = try resolve(style.fill)
-            let stroke = style.strokeWidth > 0 ? try resolve(style.stroke) : .none
-            guard !fill.isNone || !stroke.isNone else { return }
+            guard style.visible || boxClipDepth > 0 else { return }
+            let fill = style.visible ? try resolve(style.fill, current: style.color) : .none
+            let hasMarkers = style.visible && !style.markers.isEmpty
+            let marked = hasMarkers && boxClipDepth == 0
+            if hasMarkers && !marked { warn("markers under an objectBoundingBox clip are ignored") }
+            let stroke = style.visible && (style.strokeWidth > 0 || marked) ? try resolve(style.stroke, current: style.color) : .none
+            guard !fill.isNone || !stroke.isNone || marked || boxClipDepth > 0 else { return }
             let verbStart = c.verbs.count, pointStart = c.points.count
-            shape(e, p)
+            let joins = shape(e, p, marked: marked)
             let verbCount = c.verbs.count - verbStart
             guard verbCount > 0 else { return }
-            try spend()
             var n = VectorNode()
-            n.end = Int32(c.nodes.count + 1)
             n.transform = addTransform(local.concatenating(pending))
             n.opacity = opacity
             n.clip = clip
@@ -810,26 +1133,57 @@ struct SVGBuilder {
             if !style.dash.isEmpty, !n.stroke.isNone {
                 n.dashStart = Int32(c.dashes.count)
                 n.dashCount = Int32(style.dash.count)
-                c.dashes += style.dash
+                let scale = dashScale(e, n, style)
+                c.dashes += style.dash.map { $0 * scale }
+                n.dashOffset = style.dashOffset * scale
             }
-            n.dashOffset = style.dashOffset
-            c.nodes.append(n)
+            if marked || (style.strokeFirst && !fill.isNone && !stroke.isNone) {
+                try appendLayers(n, style: style, marked: marked, skipping: joins)
+            } else {
+                try appendShape(n)
+            }
         default:
             if !e.name.contains(":") { warn("<\(e.name)> is not supported and is ignored") }
         }
     }
 
-    func nestedViewport(_ e: XMLElement, _ p: [String: String], width w: Double? = nil, height h: Double? = nil) -> CGAffineTransform {
+    mutating func closeGroup(_ index: Int) {
+        c.nodes[index].end = Int32(c.nodes.count)
+        if c.nodes.count == index + 1 { c.nodes.removeLast() }
+    }
+
+    mutating func appendShape(_ shape: VectorNode) throws {
+        try spend()
+        var node = shape
+        if node.stroke.isNone {
+            (node.strokeOpacity, node.strokeWidth, node.cap, node.join, node.miter) = (1, 1, 0, 0, 4)
+            (node.dashStart, node.dashCount, node.dashOffset) = (0, 0, 0)
+        }
+        node.end = Int32(c.nodes.count + 1)
+        c.nodes.append(node)
+    }
+
+    func dashScale(_ e: XMLElement, _ n: VectorNode, _ style: SVGStyle) -> Float {
+        guard let authored = e.attrs["pathLength"].flatMap({ Double($0.trimmingCharacters(in: .whitespaces)) }), authored > 0 else { return 1 }
+        let scale = Float(c.outlineLength(n) / authored)
+        let longest = (style.dash + [abs(style.dashOffset)]).max() ?? 0
+        return scale > 0 && longest * scale < 1e7 ? scale : 1
+    }
+
+    mutating func nestedViewport(_ e: XMLElement, _ p: [String: String]) -> CGAffineTransform? {
         let x = p["x"].flatMap { length($0, axis: 0) } ?? 0
         let y = p["y"].flatMap { length($0, axis: 1) } ?? 0
         let box = SVGBuilder.numbers(e.attrs["viewBox"] ?? "")
-        let vw = w ?? p["width"].flatMap { length($0, axis: 0) } ?? (box.count == 4 ? box[2] : Double(viewport.width))
-        let vh = h ?? p["height"].flatMap { length($0, axis: 1) } ?? (box.count == 4 ? box[3] : Double(viewport.height))
+        let vw = p["width"].flatMap { length($0, axis: 0) } ?? Double(viewport.width)
+        let vh = p["height"].flatMap { length($0, axis: 1) } ?? Double(viewport.height)
+        guard vw != 0, vh != 0 else { return nil }
+        viewport = CGSize(width: vw, height: vh)
         var t = CGAffineTransform(translationX: CGFloat(x), y: CGFloat(y))
         if box.count == 4, box[2] > 0, box[3] > 0, vw > 0, vh > 0 {
             let (align, slice) = SVGBuilder.aspect(e.attrs["preserveAspectRatio"])
             let fit = SVGBuilder.fit(viewBox: CGRect(x: box[0], y: box[1], width: box[2], height: box[3]), into: CGSize(width: vw, height: vh), align: align, slice: slice)
             t = fit.concatenating(t)
+            viewport = CGSize(width: box[2], height: box[3])
         }
         return t
     }
@@ -858,49 +1212,66 @@ struct SVGBuilder {
         expanding.insert(id)
         useDepth += 1
         defer { expanding.remove(id); useDepth -= 1 }
-        let x = p["x"].flatMap { length($0, axis: 0) } ?? 0
-        let y = p["y"].flatMap { length($0, axis: 1) } ?? 0
-        var t = CGAffineTransform(translationX: CGFloat(x), y: CGFloat(y)).concatenating(local)
+        let placement = usePlacement(p).concatenating(local)
+        var content = CGAffineTransform.identity
         let g = XMLElement(name: "g", attrs: [:])
+        let outer = viewport
+        defer { viewport = outer }
         if target.name == "symbol" || target.name == "svg" {
-            let w = p["width"].flatMap { length($0, axis: 0) }
-            let h = p["height"].flatMap { length($0, axis: 1) }
-            t = nestedViewport(target, [:], width: w, height: h).concatenating(t)
+            var geometry = props(target).filter {
+                $0.key == "width" || $0.key == "height" || (target.name == "svg" && ($0.key == "x" || $0.key == "y"))
+            }
+            geometry.merge(p.filter { $0.key == "width" || $0.key == "height" }) { $1 }
+            guard let fit = nestedViewport(target, geometry) else { return }
+            content = fit
             g.children = target.children
             var attrs = target.attrs
             attrs["transform"] = nil
             attrs["viewBox"] = nil
+            if target.name == "symbol" { attrs["style", default: ""] += ";display:inline !important" }
             g.attrs = attrs
         } else {
             g.children = [target]
         }
-        if opacity < 1 { g.attrs["opacity"] = String(opacity) }
+        var shown = g
+        if opacity < 1 {
+            if props(g)["opacity"] != nil {
+                shown = XMLElement(name: "g", attrs: [:])
+                shown.children = [g]
+            }
+            shown.attrs["opacity"] = String(opacity)
+        }
         if clip >= 0 {
             try spend()
             let index = c.nodes.count
             var n = VectorNode()
             n.group = true
-            n.transform = addTransform(pending)
+            n.transform = addTransform(placement.concatenating(pending))
             n.clip = clip
             c.nodes.append(n)
-            try element(g, style: style, pending: .identity, extra: t)
+            try element(shown, style: style, pending: .identity, extra: content)
             c.nodes[index].end = Int32(c.nodes.count)
         } else {
-            try element(g, style: style, pending: pending, extra: t)
+            try element(shown, style: style, pending: pending, extra: content.concatenating(placement))
         }
     }
 
-    mutating func resolve(_ paint: SVGPaint) throws -> VectorPaint {
+    func usePlacement(_ p: [String: String]) -> CGAffineTransform {
+        CGAffineTransform(translationX: CGFloat(p["x"].flatMap { length($0, axis: 0) } ?? 0), y: CGFloat(p["y"].flatMap { length($0, axis: 1) } ?? 0))
+    }
+
+    mutating func resolve(_ paint: SVGPaint, current: UInt32?) throws -> VectorPaint {
         switch paint {
         case .none: return .none
         case let .color(col): return .color(col)
-        case .current: return .current
+        case .current: return current.map { .color($0) } ?? .current
+        case let .context(value): return value
         case let .url(id, fallback):
             if let target = ids[id] {
                 if target.name == "linearGradient" || target.name == "radialGradient" { return try gradient(target) }
                 if target.name == "pattern" { warn("patterns are not supported and are ignored") }
             }
-            return fallback.map { .color($0) } ?? .none
+            return fallback == .current ? try resolve(.current, current: current) : fallback
         }
     }
 
@@ -914,8 +1285,12 @@ struct SVGBuilder {
         return out
     }
 
+    func paintKey(_ e: XMLElement, userSpace: Bool) -> PaintKey {
+        let size = userSpace ? viewport : .zero
+        return PaintKey(element: ObjectIdentifier(e), width: size.width, height: size.height, fontSize: userSpace ? fontSize : 0)
+    }
+
     mutating func gradient(_ e: XMLElement) throws -> VectorPaint {
-        if let i = gradientIndex[ObjectIdentifier(e)] { return i >= 0 ? .gradient(i) : .none }
         let links = chain(e)
         func attr(_ name: String) -> String? {
             for l in links { if let v = l.attrs[name] { return v } }
@@ -924,6 +1299,8 @@ struct SVGBuilder {
         var g = VectorGradient()
         g.radial = e.name == "radialGradient"
         g.userSpace = attr("gradientUnits") == "userSpaceOnUse"
+        let key = paintKey(e, userSpace: g.userSpace)
+        if let i = gradientIndex[key] { return i >= 0 ? .gradient(i) : .none }
         switch attr("spreadMethod") {
         case "reflect": g.spread = 1
         case "repeat": g.spread = 2
@@ -966,50 +1343,95 @@ struct SVGBuilder {
         let result: VectorPaint
         if g.offsets.isEmpty {
             result = .none
-            gradientIndex[ObjectIdentifier(e)] = -1
-        } else if g.offsets.count == 1 {
-            result = .color(g.colors[0])
+            gradientIndex[key] = -1
+        } else if g.offsets.count == 1 || (g.radial ? g.coords[2] == 0 : g.coords[0] == g.coords[2] && g.coords[1] == g.coords[3]) {
+            result = .color(g.colors[g.colors.count - 1])
         } else {
             guard c.gradients.count < limits.maxGradients else { throw SVGError(message: "more than \(limits.maxGradients) gradients") }
             g.transform = addTransform(gt)
             c.gradients.append(g)
             let index = Int32(c.gradients.count - 1)
-            gradientIndex[ObjectIdentifier(e)] = index
+            gradientIndex[key] = index
             result = .gradient(index)
         }
         return result
     }
 
-    mutating func clipReference(_ raw: String?) throws -> Int32 {
-        guard let raw = raw?.trimmingCharacters(in: .whitespaces), raw.lowercased().hasPrefix("url(") else { return -1 }
-        guard let close = raw.firstIndex(of: ")") else { return -1 }
+    mutating func reference(_ raw: String?, kind: String) -> XMLElement? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespaces), raw.lowercased().hasPrefix("url(") else { return nil }
+        guard let close = raw.firstIndex(of: ")") else { return nil }
         var ref = raw[raw.index(raw.startIndex, offsetBy: 4)..<close].trimmingCharacters(in: .whitespaces)
         if ref.hasPrefix("\"") || ref.hasPrefix("'") { ref = String(ref.dropFirst().dropLast()) }
-        guard ref.hasPrefix("#") else { warn("external references are ignored"); return -1 }
-        guard let target = ids[String(ref.dropFirst())], target.name == "clipPath" else { return -1 }
-        if let i = clipIndex[ObjectIdentifier(target)] { return i }
-        guard c.clips.count < limits.maxClips else { throw SVGError(message: "more than \(limits.maxClips) clip paths") }
+        guard ref.hasPrefix("#") else { warn("external references are ignored"); return nil }
+        guard let target = ids[String(ref.dropFirst())], target.name == kind else {
+            if kind == "marker" { warn("missing marker reference") }
+            return nil
+        }
+        return target
+    }
+
+    mutating func clipReference(_ raw: String?) throws -> Int32 {
+        guard let target = reference(raw, kind: "clipPath") else { return -1 }
+        let userSpace = target.attrs["clipPathUnits"] != "objectBoundingBox"
+        let key = paintKey(target, userSpace: userSpace), id = ObjectIdentifier(target)
+        if let i = clipIndex[key] { return i }
+        guard !expanding.contains(id) else { warn("a clip-path cycle is ignored"); return -1 }
+        expanding.insert(id)
+        let siblings = innerClips
+        innerClips = []
+        defer { expanding.remove(id); innerClips = siblings }
+        let own = transform(target.attrs)
+        var around = try clips(props(target)["clip-path"], moved: own)
         var k = VectorClip()
-        k.userSpace = target.attrs["clipPathUnits"] != "objectBoundingBox"
-        k.transform = addTransform(SVGBuilder.transform(target.attrs["transform"]))
+        k.userSpace = userSpace
+        k.transform = addTransform(own)
         k.start = Int32(c.clipNodes.count)
-        let base = inherit(SVGStyle(), props(target))
+        let base = inheritedStyle(target)
+        let outer = viewport
+        defer { viewport = outer }
+        if !userSpace { viewport = CGSize(width: 1, height: 1) }
         try clipShapes(target.children, style: base, pending: .identity, depth: 0)
         k.end = Int32(c.clipNodes.count)
-        c.clips.append(k)
-        let index = Int32(c.clips.count - 1)
-        clipIndex[ObjectIdentifier(target)] = index
+        if k.end - k.start == 1 {
+            for inner in innerClips { around += try clips(inner.reference, moved: inner.transform.concatenating(own), userSpace: userSpace) }
+        } else if !innerClips.isEmpty {
+            warn("clip-path on one of several shapes in a clipPath is ignored")
+        }
+        let index = try addClip(k)
+        clipIndex[key] = index
+        outerClips[index] = around
         return index
+    }
+
+    mutating func addClip(_ clip: VectorClip) throws -> Int32 {
+        guard c.clips.count < limits.maxClips else { throw SVGError(message: "more than \(limits.maxClips) clip paths") }
+        c.clips.append(clip)
+        return Int32(c.clips.count - 1)
+    }
+
+    mutating func clips(_ reference: String?, moved transform: CGAffineTransform, userSpace: Bool = true) throws -> [Int32] {
+        let index = try clipReference(reference)
+        guard index >= 0 else { return [] }
+        return try ((outerClips[index] ?? []) + [index]).map { index in
+            var clip = c.clips[Int(index)]
+            guard clip.userSpace, !transform.isIdentity || !userSpace else { return index }
+            clip.userSpace = userSpace
+            clip.transform = addTransform(c.transform(clip.transform).concatenating(transform))
+            return try addClip(clip)
+        }
     }
 
     mutating func clipShapes(_ list: [XMLElement], style: SVGStyle, pending: CGAffineTransform, depth: Int) throws {
         guard depth < 8 else { return }
+        let savedFontSize = fontSize
+        defer { fontSize = savedFontSize }
         for e in list {
             try spendVisit()
             let p = props(e)
-            if p["display"]?.trimmingCharacters(in: .whitespaces) == "none" { continue }
+            if p["display"]?.trimmingCharacters(in: .whitespaces).lowercased() == "none" { continue }
             let s = inherit(style, p)
-            let t = SVGBuilder.transform(p["transform"]).concatenating(pending)
+            fontSize = s.fontSize
+            let t = transform(p).concatenating(pending)
             switch e.name {
             case "path", "rect", "circle", "ellipse", "line", "polyline", "polygon":
                 guard s.visible else { continue }
@@ -1026,6 +1448,7 @@ struct SVGBuilder {
                 n.evenOdd = s.clipEvenOdd
                 n.stroke = .none
                 c.clipNodes.append(n)
+                if let reference = p["clip-path"], reference.lowercased().contains("url(") { innerClips.append((reference, t)) }
             case "use":
                 guard let href = e.attrs["href"] ?? e.attrs["xlink:href"], href.hasPrefix("#"), let target = ids[String(href.dropFirst())] else { continue }
                 let id = ObjectIdentifier(target)
@@ -1034,8 +1457,9 @@ struct SVGBuilder {
                 expanding.insert(id)
                 useDepth += 1
                 defer { expanding.remove(id); useDepth -= 1 }
-                let x = p["x"].flatMap { length($0, axis: 0) } ?? 0, y = p["y"].flatMap { length($0, axis: 1) } ?? 0
-                try clipShapes([target], style: s, pending: CGAffineTransform(translationX: CGFloat(x), y: CGFloat(y)).concatenating(t), depth: depth + 1)
+                let placed = usePlacement(p).concatenating(t)
+                if let reference = p["clip-path"], reference.lowercased().contains("url(") { innerClips.append((reference, placed)) }
+                try clipShapes([target], style: s, pending: placed, depth: depth + 1)
             case "g":
                 try clipShapes(e.children, style: s, pending: t, depth: depth + 1)
             case "text":
@@ -1046,9 +1470,10 @@ struct SVGBuilder {
         }
     }
 
-    mutating func shape(_ e: XMLElement, _ p: [String: String]) {
+    @discardableResult
+    mutating func shape(_ e: XMLElement, _ p: [String: String], marked: Bool = false) -> Set<Int> {
         func len(_ k: String, _ axis: Int) -> Double? { p[k].flatMap { length($0, axis: axis) } }
-        var path = PathSink(points: [], verbs: [])
+        var path = PathSink(points: [], verbs: [], joins: marked ? [] : nil)
         swap(&path.points, &c.points)
         swap(&path.verbs, &c.verbs)
         defer {
@@ -1093,12 +1518,14 @@ struct SVGBuilder {
         default:
             break
         }
+        return path.joins ?? []
     }
 }
 
 struct PathSink {
     var points: [Float]
     var verbs: [UInt8]
+    var joins: Set<Int>?
     var x: Double = 0, y: Double = 0
     var sx: Double = 0, sy: Double = 0
 
@@ -1150,6 +1577,7 @@ struct PathSink {
         cubic(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
         cubic(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
         cubic(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+        joins?.insert(verbs.count - 1)
         close()
     }
 
@@ -1168,6 +1596,7 @@ struct PathSink {
         cubic(x0 + kx, y0 + h, x0, y0 + h - ky, x0, y0 + h - ry)
         line(x0, y0 + ry)
         cubic(x0, y0 + ky, x0 + kx, y0, x0 + rx, y0)
+        joins?.insert(verbs.count - 1)
         close()
     }
 
@@ -1292,7 +1721,37 @@ struct PathSink {
             let c2 = map(cb + t * sb, sb - t * cb)
             let end = k == segments - 1 ? (x2, y2) : map(cb, sb)
             cubic(c1.0, c1.1, c2.0, c2.1, end.0, end.1)
+            if k + 1 < segments { joins?.insert(verbs.count - 1) }
             a = b
         }
+    }
+}
+
+private extension VectorContent {
+    func outlineLength(_ n: VectorNode) -> Double {
+        var total = 0.0
+        var start = SIMD2<Double>.zero, last = start
+        func distance(_ a: SIMD2<Double>, _ b: SIMD2<Double>) -> Double { hypot(a.x - b.x, a.y - b.y) }
+        steps(n) { verb, points in
+            let p = points.map { SIMD2($0.x, $0.y) }
+            let origin = last
+            last = p.last ?? start
+            switch verb {
+            case .move: start = last
+            case .line, .close: total += distance(origin, last)
+            case .quad, .cubic:
+                let steps = 64
+                var from = origin
+                for step in 1...steps {
+                    let t = Double(step) / Double(steps), u = 1 - t
+                    let first = u * origin + t * p[0], second = u * p[0] + t * p[1]
+                    var to = u * first + t * second
+                    if verb == .cubic { to = u * to + t * (u * second + t * (u * p[1] + t * p[2])) }
+                    total += distance(from, to)
+                    from = to
+                }
+            }
+        }
+        return total
     }
 }

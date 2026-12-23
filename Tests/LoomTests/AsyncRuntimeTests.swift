@@ -52,6 +52,54 @@ final class AsyncRuntimeTests: XCTestCase {
         rt.perform(action: try XCTUnwrap(e.style.onTap), on: e)
     }
 
+    func testAnimatedSetOfTheSameValueDoesNotAnimateALaterFlush() throws {
+        let rt = LoomRuntime(document: try LoomCompiler.compile("""
+        state title = "Inbox"
+        state badge = "1"
+        Text(title + badge)
+        """))
+        _ = rt.flush()
+        rt.set("title", .string("Inbox"), animation: 0.3)
+        rt.set("badge", .string("2"))
+        XCTAssertEqual(rt.flush().animation, 0)
+        rt.set("title", .string("Sent"), animation: 0.3)
+        XCTAssertEqual(rt.flush().animation, 0.3)
+    }
+
+    func testPlainFunctionsOfLetsAndReturnsMayAwait() throws {
+        let libs = makeLibraries(
+            onFetch: { args, call in call.reply(.string("user \(args[0].text)")) },
+            onConfirm: { args, call in call.reply(.bool(args[0] == "Delete?")) }
+        )
+        let doc = try Document(data: LoomCompiler.compile("""
+        import api
+        state out = []
+        func user(id) {
+            let answer = await api.fetch(id)
+            return answer
+        }
+        func again(id) { return await api.fetch(id) }
+        func confirmed(title) {
+            if await api.confirm(title, "") { return "yes" } else { return "no" }
+        }
+        func caption(id) {
+            let shown = "<\\(await user(id))>"
+            return shown
+        }
+        func double(n) {
+            let twice = n * 2
+            return twice
+        }
+        on go() { out = [await user(1), await again(2), await confirmed("Delete?"), await confirmed("Leave?"), await caption(double(2))] }
+        Text(str(double(4)))
+        """, libraries: libs, trust: .user).encoded())
+        let runtime = LoomRuntime(document: doc, libraries: libs, trust: .user)
+        XCTAssertEqual(runtime.root.style.text, "8")
+        XCTAssertTrue(runtime.handle("go"))
+        spin(2) { runtime.value(of: "out") != .list([]) }
+        XCTAssertEqual(runtime.value(of: "out"), .list(["user 1", "user 2", "yes", "no", "<user 4>"]))
+    }
+
     func testBasicSequentialAwaitAndLocalsPreserved() throws {
         var pending: [(Value, LoomCall)] = []
         let libs = makeLibraries(
@@ -95,6 +143,61 @@ final class AsyncRuntimeTests: XCTestCase {
         pending.removeFirst().1.reply(.int(99))
         spin(0.5) { rt.pendingAwaitCount == 0 && rt.value(of: "out") != .string("") }
         XCTAssertEqual(rt.value(of: "out"), .string("beta:1:15:99"))
+    }
+
+    func testTypedLocalsAroundAwaitInModuleComponentUseModuleTypes() throws {
+        var pending: [LoomCall] = []
+        let libs = makeLibraries(onFetch: { _, call in pending.append(call) })
+        let doc = try LoomCompiler.compile("""
+        import api
+        import ui from "./ui.loom"
+        state chosen = ""
+        VStack { ui.Picker(selected: $chosen) }
+        """, libraries: libs, trust: .app, modules: { path, _ in
+            LoomModuleSource(id: path, text: """
+            import api
+            export type Pick { label: string }
+            component Picker(selected) {
+                Button("pick") {
+                    let next: Pick = await api.fetch(1)
+                    let shown: Pick = ["label": next.label + "!"]
+                    selected = shown.label
+                }.id("pick")
+            }
+            """)
+        })
+        let rt = LoomRuntime(document: doc, libraries: libs, trust: .app)
+        _ = rt.flush()
+        try tap(rt, id: "pick")
+        try XCTUnwrap(pending.first).reply(.record(["label": "A"]))
+        spin(0.5) { rt.value(of: "chosen") == .string("A!") }
+        XCTAssertEqual(rt.value(of: "chosen"), .string("A!"))
+    }
+
+    func testAwaitedLibraryCallsUseTheImportsOfTheirOwnModule() throws {
+        func document(root: String, module: String) throws -> Document {
+            try LoomCompiler.compile("""
+            \(root)
+            import ui from "./ui.loom"
+            state chosen = ""
+            VStack { ui.Picker(selected: $chosen) }
+            """, libraries: makeLibraries(onFetch: { _, _ in }), trust: .app, modules: { path, _ in
+                LoomModuleSource(id: path, text: """
+                \(module)
+                component Picker(selected) {
+                    Button("pick") {
+                        let next = await api.fetch(1)
+                        await api.fetch(2)
+                        selected = next
+                    }.id("pick")
+                }
+                """)
+            })
+        }
+        XCTAssertNoThrow(try document(root: "", module: "import api"))
+        XCTAssertThrowsError(try document(root: "import api", module: "")) {
+            XCTAssertTrue("\($0)".contains("add `import api`"), "\($0)")
+        }
     }
 
     func testTimerCancellationInvalidatesTicksBeforeCallingClock() throws {
@@ -167,6 +270,125 @@ final class AsyncRuntimeTests: XCTestCase {
         on go() { after(1) { await api.fetch(1) } }
         Text("ok")
         """, libraries: libs))
+    }
+
+    func testTimerBodyLocalsAfterLoopsAndActionCalls() throws {
+        let doc = try LoomCompiler.compile("""
+        state total = 0
+        state afterLoop = 0
+        state afterCall = 0
+        state nested = 0
+        func add(amount) {
+            let next = total + amount
+            total = next
+        }
+        on loop() {
+            for value in [3, 4] { total += value }
+            after(1) {
+                let next = total + 1
+                afterLoop = next
+            }
+        }
+        on call() {
+            add(5)
+            let timer = after(1) {
+                let next = total + 1
+                afterCall = next
+                after(1) {
+                    let last = next + 1
+                    nested = last
+                }
+            }
+        }
+        Text("ok")
+        """)
+        let rt = LoomRuntime(document: try Document(data: doc.encoded()), trust: .app)
+        var ticks: [() -> Void] = []
+        rt.actionTimerClock = { _, _, fire in
+            ticks.append(fire)
+            return {}
+        }
+        XCTAssertTrue(rt.handle("loop"))
+        try XCTUnwrap(ticks.popLast())()
+        XCTAssertEqual(rt.value(of: "afterLoop"), .int(8))
+        XCTAssertTrue(rt.handle("call"))
+        try XCTUnwrap(ticks.popLast())()
+        XCTAssertEqual(rt.value(of: "afterCall"), .int(13))
+        try XCTUnwrap(ticks.popLast())()
+        XCTAssertEqual(rt.value(of: "nested"), .int(14))
+        XCTAssertNoThrow(try LoomCompiler.compile("""
+        import "./ui.loom"
+        Tap(items: [1])
+        """, modules: { path, _ in
+            LoomModuleSource(id: path, text: """
+            import haptic
+            export component Tap(items) {
+                Button("tap") {
+                    for item in items { emit("item", item) }
+                    after(1) { haptic.tap("generic") }
+                }
+            }
+            """)
+        }))
+    }
+
+    func testTimerBodiesCanCallActionFunctionsAndLoop() throws {
+        let doc = try LoomCompiler.compile("""
+        state hits = 0
+        state total = 0
+        func bump() { hits += 1 }
+        on start() {
+            let base = 10
+            after(1) { bump(); total += base }
+            debounce("search", 1) { bump() }
+            var runs = 0
+            throttle("save", 1) { runs += 1; bump() }
+            total = runs
+            after(1) { for value in [3, 4] { total += value + base } }
+        }
+        Text("ok")
+        """)
+        let rt = LoomRuntime(document: try Document(data: doc.encoded()), trust: .app)
+        var ticks: [() -> Void] = []
+        rt.actionTimerClock = { _, _, fire in
+            ticks.append(fire)
+            return {}
+        }
+        XCTAssertTrue(rt.handle("start"))
+        XCTAssertEqual(rt.value(of: "hits"), .int(1))
+        for tick in ticks { tick() }
+        XCTAssertEqual(rt.value(of: "hits"), .int(3))
+        XCTAssertEqual(rt.value(of: "total"), .int(38))
+        let libs = makeLibraries()
+        XCTAssertThrowsError(try LoomCompiler.compile("""
+        import api
+        func refresh() { await api.fetch(1) }
+        on go() { after(1) { refresh() } }
+        Text("ok")
+        """, libraries: libs)) {
+            XCTAssertTrue("\($0)".contains("await is not allowed in a timer"), "\($0)")
+        }
+    }
+
+    func testTimerHandlesCanShadowTheirDelayAndKey() throws {
+        let doc = try LoomCompiler.compile("""
+        state count = 0
+        exclusive on start(delay, key) {
+            let delay = after(delay) { count += 1 }
+            let key = debounce(key, 0.02) { count += 10 }
+        }
+        Text("ok")
+        """)
+        let rt = LoomRuntime(document: try Document(data: doc.encoded()), trust: .app)
+        var ticks: [() -> Void] = []
+        rt.actionTimerClock = { _, _, fire in
+            ticks.append(fire)
+            return {}
+        }
+        XCTAssertTrue(rt.handle("start", [.double(0.05), .string("save")]))
+        XCTAssertEqual(ticks.count, 2)
+        for tick in ticks { tick() }
+        XCTAssertEqual(rt.value(of: "count"), .int(11))
     }
 
     func testCancellingSuspendedAwaitsPreservesRunningExclusiveHandler() throws {
@@ -275,6 +497,111 @@ final class AsyncRuntimeTests: XCTestCase {
             case "binary": XCTAssertEqual(rt.value(of: "result"), .int(12))
             case "list": XCTAssertEqual(rt.value(of: "result"), .list([.int(10), .int(2), .int(40)]))
             default: XCTAssertEqual(arguments, [.int(10), .int(2)])
+            }
+        }
+    }
+
+    func testAwaitedIndexRunsOnce() throws {
+        var pending: [LoomCall] = []
+        let libs = makeLibraries(onFetch: { _, call in pending.append(call) })
+        let doc = try LoomCompiler.compile("""
+        import api
+        state rows = [["n": 1, "on": false, "tags": ["a"]], ["n": 5, "on": false, "tags": ["b", "c"]]]
+        state counts = [1, 2]
+        on compound() { rows[await api.fetch(0)].n += 1 }
+        on interpolated() { rows["\\(await api.fetch(0))" == "1" ? 1 : 0].n += 1 }
+        on toggle() { rows[await api.fetch(0)].on.toggle() }
+        on append() { rows[await api.fetch(0)].tags.append("d") }
+        on remove() { rows[await api.fetch(0)].tags.remove(at: 0) }
+        on element() { counts[await api.fetch(0)] *= 10 }
+        Text("ok")
+        """, libraries: libs)
+        let rt = LoomRuntime(document: try Document(data: doc.encoded()), libraries: libs, trust: .app)
+        for handler in ["compound", "interpolated", "toggle", "append", "remove", "element"] {
+            pending = []
+            XCTAssertTrue(rt.handle(handler))
+            try XCTUnwrap(pending.first).reply(.int(1))
+            spin(0.5) { pending.count > 1 || rt.pendingAwaitCount == 0 }
+            XCTAssertEqual(pending.count, 1, handler)
+            rt.cancelPendingAwaits()
+        }
+        XCTAssertEqual(rt.value(of: "counts"), .list([.int(1), .int(20)]))
+        XCTAssertEqual(rt.value(of: "rows"), .list([
+            .record(["n": .int(1), "on": .bool(false), "tags": .list([.string("a")])]),
+            .record(["n": .int(7), "on": .bool(true), "tags": .list([.string("c"), .string("d")])]),
+        ]))
+    }
+
+    func testAwaitedChangesOfAFieldListKeepChangesMadeWhileWaiting() throws {
+        var pending: LoomCall?
+        let libs = makeLibraries(onFetch: { _, call in pending = call })
+        let doc = try LoomCompiler.compile("""
+        import api
+        state plain = ["a", "b"]
+        state note = ["tags": ["a", "b"]]
+        state rows = [["tags": ["a", "b"]]]
+        on append() { plain.append(await api.fetch(0)) }
+        on appendField() { note.tags.append(await api.fetch(0)) }
+        on appendRow() { rows[0].tags.append(await api.fetch(0)) }
+        on remove() { plain.remove(at: await api.fetch(0)) }
+        on removeField() { note.tags.remove(at: await api.fetch(0)) }
+        on removeRow() { rows[0].tags.remove(at: await api.fetch(0)) }
+        on meanwhile() { plain.append("new"); note.tags.append("new"); rows[0].tags.append("new") }
+        Text("ok")
+        """, libraries: libs)
+        for (handlers, reply, expected) in [
+            (["append", "appendField", "appendRow"], Value.string("late"), ["a", "b", "new", "late"]),
+            (["remove", "removeField", "removeRow"], Value.int(0), ["b", "new"]),
+        ] {
+            for handler in handlers {
+                let rt = LoomRuntime(document: try Document(data: doc.encoded()), libraries: libs, trust: .app)
+                XCTAssertTrue(rt.handle(handler))
+                XCTAssertTrue(rt.handle("meanwhile"))
+                try XCTUnwrap(pending).reply(reply)
+                spin(0.5) { rt.pendingAwaitCount == 0 }
+                let list: Value?
+                switch handler {
+                case "append", "remove": list = rt.value(of: "plain")
+                case "appendField", "removeField": list = rt.value(of: "note").map { VM.field($0, "tags") }
+                default: list = rt.value(of: "rows").map { VM.field(VM.subscriptValue($0, .int(0)), "tags") }
+                }
+                XCTAssertEqual(list, .list(expected.map(Value.string)), handler)
+            }
+        }
+    }
+
+    func testAwaitedCompoundChangesKeepChangesMadeWhileWaiting() throws {
+        var pending: [LoomCall] = []
+        let libs = makeLibraries(onFetch: { _, call in pending.append(call) })
+        let doc = try LoomCompiler.compile("""
+        import api
+        state total = 10
+        state cart = ["total": 10]
+        state rows = [["n": 10], ["n": 50]]
+        state counts = [10, 50]
+        state row = 0
+        on slot() { total += await api.fetch(0) }
+        on field() { cart.total += await api.fetch(0) }
+        on rowField() { rows[row].n += await api.fetch(0) }
+        on element() { counts[row] -= 0 - await api.fetch(0) }
+        on local() { var sum = 10; sum += await api.fetch(0); total += sum - 10 }
+        Text("ok")
+        """, libraries: libs)
+        for handler in ["slot", "field", "rowField", "element", "local"] {
+            pending = []
+            let rt = LoomRuntime(document: try Document(data: doc.encoded()), libraries: libs, trust: .app)
+            XCTAssertTrue(rt.handle(handler))
+            XCTAssertTrue(rt.handle(handler))
+            rt.set("row", .int(1))
+            XCTAssertEqual(pending.count, 2, handler)
+            pending[1].reply(.int(5))
+            pending[0].reply(.int(2))
+            spin(0.5) { rt.pendingAwaitCount == 0 }
+            switch handler {
+            case "slot", "local": XCTAssertEqual(rt.value(of: "total"), .int(17), handler)
+            case "field": XCTAssertEqual(rt.value(of: "cart"), .record(["total": .int(17)]))
+            case "rowField": XCTAssertEqual(rt.value(of: "rows"), .list([.record(["n": .int(17)]), .record(["n": .int(50)])]))
+            default: XCTAssertEqual(rt.value(of: "counts"), .list([.int(17), .int(50)]))
             }
         }
     }
@@ -703,6 +1030,28 @@ final class AsyncRuntimeTests: XCTestCase {
         let rateErrors = userRate.value(of: "errors")?.asList?.filter { $0 == .string("rate") } ?? []
         XCTAssertEqual(rateErrors.count, 5)
         userRate.cancelPendingAwaits()
+    }
+
+    func testExclusiveActionOfAScrolledAwayRowDoesNotBlockTheRowThatReplacesIt() throws {
+        var fetched: [Value] = []
+        let libs = makeLibraries(onFetch: { args, _ in fetched.append(args[0]) })
+        let doc = try LoomCompiler.compile("""
+        import api
+        state items = [1, 2, 3]
+        List { for item in items key item { Button("Open", exclusive: true) { await api.fetch(item) }.id("open-\\(item)") } }
+        """, libraries: libs, trust: .app)
+        let rt = LoomRuntime(document: doc, libraries: libs, trust: .app)
+        defer { rt.cancelPendingAwaits() }
+        let list = try XCTUnwrap(rt.lazyForEaches.first)
+        XCTAssertNotNil(rt.realize(list, row: 0))
+        try tap(rt, id: "open-1")
+        try tap(rt, id: "open-1")
+        XCTAssertEqual(fetched, [.int(1)])
+        rt.unrealize(list, row: 0)
+        XCTAssertNotNil(rt.realize(list, row: 2))
+        try tap(rt, id: "open-3")
+        try tap(rt, id: "open-3")
+        XCTAssertEqual(fetched, [.int(1), .int(3)])
     }
 
     func testExclusiveReentrancyGuardAndReleaseOnAllExitPaths() throws {

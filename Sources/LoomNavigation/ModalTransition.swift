@@ -1,33 +1,14 @@
-import AppKit
 import LoomCore
+import LoomCoreAnimation
+import LoomCoreAnimationCA
+import LoomGeometry
 
 public final class LoomModalTransition {
     public static let allCorners: CACornerMask = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
 
-    public struct Settings {
-        let reduceMotion: () -> Bool
-        let durationScale: () -> Double
-        let snapshot: (NSView) -> CGImage?
-        let configureMask: (CAShapeLayer) -> Void
-        let prepareViews: ([NSView], () -> Void) -> () -> Void
-        let makeDelegate: (@escaping (Bool) -> Void) -> CAAnimationDelegate
-
-        public init(reduceMotion: @escaping () -> Bool, durationScale: @escaping () -> Double,
-                    snapshot: @escaping (NSView) -> CGImage?, configureMask: @escaping (CAShapeLayer) -> Void,
-                    prepareViews: @escaping ([NSView], () -> Void) -> () -> Void,
-                    makeDelegate: @escaping (@escaping (Bool) -> Void) -> CAAnimationDelegate) {
-            self.reduceMotion = reduceMotion
-            self.durationScale = durationScale
-            self.snapshot = snapshot
-            self.configureMask = configureMask
-            self.prepareViews = prepareViews
-            self.makeDelegate = makeDelegate
-        }
-    }
-
-    static let sampleRate: Double = 120
-    public static let maximumDuration: Double = 1.5
-    public static let geometryTolerance: CGFloat = 0.2
+    static let sampleRate = ModalMotion.sampleRate
+    public static let maximumDuration = ModalMotion.maximumDuration
+    public static let geometryTolerance = ModalMotion.geometryTolerance
     static var shadowRadius: CGFloat { NavigationLayout.metrics.dimension("radius") }
 
     public struct Spring {
@@ -51,37 +32,14 @@ public final class LoomModalTransition {
         public static var closeWidth: Spring { preset("closeWidth") }
         public static var closeHeight: Spring { preset("closeHeight") }
 
-        public func remaining(at time: Double) -> CGFloat {
-            if self.damping < 1 {
-                let dampedOmega = self.omega * sqrt(1 - self.damping * self.damping)
-                return CGFloat(exp(-self.damping * self.omega * time) * (cos(dampedOmega * time) + self.damping * self.omega / dampedOmega * sin(dampedOmega * time)))
-            }
-            return CGFloat((1 + self.omega * time) * exp(-self.omega * time))
+        fileprivate var motion: ModalMotion.Spring {
+            ModalMotion.Spring(omega: omega, damping: damping)
         }
 
-        func remainingVelocity(at time: Double) -> CGFloat {
-            if self.damping < 1 {
-                let dampedOmega = self.omega * sqrt(1 - self.damping * self.damping)
-                return CGFloat(-exp(-self.damping * self.omega * time) * self.omega * self.omega / dampedOmega * sin(dampedOmega * time))
-            }
-            return CGFloat(-self.omega * self.omega * time * exp(-self.omega * time))
-        }
-
-        func impulse(at time: Double) -> CGFloat {
-            if self.damping < 1 {
-                let dampedOmega = self.omega * sqrt(1 - self.damping * self.damping)
-                return CGFloat(exp(-self.damping * self.omega * time) * sin(dampedOmega * time) / dampedOmega)
-            }
-            return CGFloat(time * exp(-self.omega * time))
-        }
-
-        func impulseVelocity(at time: Double) -> CGFloat {
-            if self.damping < 1 {
-                let dampedOmega = self.omega * sqrt(1 - self.damping * self.damping)
-                return CGFloat(exp(-self.damping * self.omega * time) * (cos(dampedOmega * time) - self.damping * self.omega / dampedOmega * sin(dampedOmega * time)))
-            }
-            return CGFloat((1 - self.omega * time) * exp(-self.omega * time))
-        }
+        public func remaining(at time: Double) -> CGFloat { motion.remaining(at: time) }
+        func remainingVelocity(at time: Double) -> CGFloat { motion.remainingVelocity(at: time) }
+        func impulse(at time: Double) -> CGFloat { motion.impulse(at: time) }
+        func impulseVelocity(at time: Double) -> CGFloat { motion.impulseVelocity(at: time) }
     }
 
     public struct Channel {
@@ -99,495 +57,242 @@ public final class LoomModalTransition {
             self.initialVelocity = initialVelocity
         }
 
-        public func value(at time: Double) -> CGFloat {
-            return self.to + (self.from - self.to) * self.spring.remaining(at: time) + self.initialVelocity * self.spring.impulse(at: time)
+        private var motion: ModalMotion.Channel {
+            ModalMotion.Channel(from: from, to: to, spring: spring.motion, tolerance: tolerance, initialVelocity: initialVelocity)
         }
 
-        func velocity(at time: Double) -> CGFloat {
-            return (self.from - self.to) * self.spring.remainingVelocity(at: time) + self.initialVelocity * self.spring.impulseVelocity(at: time)
-        }
-
-        public var settlingTime: Double {
-            let step = 1 / LoomModalTransition.sampleRate
-            var time = LoomModalTransition.maximumDuration
-            while time > 0, abs(self.value(at: time) - self.to) <= self.tolerance {
-                time -= step
-            }
-            return min(LoomModalTransition.maximumDuration, max(0, time + step))
-        }
+        public func value(at time: Double) -> CGFloat { motion.value(at: time) }
+        func velocity(at time: Double) -> CGFloat { motion.velocity(at: time) }
+        public var settlingTime: Double { motion.settlingTime }
     }
 
-    private struct Segment {
-        let channels: [Channel]
-        let modal: NSRect
-        let contentSize: CGSize
-        let startSize: CGSize
-        let startFraction: CGFloat
-        let duration: Double
-
-        init(channels: [Channel], modal: NSRect, contentSize: CGSize, startSize: CGSize, startFraction: CGFloat) {
-            self.channels = channels
-            self.modal = modal
-            self.contentSize = contentSize
-            self.startSize = startSize
-            self.startFraction = startFraction
-            self.duration = channels.map { $0.settlingTime }.max() ?? 0
+    private static func springs(opening: Bool) -> ModalMotion.Springs {
+        if opening {
+            return (Spring.openPosition.motion, Spring.openWidth.motion, Spring.openHeight.motion)
         }
-
-        func sizeFraction(width: CGFloat, height: CGFloat) -> CGFloat {
-            let growth = [(width - self.startSize.width, self.modal.width - self.startSize.width), (height - self.startSize.height, self.modal.height - self.startSize.height)].filter { abs($0.1) >= 1 }
-            let progress = growth.isEmpty ? 1 : max(0, min(1, growth.reduce(0) { $0 + $1.0 / $1.1 } / CGFloat(growth.count)))
-            return self.startFraction + (1 - self.startFraction) * progress
-        }
+        return (Spring.closePosition.motion, Spring.closeWidth.motion, Spring.closeHeight.motion)
     }
 
     public static func smoothstep(_ edge0: CGFloat, _ edge1: CGFloat, _ x: CGFloat) -> CGFloat {
-        guard edge1 > edge0 else {
-            return x < edge0 ? 0 : 1
-        }
-        let t = max(0, min(1, (x - edge0) / (edge1 - edge0)))
-        return t * t * (3 - 2 * t)
+        ModalMotion.smoothstep(edge0, edge1, x)
     }
 
-    private let host: NSView
-    private let bubbleView: NSView
-    private let maskLayer: CAShapeLayer
-    private let controlLayer: CALayer
-    private weak var realView: NSView?
-    private let opening: Bool
-    private let control: NSRect
-    private let cornerRadius: CGFloat
-    private let controlCornerRadius: CGFloat
-    private let controlCorners: CACornerMask
-    private let hasControl: Bool
-    private let liveControl: (layer: CALayer, host: NSView)?
-    private let borderWidth: CGFloat
+    struct Skin {
+        let contents: CGImage?
+        let controlImage: CGImage?
+        let backgroundColor: CGColor?
+        let borderWidth: CGFloat
+        let borderColor: CGColor?
+        let cornerRadius: CGFloat
+        let controlCornerRadius: CGFloat
+        let controlCorners: CACornerMask
+
+        var style: ModalMorphStyle {
+            ModalMorphStyle(cornerRadius: cornerRadius, controlCornerRadius: controlCornerRadius, controlCorners: ModalMorphCorners(controlCorners),
+                            borderWidth: borderWidth, backgroundAlpha: backgroundColor?.alpha, hasControl: controlImage != nil)
+        }
+    }
+
+    private let views: ModalMorphViews
+    private let maskLayer = CAShapeLayer()
+    private let controlLayer = CALayer()
+    private let control: CGRect
+    private let style: ModalMorphStyle
+    private let landingLayer: CALayer?
     private let backgroundColor: CGColor?
     private let contentAnchor: CGPoint
     private let settings: Settings
     private let completion: () -> Void
-    private var finished = false
-    private var autoFinishOnComplete = true
-    private var segment: Segment?
-    private var generation = 0
+    private var state: ModalMorphRun
 
-    public var isOpening: Bool {
-        return self.opening && !self.finished
-    }
+    public var isOpening: Bool { state.isOpening }
 
-    public var presentedOpeningFrame: NSRect? {
+    public var presentedOpeningFrame: CGRect? {
         guard isOpening else { return nil }
-        return bubbleView.layer?.presentation()?.frame ?? control
+        return views.bubble.presentation()?.frame ?? control
     }
 
-    private init(host: NSView, bubbleView: NSView, shadowView: NSView, maskLayer: CAShapeLayer, controlLayer: CALayer, realView: NSView?, opening: Bool, control: NSRect, cornerRadius: CGFloat, controlCornerRadius: CGFloat, controlCorners: CACornerMask, hasControl: Bool, liveControl: (layer: CALayer, host: NSView)?, borderWidth: CGFloat, backgroundColor: CGColor?, contentAnchor: CGPoint, settings: Settings, completion: @escaping () -> Void) {
-        self.host = host
-        self.bubbleView = bubbleView
-        self.extraView = shadowView
-        self.maskLayer = maskLayer
-        self.controlLayer = controlLayer
-        self.realView = realView
-        self.opening = opening
+    init(_ views: ModalMorphViews, skin: Skin, control: CGRect, opening: Bool, landingLayer: CALayer?, settings: Settings, completion: @escaping () -> Void) {
+        self.views = views
         self.control = control
-        self.cornerRadius = cornerRadius
-        self.controlCornerRadius = controlCornerRadius
-        self.controlCorners = controlCorners
-        self.hasControl = hasControl
-        self.liveControl = liveControl
-        self.borderWidth = borderWidth
-        self.backgroundColor = backgroundColor
-        self.contentAnchor = contentAnchor
+        self.landingLayer = landingLayer
         self.settings = settings
         self.completion = completion
-    }
+        style = skin.style
+        backgroundColor = skin.backgroundColor
+        contentAnchor = views.contentLayer?.anchorPoint ?? .zero
+        state = ModalMorphRun(opening: opening, landsLive: landingLayer != nil)
 
-    @discardableResult
-    public static func open(host: NSView, realView: NSView?, liveContent: NSView?, restoreLiveContent: ((NSView) -> Void)? = nil, controlImage: CGImage?, modalImage: CGImage?, backgroundColor: CGColor?, borderWidth: CGFloat = 0, borderColor: CGColor? = nil, cornerRadius: CGFloat, controlCornerRadius: CGFloat, controlCorners: CACornerMask = LoomModalTransition.allCorners, from controlRect: NSRect, to modalRect: NSRect, settings: Settings, completion: @escaping () -> Void) -> LoomModalTransition? {
-        return run(host: host, realView: realView, liveContent: liveContent, restoreLiveContent: restoreLiveContent, controlImage: controlImage, modalImage: modalImage, backgroundColor: backgroundColor, borderWidth: borderWidth, borderColor: borderColor, cornerRadius: cornerRadius, controlCornerRadius: controlCornerRadius, controlCorners: controlCorners, control: controlRect, modal: modalRect, opening: true, settings: settings, completion: completion)
-    }
-
-    @discardableResult
-    public static func close(host: NSView, realView: NSView?, liveContent: NSView?, restoreLiveContent: ((NSView) -> Void)? = nil, controlImage: CGImage?, modalImage: CGImage?, backgroundColor: CGColor?, borderWidth: CGFloat = 0, borderColor: CGColor? = nil, cornerRadius: CGFloat, controlCornerRadius: CGFloat, controlCorners: CACornerMask = LoomModalTransition.allCorners, to controlRect: NSRect, from modalRect: NSRect, liveControl: (layer: CALayer, host: NSView)? = nil, startingFrame: NSRect? = nil, settings: Settings, completion: @escaping () -> Void) -> LoomModalTransition? {
-        return run(host: host, realView: realView, liveContent: liveContent, restoreLiveContent: restoreLiveContent, controlImage: controlImage, modalImage: modalImage, backgroundColor: backgroundColor, borderWidth: borderWidth, borderColor: borderColor, cornerRadius: cornerRadius, controlCornerRadius: controlCornerRadius, controlCorners: controlCorners, control: controlRect, modal: modalRect, opening: false, liveControl: liveControl, startingFrame: startingFrame, settings: settings, completion: completion)
-    }
-
-    private static func run(host: NSView, realView: NSView?, liveContent: NSView?, restoreLiveContent: ((NSView) -> Void)?, controlImage: CGImage?, modalImage: CGImage?, backgroundColor: CGColor?, borderWidth: CGFloat, borderColor: CGColor?, cornerRadius: CGFloat, controlCornerRadius: CGFloat, controlCorners: CACornerMask, control: NSRect, modal: NSRect, opening: Bool, liveControl: (layer: CALayer, host: NSView)? = nil, startingFrame: NSRect? = nil, settings: Settings, completion: @escaping () -> Void) -> LoomModalTransition? {
-        let liveView: NSView? = (liveContent?.frame.width ?? 0) >= 1 && (liveContent?.frame.height ?? 0) >= 1 ? liveContent : nil
-        let modalImg = liveView != nil ? nil : (modalImage ?? realView.flatMap(settings.snapshot))
-        guard !settings.reduceMotion(), liveView != nil || modalImg != nil, control.width >= 1, control.height >= 1, modal.width >= 1, modal.height >= 1 else {
-            completion()
-            return nil
-        }
-        let scale = host.window?.backingScaleFactor ?? 2
-
-        let bubbleView = NSView(frame: modal)
-        bubbleView.wantsLayer = true
-        guard let bubble = bubbleView.layer else {
-            completion()
-            return nil
-        }
+        let bubble = views.bubble
         bubble.masksToBounds = true
-        bubble.backgroundColor = backgroundColor
-        bubble.borderWidth = borderWidth
-        bubble.borderColor = borderColor
-        bubble.contents = modalImg
+        bubble.backgroundColor = skin.backgroundColor
+        bubble.borderWidth = skin.borderWidth
+        bubble.borderColor = skin.borderColor
+        bubble.contents = skin.contents
         bubble.contentsGravity = .resizeAspectFill
-        bubble.contentsScale = scale
+        bubble.contentsScale = views.scale
         if #available(macOS 10.15, *) {
             bubble.cornerCurve = .continuous
         }
-
-        let maskLayer = CAShapeLayer()
         maskLayer.anchorPoint = .zero
         maskLayer.position = .zero
-        maskLayer.contentsScale = scale
+        maskLayer.contentsScale = views.scale
         settings.configureMask(maskLayer)
-
-        let shadowView = NSView(frame: modal)
-        shadowView.wantsLayer = true
-        guard let shadow = shadowView.layer else {
-            completion()
-            return nil
-        }
-        shadow.shadowColor = NSColor.black.cgColor
-        shadow.shadowRadius = shadowRadius
-        shadow.shadowOffset = .zero
-
-        let controlLayer = CALayer()
-        controlLayer.contents = controlImage
+        views.shadow.shadowRadius = Self.shadowRadius
+        views.shadow.shadowOffset = .zero
+        controlLayer.contents = skin.controlImage
         controlLayer.contentsGravity = .resize
-        controlLayer.contentsScale = scale
+        controlLayer.contentsScale = views.scale
         controlLayer.masksToBounds = true
         controlLayer.zPosition = 1
-
-        let contentSize: CGSize
-        let contentAnchor: CGPoint
-        if let liveView = liveView {
-            contentSize = NSMakeSize(max(1, liveView.frame.width), max(1, liveView.frame.height))
-            contentAnchor = liveView.layer?.anchorPoint ?? NSMakePoint(0, 0)
-        } else {
-            contentSize = NSMakeSize(max(1, modal.width), max(1, modal.height))
-            contentAnchor = NSMakePoint(0, 0)
-        }
-
-        let transition = LoomModalTransition(host: host, bubbleView: bubbleView, shadowView: shadowView, maskLayer: maskLayer, controlLayer: controlLayer, realView: realView, opening: opening, control: control, cornerRadius: cornerRadius, controlCornerRadius: controlCornerRadius, controlCorners: controlCorners, hasControl: controlImage != nil, liveControl: liveControl, borderWidth: borderWidth, backgroundColor: backgroundColor, contentAnchor: contentAnchor, settings: settings, completion: completion)
-        transition.autoFinishOnComplete = opening || liveControl != nil
-
-        let attachBubble = {
-            host.addSubview(shadowView)
-            host.addSubview(bubbleView)
-            bubble.addSublayer(controlLayer)
-        }
-        let revealBubble: () -> Void
-        if liveControl != nil {
-            attachBubble()
-            revealBubble = {}
-        } else {
-            revealBubble = settings.prepareViews([shadowView, bubbleView], attachBubble)
-        }
-
-        if let liveView = liveView {
-            transition.liveContent = liveView
-            transition.restoreLiveContent = restoreLiveContent
-            transition.liveContentSuperview = liveView.superview
-            transition.liveContentFrame = liveView.frame
-            transition.liveContentAutoresizing = liveView.autoresizingMask
-            liveView.autoresizingMask = []
-            liveView.frame = CGRect(origin: .zero, size: contentSize)
-            bubbleView.addSubview(liveView)
-        }
-
-        let start = opening ? control : (startingFrame ?? modal)
-        let end = opening ? modal : control
-        let positionSpring = opening ? Spring.openPosition : Spring.closePosition
-        let widthSpring = opening ? Spring.openWidth : Spring.closeWidth
-        let heightSpring = opening ? Spring.openHeight : Spring.closeHeight
-        let channels = [
-            Channel(from: start.midX, to: end.midX, spring: positionSpring, tolerance: geometryTolerance),
-            Channel(from: start.midY, to: end.midY, spring: positionSpring, tolerance: geometryTolerance),
-            Channel(from: start.width, to: end.width, spring: widthSpring, tolerance: geometryTolerance),
-            Channel(from: start.height, to: end.height, spring: heightSpring, tolerance: geometryTolerance)
-        ]
-        transition.animate(Segment(channels: channels, modal: modal, contentSize: contentSize, startSize: control.size, startFraction: 0))
-        revealBubble()
-        realView?.isHidden = true
-        return transition
     }
 
-    public func retarget(to modal: NSRect, contentSize: CGSize) {
-        guard self.opening, !self.finished, let segment = self.segment, modal != segment.modal, modal.width >= 1, modal.height >= 1 else {
-            return
-        }
-        let elapsed = self.segmentElapsed()
-        let settled = elapsed >= segment.duration
-        let values = segment.channels.map { settled ? $0.to : $0.value(at: elapsed) }
-        let velocities = segment.channels.map { settled ? 0 : $0.velocity(at: elapsed) }
-        let width = max(1, values[2])
-        let height = max(1, values[3])
-        let targets = [modal.midX, modal.midY, modal.width, modal.height]
-        let springs = [Spring.openPosition, Spring.openPosition, Spring.openWidth, Spring.openHeight]
-        let channels = (0 ..< targets.count).map {
-            Channel(from: values[$0], to: targets[$0], spring: springs[$0], tolerance: LoomModalTransition.geometryTolerance, initialVelocity: velocities[$0])
-        }
-        self.bubbleView.frame = modal
-        self.extraView?.frame = modal
-        let size: CGSize
-        if let liveView = self.liveContent {
-            size = NSMakeSize(max(1, contentSize.width), max(1, contentSize.height))
-            liveView.frame = CGRect(origin: .zero, size: size)
-            self.liveContentFrame.size = size
-            liveView.layoutSubtreeIfNeeded()
-        } else {
-            size = NSMakeSize(max(1, modal.width), max(1, modal.height))
-        }
-        self.animate(Segment(channels: channels, modal: modal, contentSize: size, startSize: NSMakeSize(width, height), startFraction: segment.sizeFraction(width: width, height: height)))
+    func start(to modal: CGRect, from startingFrame: CGRect?) {
+        let contentSize = ModalMotion.contentSize(views.contentSize ?? modal.size)
+        let reveal = views.attach(controlLayer, prepare: landingLayer == nil ? settings.prepareViews : nil)
+        views.holdContent(contentSize)
+        animate(ModalMotion(control: control, modal: modal, opening: state.opening, startingFrame: startingFrame, springs: Self.springs(opening: state.opening)),
+                contentSize: contentSize)
+        reveal()
+        views.hideModal()
+    }
+
+    public func retarget(to modal: CGRect, contentSize: CGSize) {
+        guard let next = state.retargeted(to: modal, springs: Self.springs(opening: true), elapsed: segmentElapsed) else { return }
+        let size = ModalMotion.contentSize(views.contentSize == nil ? modal.size : contentSize)
+        views.resize(to: modal, contentSize: size)
+        animate(next, contentSize: size)
     }
 
     private func segmentElapsed() -> Double {
-        guard let bubble = self.bubbleView.layer, let move = bubble.animation(forKey: "modalMorph.position"), move.beginTime > 0 else {
+        guard let move = views.bubble.animation(forKey: "modalMorph.position"), move.beginTime > 0 else {
             return 0
         }
-        let now = bubble.convertTime(CACurrentMediaTime(), from: nil)
-        return max(0, (now - move.beginTime) / max(0.0001, settings.durationScale()))
+        let now = views.bubble.convertTime(CACurrentMediaTime(), from: nil)
+        return ModalMotion.elapsed(now: now, beginTime: move.beginTime, durationScale: settings.durationScale())
     }
 
-    private func animate(_ segment: Segment) {
-        guard let bubble = self.bubbleView.layer, let shadow = self.extraView?.layer else {
-            return
-        }
-        self.segment = segment
-        self.generation += 1
-        let generation = self.generation
-        let control = self.control
-        let modal = segment.modal
-        let contentSize = segment.contentSize
-        let cornerRadius = self.cornerRadius
-        let controlCornerRadius = self.controlCornerRadius
-        let controlCorners = self.controlCorners
-        let perCorner = controlCorners != LoomModalTransition.allCorners
-        let hasControl = self.hasControl
-        let liveControl = self.liveControl
-        let dimLayer = liveControl != nil ? self.host.layer : nil
+    private func animate(_ segment: ModalMotion, contentSize: CGSize) {
+        let bubble = views.bubble, shadow = views.shadow
+        let generation = state.play(segment)
+        let dimLayer = landingLayer != nil ? views.hostLayer : nil
         let dimColor = dimLayer?.presentation()?.backgroundColor ?? dimLayer?.backgroundColor
-        let liveControlFrame = liveControl.map { $0.host.convert(control, from: self.host) } ?? .zero
-        let viewport = liveControl?.host.visibleRect ?? .zero
-        let visibleLanding = viewport.intersection(liveControlFrame)
-        let landingArea = visibleLanding.width * visibleLanding.height
-        let borderWidth = self.borderWidth
-        let backgroundColor = self.backgroundColor
-        let bubbleAnchor = bubble.anchorPoint
-        let contentAnchor = self.contentAnchor
-        let maskLayer = self.maskLayer
-        let controlLayer = self.controlLayer
-        let duration = segment.duration
-        let play = max(0.0001, duration * settings.durationScale())
-        let count = max(2, Int(ceil(play * LoomModalTransition.sampleRate)) + 1)
-
-        var keyTimes: [NSNumber] = []
-        var positions: [Any] = []
-        var bounds: [Any] = []
-        var radii: [Any] = []
-        var maskPaths: [Any] = []
-        var shadowPaths: [Any] = []
-        var shadowOpacities: [Any] = []
-        var controlPositions: [Any] = []
-        var controlBounds: [Any] = []
-        var controlOpacities: [Any] = []
-        var liveControlOffsets: [NSValue] = []
-        var dimColors: [CGColor] = []
-        var contentPositions: [Any] = []
-        var contentTransforms: [Any] = []
-        var contentOpacities: [Any] = []
-        var borderWidths: [Any] = []
-        var backgroundColors: [CGColor] = []
-        var samples: [Value] = []
-        samples.reserveCapacity(count)
-        for index in 0 ..< count {
-            let fraction = Double(index) / Double(count - 1)
-            let values = index == count - 1 ? segment.channels.map { $0.to } : segment.channels.map { $0.value(at: fraction * duration) }
-            let width = max(1, values[2])
-            let height = max(1, values[3])
-            let rect = NSMakeRect(values[0] - width / 2, values[1] - height / 2, width, height)
-            let sizeFraction = segment.sizeFraction(width: width, height: height)
-            var coverage = Value.null
-            if let liveControl {
-                let center = liveControl.host.convert(NSMakePoint(rect.midX, rect.midY), from: self.host)
-                let offset = NSMakePoint(center.x - liveControlFrame.midX, center.y - liveControlFrame.midY)
-                liveControlOffsets.append(NSValue(point: offset))
-                let visible = viewport.intersection(liveControlFrame.offsetBy(dx: offset.x, dy: offset.y))
-                coverage = .double(landingArea > 0 ? visible.width * visible.height / landingArea : 1)
-            }
-            samples.append(.list([.double(width), .double(height), .double(sizeFraction), coverage]))
-            keyTimes.append(NSNumber(value: fraction))
-            positions.append(NSValue(point: NSMakePoint(rect.minX + bubbleAnchor.x * width, rect.minY + bubbleAnchor.y * height)))
+        let (play, count) = segment.playback(durationScale: settings.durationScale())
+        let frames = segment.morph(from: control, count: count, style: style, contentSize: contentSize, contentAnchor: contentAnchor, landing: views.landing(of: control)) { views.landingPoint($0) }
+        guard let last = frames.last else { return }
+        let perCorner = style.controlCorners != .all
+        let anchor = bubble.anchorPoint
+        let paths = frames.map { frame in
+            perCorner ? Self.cornerPath(frame.bounds, frame.radii)
+                : CGPath(roundedRect: frame.bounds, cornerWidth: frame.radius, cornerHeight: frame.radius, transform: nil)
         }
-        let metrics: Value = .record(["cw": .double(contentSize.width), "ch": .double(contentSize.height),
-            "mw": .double(modal.width), "mh": .double(modal.height), "control": .bool(hasControl),
-            "start": .double(controlCornerRadius), "end": .double(cornerRadius),
-            "transparent": .bool(backgroundColor?.alpha == 0), "border": .double(borderWidth),
-            "shadow": .double(NavigationLayout.metrics.dimension("shadow") * (backgroundColor?.alpha ?? 1)),
-            "ax": .double(contentAnchor.x), "ay": .double(contentAnchor.y)])
-        let frames = NavigationLayout.evaluate("morph", [.list(samples), metrics])["frames"]!.asList!
-        for (index, value) in frames.enumerated() {
-            guard case let .record(frame) = value, case let .list(sample) = samples[index] else { preconditionFailure() }
-            let width = CGFloat(sample[0].asFiniteDouble!)
-            let height = CGFloat(sample[1].asFiniteDouble!)
-            let radius = frame.dimension("radius")
-            let paperAlpha = frame.dimension("paper")
-            if let dimColor {
-                dimColors.append(dimColor.copy(alpha: dimColor.alpha * frame.dimension("dim")) ?? dimColor)
-            }
-            let controlWidth = min(control.width, width)
-            let controlHeight = min(control.height, height)
-            let boundsRect = NSMakeRect(0, 0, width, height)
-
-            bounds.append(NSValue(rect: boundsRect))
-            if perCorner {
-                let square = frame.dimension("square")
-                let bottomLeft = controlCorners.contains(.layerMinXMinYCorner) ? radius : square
-                let bottomRight = controlCorners.contains(.layerMaxXMinYCorner) ? radius : square
-                let topRight = controlCorners.contains(.layerMaxXMaxYCorner) ? radius : square
-                let topLeft = controlCorners.contains(.layerMinXMaxYCorner) ? radius : square
-                let path = LoomModalTransition.cornerPath(boundsRect, bottomLeft: bottomLeft, bottomRight: bottomRight, topRight: topRight, topLeft: topLeft)
-                maskPaths.append(path)
-                shadowPaths.append(path)
-            } else {
-                radii.append(NSNumber(value: Double(radius)))
-                shadowPaths.append(CGPath(roundedRect: boundsRect, cornerWidth: radius, cornerHeight: radius, transform: nil))
-            }
-            shadowOpacities.append(NSNumber(value: Double(frame.dimension("shadow"))))
-            borderWidths.append(NSNumber(value: Double(frame.dimension("border"))))
-            if let backgroundColor {
-                backgroundColors.append(backgroundColor.copy(alpha: backgroundColor.alpha * paperAlpha) ?? backgroundColor)
-            }
-            controlPositions.append(NSValue(point: NSMakePoint(width / 2, height / 2)))
-            controlBounds.append(NSValue(rect: NSMakeRect(0, 0, controlWidth, controlHeight)))
-            controlOpacities.append(NSNumber(value: Double(frame.dimension("control"))))
-            contentOpacities.append(NSNumber(value: Double(frame.dimension("alpha"))))
-            let contentScale = frame.dimension("scale")
-            contentPositions.append(NSValue(point: NSMakePoint(frame.dimension("x"), frame.dimension("y"))))
-            contentTransforms.append(NSValue(caTransform3D: CATransform3DMakeScale(contentScale, contentScale, 1)))
+        let backgroundColors = backgroundColor.map { color in frames.map { Self.faded(color, $0.backgroundOpacity) } }
+        let keyTimes = frames.map { NSNumber(value: $0.fraction) }
+        func track(_ keyPath: String, _ values: [Any]) -> CAKeyframeAnimation {
+            Self.keyframe(keyPath, values, keyTimes, play)
         }
+        func points(_ value: (ModalMorphFrame) -> CGPoint) -> [Any] { frames.map { NSValue(point: value($0)) } }
+        func rects(_ value: (ModalMorphFrame) -> CGRect) -> [Any] { frames.map { NSValue(rect: value($0)) } }
+        func numbers(_ value: (ModalMorphFrame) -> CGFloat) -> [Any] { frames.map { NSNumber(value: Double(value($0))) } }
 
-        let contentLayer = self.liveContent?.layer
-        let end = self.opening ? modal : control
+        let contentLayer = views.contentLayer
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        bubble.position = (positions.last as? NSValue)?.pointValue ?? NSMakePoint(end.midX, end.midY)
-        bubble.bounds = (bounds.last as? NSValue)?.rectValue ?? NSMakeRect(0, 0, end.width, end.height)
+        bubble.position = last.position(anchor: anchor)
+        bubble.bounds = last.bounds
         if perCorner {
             bubble.cornerRadius = 0
-            maskLayer.bounds = (bounds.last as? NSValue)?.rectValue ?? NSMakeRect(0, 0, end.width, end.height)
-            maskLayer.path = maskPaths.last.map { $0 as! CGPath }
+            maskLayer.bounds = last.bounds
+            maskLayer.path = paths.last
             bubble.mask = maskLayer
         } else {
-            bubble.cornerRadius = CGFloat((radii.last as? NSNumber)?.doubleValue ?? 0)
+            bubble.cornerRadius = last.radius
         }
-        bubble.borderWidth = CGFloat((borderWidths.last as? NSNumber)?.doubleValue ?? 0)
-        bubble.backgroundColor = backgroundColors.last ?? backgroundColor
+        bubble.borderWidth = last.borderWidth
+        bubble.backgroundColor = backgroundColors?.last
         shadow.position = bubble.position
         shadow.bounds = bubble.bounds
-        shadow.shadowPath = shadowPaths.last.map { $0 as! CGPath }
-        shadow.shadowOpacity = (shadowOpacities.last as? NSNumber)?.floatValue ?? 0
-        controlLayer.position = (controlPositions.last as? NSValue)?.pointValue ?? .zero
-        controlLayer.bounds = (controlBounds.last as? NSValue)?.rectValue ?? .zero
-        controlLayer.opacity = (controlOpacities.last as? NSNumber)?.floatValue ?? 0
-        if let contentLayer = contentLayer {
-            contentLayer.position = (contentPositions.last as? NSValue)?.pointValue ?? .zero
-            contentLayer.transform = (contentTransforms.last as? NSValue)?.caTransform3DValue ?? CATransform3DIdentity
-            contentLayer.opacity = (contentOpacities.last as? NSNumber)?.floatValue ?? 1
+        shadow.shadowPath = paths.last
+        shadow.shadowOpacity = Float(last.shadowOpacity)
+        controlLayer.position = last.controlPosition
+        controlLayer.bounds = last.controlBounds
+        controlLayer.opacity = Float(last.controlOpacity)
+        if let contentLayer {
+            contentLayer.position = last.contentPosition
+            contentLayer.transform = CATransform3DMakeScale(last.contentScale, last.contentScale, 1)
+            contentLayer.opacity = Float(last.contentOpacity)
         }
         CATransaction.commit()
 
-        if let liveControl {
+        if let landingLayer {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            let travel = Self.keyframe("position", liveControlOffsets, keyTimes, play)
+            let travel = track("position", points { $0.landingOffset ?? .zero })
             travel.isAdditive = true
-            liveControl.layer.add(travel, forKey: "modalMorph.liveControl")
-            liveControl.layer.isHidden = false
-            if let dimLayer, let finalColor = dimColors.last {
-                dimLayer.backgroundColor = finalColor
-                dimLayer.add(Self.keyframe("backgroundColor", dimColors, keyTimes, play), forKey: "modalMorph.dim")
+            landingLayer.add(travel, forKey: "modalMorph.liveControl")
+            landingLayer.isHidden = false
+            if let dimLayer, let dimColor {
+                let colors = frames.map { Self.faded(dimColor, $0.dimOpacity) }
+                dimLayer.backgroundColor = colors.last
+                dimLayer.add(track("backgroundColor", colors), forKey: "modalMorph.dim")
             }
             CATransaction.commit()
         }
 
         let completion = self.completion
-        let move = LoomModalTransition.keyframe("position", positions, keyTimes, play)
+        let positions = points { $0.position(anchor: anchor) }
+        let bounds = rects { $0.bounds }
+        let move = track("position", positions)
         move.delegate = settings.makeDelegate({ [weak self] _ in
-            if let self = self {
-                guard self.generation == generation else {
-                    return
-                }
-                if self.autoFinishOnComplete {
-                    self.finish()
-                }
+            switch self?.state.stopped(generation) {
+            case .outdated: return
+            case .finishes: self?.finish()
+            case .waits, nil: break
             }
             completion()
         })
         bubble.add(move, forKey: "modalMorph.position")
-        bubble.add(LoomModalTransition.keyframe("bounds", bounds, keyTimes, play), forKey: "modalMorph.bounds")
+        bubble.add(track("bounds", bounds), forKey: "modalMorph.bounds")
         if perCorner {
-            maskLayer.add(LoomModalTransition.keyframe("path", maskPaths, keyTimes, play), forKey: "modalMorph.maskPath")
-            maskLayer.add(LoomModalTransition.keyframe("bounds", bounds, keyTimes, play), forKey: "modalMorph.bounds")
+            maskLayer.add(track("path", paths), forKey: "modalMorph.maskPath")
+            maskLayer.add(track("bounds", bounds), forKey: "modalMorph.bounds")
         } else {
-            bubble.add(LoomModalTransition.keyframe("cornerRadius", radii, keyTimes, play), forKey: "modalMorph.cornerRadius")
+            bubble.add(track("cornerRadius", numbers { $0.radius }), forKey: "modalMorph.cornerRadius")
         }
-        bubble.add(LoomModalTransition.keyframe("borderWidth", borderWidths, keyTimes, play), forKey: "modalMorph.borderWidth")
-        if !backgroundColors.isEmpty {
-            bubble.add(LoomModalTransition.keyframe("backgroundColor", backgroundColors, keyTimes, play), forKey: "modalMorph.backgroundColor")
+        bubble.add(track("borderWidth", numbers { $0.borderWidth }), forKey: "modalMorph.borderWidth")
+        if let backgroundColors {
+            bubble.add(track("backgroundColor", backgroundColors), forKey: "modalMorph.backgroundColor")
         }
-        shadow.add(LoomModalTransition.keyframe("position", positions, keyTimes, play), forKey: "modalMorph.position")
-        shadow.add(LoomModalTransition.keyframe("bounds", bounds, keyTimes, play), forKey: "modalMorph.bounds")
-        shadow.add(LoomModalTransition.keyframe("shadowPath", shadowPaths, keyTimes, play), forKey: "modalMorph.shadowPath")
-        shadow.add(LoomModalTransition.keyframe("shadowOpacity", shadowOpacities, keyTimes, play), forKey: "modalMorph.shadowOpacity")
-        if hasControl {
-            controlLayer.add(LoomModalTransition.keyframe("position", controlPositions, keyTimes, play), forKey: "modalMorph.position")
-            controlLayer.add(LoomModalTransition.keyframe("bounds", controlBounds, keyTimes, play), forKey: "modalMorph.bounds")
-            controlLayer.add(LoomModalTransition.keyframe("opacity", controlOpacities, keyTimes, play), forKey: "modalMorph.opacity")
+        shadow.add(track("position", positions), forKey: "modalMorph.position")
+        shadow.add(track("bounds", bounds), forKey: "modalMorph.bounds")
+        shadow.add(track("shadowPath", paths), forKey: "modalMorph.shadowPath")
+        shadow.add(track("shadowOpacity", numbers { $0.shadowOpacity }), forKey: "modalMorph.shadowOpacity")
+        if style.hasControl {
+            controlLayer.add(track("position", points { $0.controlPosition }), forKey: "modalMorph.position")
+            controlLayer.add(track("bounds", rects { $0.controlBounds }), forKey: "modalMorph.bounds")
+            controlLayer.add(track("opacity", numbers { $0.controlOpacity }), forKey: "modalMorph.opacity")
         }
-        if let contentLayer = contentLayer {
-            contentLayer.add(LoomModalTransition.keyframe("position", contentPositions, keyTimes, play), forKey: "modalMorph.position")
-            contentLayer.add(LoomModalTransition.keyframe("transform", contentTransforms, keyTimes, play), forKey: "modalMorph.transform")
-            contentLayer.add(LoomModalTransition.keyframe("opacity", contentOpacities, keyTimes, play), forKey: "modalMorph.opacity")
+        if let contentLayer {
+            let transforms = frames.map { NSValue(caTransform3D: CATransform3DMakeScale($0.contentScale, $0.contentScale, 1)) }
+            contentLayer.add(track("position", points { $0.contentPosition }), forKey: "modalMorph.position")
+            contentLayer.add(track("transform", transforms), forKey: "modalMorph.transform")
+            contentLayer.add(track("opacity", numbers { $0.contentOpacity }), forKey: "modalMorph.opacity")
         }
     }
 
-    private var extraView: NSView?
-    private var liveContent: NSView?
-    private var restoreLiveContent: ((NSView) -> Void)?
-    private var liveContentSuperview: NSView?
-    private var liveContentFrame: NSRect = .zero
-    private var liveContentAutoresizing: NSView.AutoresizingMask = []
-
-    public static func displayedBounds(_ view: NSView) -> NSRect {
-        let bounds = view.bounds
-        guard let layer = view.layer else {
-            return bounds
-        }
-        let transform = (layer.presentation() ?? layer).transform
-        guard CATransform3DIsAffine(transform) else {
-            return bounds
-        }
-        let affine = CATransform3DGetAffineTransform(transform)
-        let center = NSMakePoint(layer.bounds.width * (0.5 - layer.anchorPoint.x), layer.bounds.height * (0.5 - layer.anchorPoint.y))
-        let displayedCenter = center.applying(affine)
-        guard abs(affine.b) < 0.001, abs(affine.c) < 0.001, affine.a > 0, affine.d > 0, abs(displayedCenter.x - center.x) < 1, abs(displayedCenter.y - center.y) < 1 else {
-            return bounds
-        }
-        return bounds.insetBy(dx: bounds.width * (1 - affine.a) / 2, dy: bounds.height * (1 - affine.d) / 2)
+    private static func faded(_ color: CGColor, _ opacity: CGFloat) -> CGColor {
+        color.copy(alpha: color.alpha * opacity) ?? color
     }
 
-    private static func cornerPath(_ rect: CGRect, bottomLeft: CGFloat, bottomRight: CGFloat, topRight: CGFloat, topLeft: CGFloat) -> CGPath {
+    private static func cornerPath(_ rect: CGRect, _ radii: ModalMorphCorners<CGFloat>) -> CGPath {
         let path = CGMutablePath()
         let minx = rect.minX, midx = rect.midX, maxx = rect.maxX
         let miny = rect.minY, midy = rect.midY, maxy = rect.maxY
         path.move(to: CGPoint(x: minx, y: midy))
-        path.addArc(tangent1End: CGPoint(x: minx, y: miny), tangent2End: CGPoint(x: midx, y: miny), radius: bottomLeft)
-        path.addArc(tangent1End: CGPoint(x: maxx, y: miny), tangent2End: CGPoint(x: maxx, y: midy), radius: bottomRight)
-        path.addArc(tangent1End: CGPoint(x: maxx, y: maxy), tangent2End: CGPoint(x: midx, y: maxy), radius: topRight)
-        path.addArc(tangent1End: CGPoint(x: minx, y: maxy), tangent2End: CGPoint(x: minx, y: midy), radius: topLeft)
+        path.addArc(tangent1End: CGPoint(x: minx, y: miny), tangent2End: CGPoint(x: midx, y: miny), radius: radii.bottomLeft)
+        path.addArc(tangent1End: CGPoint(x: maxx, y: miny), tangent2End: CGPoint(x: maxx, y: midy), radius: radii.bottomRight)
+        path.addArc(tangent1End: CGPoint(x: maxx, y: maxy), tangent2End: CGPoint(x: midx, y: maxy), radius: radii.topRight)
+        path.addArc(tangent1End: CGPoint(x: minx, y: maxy), tangent2End: CGPoint(x: minx, y: midy), radius: radii.topLeft)
         path.closeSubpath()
         return path
     }
@@ -604,41 +309,261 @@ public final class LoomModalTransition {
     }
 
     private func finish() {
-        guard !self.finished else {
-            return
+        complete(state.finish())
+    }
+
+    private func complete(_ finish: ModalMorphRun.Finish?) {
+        guard let finish else { return }
+        landingLayer?.removeAnimation(forKey: "modalMorph.liveControl")
+        if finish.showsModal { views.showModal() }
+        if let content = views.contentLayer {
+            for key in ["modalMorph.position", "modalMorph.transform", "modalMorph.opacity"] { content.removeAnimation(forKey: key) }
+            content.transform = CATransform3DIdentity
+            content.opacity = 1
         }
-        self.finished = true
-        self.liveControl?.layer.removeAnimation(forKey: "modalMorph.liveControl")
-        if self.opening {
-            self.realView?.isHidden = false
-        }
-        if let content = self.liveContent {
-            content.layer?.removeAnimation(forKey: "modalMorph.position")
-            content.layer?.removeAnimation(forKey: "modalMorph.transform")
-            content.layer?.removeAnimation(forKey: "modalMorph.opacity")
-            content.layer?.transform = CATransform3DIdentity
-            content.layer?.opacity = 1
-            content.autoresizingMask = self.liveContentAutoresizing
-            content.frame = self.liveContentFrame
-            if let restore = self.restoreLiveContent {
-                restore(content)
-            } else {
-                self.liveContentSuperview?.addSubview(content)
-            }
-            self.liveContent = nil
-            self.restoreLiveContent = nil
-            self.liveContentSuperview = nil
-        }
-        if self.autoFinishOnComplete {
-            self.bubbleView.removeFromSuperview()
-            self.extraView?.removeFromSuperview()
-            self.extraView = nil
-        }
+        views.returnContent()
+        if finish.removesBubble { views.remove() }
     }
 
     public func cancel() {
-        self.generation += 1
-        self.bubbleView.layer?.removeAnimation(forKey: "modalMorph.position")
-        self.finish()
+        let finish = state.cancel()
+        views.bubble.removeAnimation(forKey: "modalMorph.position")
+        complete(finish)
+    }
+}
+
+private extension ModalMorphCorners where T == Bool {
+    init(_ mask: CACornerMask) {
+        self.init(bottomLeft: mask.contains(.layerMinXMinYCorner), bottomRight: mask.contains(.layerMaxXMinYCorner),
+                  topRight: mask.contains(.layerMaxXMaxYCorner), topLeft: mask.contains(.layerMinXMaxYCorner))
+    }
+}
+
+public final class LoomGlassLensLayerStack {
+    private typealias Policy = LoomGlassLensStackPolicy
+
+    public static let renderOutset = LoomGlassLensFilterConfiguration.renderOutset
+
+    public let backdrop: CALayer
+    public let surface = CALayer()
+    public let unlensedContent = CALayer()
+    private let background: CALayer
+    public let content = CALayer()
+    private let foreground: CALayer
+    private let highlight: CALayer
+    private let contentMask = CAShapeLayer()
+    private let backdropField: CALayer
+    private let backgroundField: CALayer
+    private let contentField: CALayer
+    private let foregroundField: CALayer
+
+    public init?(
+        makeLayer: (String) -> CALayer,
+        makeEffect: (String) -> NSObject,
+        makeFilter: (String, Set<String>) -> NSObject?,
+        hasSetter: (NSObject, String) -> Bool,
+        highlightMatrix: () -> NSValue,
+        white: CGColor,
+        clear: CGColor,
+        black: CGColor
+    ) {
+        guard let backgroundFilter = makeFilter(Policy.backgroundFilter, LoomGlassLensFilterConfiguration.requiredBackgroundInputs),
+              let foregroundFilter = makeFilter(Policy.foregroundFilter, LoomGlassLensFilterConfiguration.foregroundInputs),
+              let highlightFilter = makeFilter(Policy.highlightFilter, Policy.highlightInputs),
+              let backdropDisplacement = makeFilter(Policy.displacementFilter, Policy.displacementInputs),
+              let contentDisplacement = makeFilter(Policy.displacementFilter, Policy.displacementInputs) else {
+            return nil
+        }
+        backdrop = makeLayer(Policy.backdropLayer)
+        background = makeLayer(Policy.backdropLayer)
+        foreground = makeLayer(Policy.backdropLayer)
+        let backdropEffect = makeEffect(Policy.displacementEffect)
+        let contentEffect = makeEffect(Policy.displacementEffect)
+        for effect in [backdropEffect, contentEffect] {
+            for (key, value) in Policy.displacementDefaults { effect.setValue(value, forKey: key) }
+        }
+        func shape(effect: NSObject, name: String) -> CALayer {
+            let field = makeLayer(Policy.fieldLayer)
+            field.name = name
+            field.frame = .zero
+            field.setValue(effect, forKey: "effect")
+            field.setValue(0.0, forKey: "smoothness")
+            let element = makeLayer(Policy.elementLayer)
+            element.frame = field.bounds
+            element.cornerRadius = 0
+            element.setValue(Policy.elementMode, forKey: "mode")
+            element.setValue(Policy.elementOperation, forKey: "operation")
+            field.addSublayer(element)
+            return field
+        }
+        backdropField = shape(effect: backdropEffect, name: Policy.backdrop.field)
+        contentField = shape(effect: contentEffect, name: Policy.content.field)
+        func output() -> NSObject {
+            let effect = makeEffect(Policy.outputEffect)
+            for (key, value) in Policy.outputDefaults(renderOutset: Self.renderOutset) {
+                effect.setValue(value, forKey: key)
+            }
+            return effect
+        }
+        backgroundField = shape(effect: output(), name: Policy.background.field)
+        foregroundField = shape(effect: output(), name: Policy.foreground.field)
+        let highlightEffect = makeEffect(Policy.highlightEffect)
+        highlightEffect.setValue(white, forKey: "keyColor")
+        highlightEffect.setValue(white, forKey: "fillColor")
+        for (key, value) in LoomGlassLensFilterConfiguration.highlightDefaults {
+            if hasSetter(highlightEffect, key) { highlightEffect.setValue(value, forKey: key) }
+        }
+        highlight = shape(effect: highlightEffect, name: Policy.highlightName)
+        highlightFilter.setValue(highlightMatrix(), forKey: "inputColorMatrix")
+        highlightFilter.setValue(Policy.inputClamp, forKey: "inputClamp")
+        highlight.filters = [highlightFilter]
+        for (filter, binding, field) in [
+            (backgroundFilter, Policy.background, backgroundField),
+            (foregroundFilter, Policy.foreground, foregroundField),
+            (backdropDisplacement, Policy.backdrop, backdropField),
+            (contentDisplacement, Policy.content, contentField),
+        ] {
+            filter.setValue(binding.name, forKey: "name")
+            filter.setValue(field.name!, forKey: Policy.sourceInput)
+        }
+        let backgroundKeys = Set(backgroundFilter.value(forKey: "inputKeys") as? [String] ?? [])
+        func setBackground(_ value: Any, forKey key: String) {
+            if backgroundKeys.contains(key) { backgroundFilter.setValue(value, forKey: key) }
+        }
+        for key in LoomGlassLensFilterConfiguration.backgroundZeroInputs {
+            setBackground(0.0, forKey: key)
+        }
+        for key in LoomGlassLensFilterConfiguration.backgroundUnitInputs {
+            setBackground(1.0, forKey: key)
+        }
+        setBackground(clear, forKey: "inputFaceColorMatrixFillColor")
+        setBackground(black, forKey: "inputShadowColorMatrixFillColor")
+        setBackground(NSValue(size: Policy.shadowOffset), forKey: "inputShadowOffset")
+        for (key, value) in LoomGlassLensFilterConfiguration.backgroundDefaults {
+            setBackground(value, forKey: key)
+        }
+        for (key, value) in LoomGlassLensFilterConfiguration.foregroundDefaults {
+            foregroundFilter.setValue(value, forKey: key)
+        }
+        backdropDisplacement.setValue(Policy.initialAmount, forKey: Policy.amountInput)
+        contentDisplacement.setValue(Policy.initialAmount, forKey: Policy.amountInput)
+        backdrop.filters = [backdropDisplacement]
+        background.filters = [backgroundFilter]
+        content.filters = [contentDisplacement]
+        foreground.filters = [foregroundFilter]
+        backdrop.addSublayer(backdropField)
+        background.addSublayer(backgroundField)
+        content.addSublayer(contentField)
+        foreground.addSublayer(foregroundField)
+        contentField.zPosition = Policy.contentFieldZPosition
+        unlensedContent.name = Policy.unlensedContentName
+        for layer in [surface, content, contentMask, unlensedContent] {
+            layer.anchorPoint = .zero
+            layer.masksToBounds = false
+        }
+        content.mask = contentMask
+        contentMask.fillColor = black
+        for layer in [background, content, foreground, highlight] { surface.addSublayer(layer) }
+    }
+
+    public func update(frame: CGRect, progress: CGFloat, canvasSize: CGSize, scale: CGFloat, animation: LoomGlassLensAnimation) {
+        let layout = LoomGlassLensLayout(frame: LoomRect(frame), progress: progress, canvasSize: LoomSize(canvasSize),
+                                         scale: scale, renderOutset: Self.renderOutset)
+        let bounds = layout.contentBounds.cgRect
+        let fieldBounds = layout.fieldBounds.cgRect
+        unlensedContent.frame = layout.unlensedContentFrame.cgRect
+        animation.frame(backdrop, layout.backdropFrame.cgRect, boundsOrigin: fieldBounds.origin)
+        animation.frame(surface, layout.surfaceFrame.cgRect)
+        for layer in [backdrop, background, foreground, highlight] {
+            animation.update(layer, key: "opacity", value: layout.opacity)
+        }
+        for layer in [content, contentMask] {
+            animation.frame(layer, bounds)
+            layer.contentsScale = layout.scale
+        }
+        for layer in [background, foreground] {
+            animation.frame(layer, fieldBounds, boundsOrigin: fieldBounds.origin)
+            layer.contentsScale = layout.scale
+        }
+        for field in [backdropField, backgroundField, contentField, foregroundField, highlight] {
+            animation.frame(field, fieldBounds, boundsOrigin: fieldBounds.origin)
+            field.contentsScale = layout.scale
+            if let shape = field.sublayers?.first {
+                animation.frame(shape, bounds)
+                animation.update(shape, key: "cornerRadius", value: layout.cornerRadius)
+                shape.contentsScale = layout.scale
+            }
+        }
+        for layer in [backdrop, background, foreground] { layer.setValue(layout.scale, forKey: "scale") }
+        animation.update(contentMask, key: "path", value: CGPath(roundedRect: bounds, cornerWidth: layout.cornerRadius,
+                                                               cornerHeight: layout.cornerRadius, transform: nil))
+        for update in Policy.apply(layout: layout) {
+            let layer: CALayer
+            switch update.target {
+            case .backdrop: layer = backdrop
+            case .backdropField: layer = backdropField
+            case .background: layer = background
+            case .content: layer = content
+            case .contentField: layer = contentField
+            case .foreground: layer = foreground
+            }
+            animation.update(layer, key: update.keyPath, value: update.value)
+        }
+    }
+}
+
+public enum LoomGlassLensAnimation {
+    case immediate
+    case animated(duration: TimeInterval, timingFunction: CAMediaTimingFunctionName)
+    case spring(duration: TimeInterval)
+
+    private typealias Plan = LoomGlassLensAnimationUpdatePlan
+
+    private var animationDuration: TimeInterval? {
+        switch self {
+        case .immediate: return nil
+        case let .animated(duration, _), let .spring(duration): return Plan.duration(duration)
+        }
+    }
+
+    public var duration: TimeInterval { animationDuration ?? 0 }
+
+    public func update(_ layer: CALayer, key: String, value: Any) {
+        let plan = Plan.update(current: layer.value(forKeyPath: key), next: value, duration: animationDuration) {
+            let existing = layer.animation(forKey: key) as? CABasicAnimation
+            return Plan.previous(hasExistingAnimation: existing != nil,
+                                 presentation: layer.presentation()?.value(forKeyPath: key),
+                                 existingFromValue: existing?.fromValue, current: layer.value(forKeyPath: key))
+        }
+        switch plan.action {
+        case .noOp:
+            return
+        case .clearAnimationAndStop:
+            layer.removeAnimation(forKey: key)
+            return
+        case .setImmediateWithoutAnimation, .animate:
+            layer.setValue(value, forKeyPath: key)
+            layer.removeAnimation(forKey: key)
+        }
+        guard case .animate = plan.action else { return }
+        let animation: CABasicAnimation
+        switch self {
+        case .immediate:
+            return
+        case let .animated(duration, timingFunction):
+            animation = CABasicAnimation(keyPath: key)
+            animation.duration = duration
+            animation.timingFunction = CAMediaTimingFunction(name: timingFunction)
+        case let .spring(duration):
+            animation = CASpringAnimation.navigation(keyPath: key, duration: duration)
+        }
+        animation.fromValue = plan.previous
+        animation.toValue = value
+        layer.add(animation, forKey: key)
+    }
+
+    public func frame(_ layer: CALayer, _ frame: CGRect, boundsOrigin: CGPoint = .zero) {
+        update(layer, key: "position", value: NSValue(point: frame.origin))
+        update(layer, key: "bounds", value: NSValue(rect: CGRect(origin: boundsOrigin, size: frame.size)))
     }
 }

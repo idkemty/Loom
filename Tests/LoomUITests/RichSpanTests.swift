@@ -46,7 +46,7 @@ final class RichSpanTests: XCTestCase {
             targets.append(target)
         }
         LoomMarkdown.forEachLinkRun(input as String, collect)
-        input.append("[\u{301}x\\\\]y](地\\\\)図)")
+        input.append("[\u{301}x\\\\\\]y](地\\\\\\)図)")
         LoomMarkdown.forEachLinkRun(input as String, collect)
         XCTAssertEqual(labels, [prefix, prefix, "\u{301}x\\]y"])
         XCTAssertEqual(targets, [nil, nil, "地\\)図"])
@@ -71,6 +71,19 @@ final class RichSpanTests: XCTestCase {
         XCTAssertEqual(result.string, prefix + "🎨")
         XCTAssertEqual(result.links.map(\.target), ["paint"])
         XCTAssertEqual(result.links.map(\.range), [NSRange(location: prefix.utf16.count, length: 2)])
+    }
+
+    func testLinkTargetsKeepBalancedParentheses() {
+        let wiki = "https://en.wikipedia.org/wiki/Swift_(programming_language)"
+        let cases = [("[a](\(wiki)) b", "a b", wiki), ("[a](x((y)z)) b", "a b", "x((y)z)"), ("[a](x(y) b", "a b", "x(y"), ("[a](x( y) :)", "a :)", "x( y")]
+        for (source, string, target) in cases {
+            let plain = LoomMarkdown.parse(source)
+            XCTAssertEqual(plain.string, string)
+            XCTAssertEqual(plain.links.map(\.target), [target])
+            let rich = LoomRichMarkdown.parse(source)
+            XCTAssertEqual(rich.string, string)
+            XCTAssertEqual(rich.links.map(\.target), [target])
+        }
     }
 
     func testUnterminatedLinkRunsRemainLiteral() {
@@ -134,6 +147,44 @@ final class RichSpanTests: XCTestCase {
         XCTAssertEqual(LoomRichMarkdown.parse("a ** b ~~ c ` d").string, "a ** b ~~ c ` d")
     }
 
+    func testRichMarkdownParsesLinkLabels() {
+        for (source, label) in [("[**bold**](u)", "bold"), ("[Read [part 2]](u)", "Read [part 2]"), ("[a\\_b](u)", "a_b"), ("[x\\]y](u)", "x]y")] {
+            let r = LoomRichMarkdown.parse(source)
+            XCTAssertEqual(r.string, label)
+            XCTAssertEqual(r.links.map(\.target), ["u"])
+            XCTAssertEqual(r.links.first?.range, NSRange(location: 0, length: label.utf16.count))
+        }
+        XCTAssertEqual(LoomRichMarkdown.parse("[x](a\\)b)").links.map(\.target), ["a)b"])
+        let styled = LoomRichMarkdown.parse("~~old [**new** `c`](u)~~")
+        XCTAssertEqual(styled.string, "old new c")
+        XCTAssertTrue(styled.runs.allSatisfy(\.strike))
+        XCTAssertEqual(styled.runs.first { $0.weight == "bold" }?.range, NSRange(location: 4, length: 3))
+        XCTAssertEqual(styled.runs.first { $0.code }?.range, NSRange(location: 8, length: 1))
+    }
+
+    func testRichMarkdownKeepsAsterisksNextToSpaces() {
+        for text in ["* one\n* two", "Delete *.swift and *.loom files", "5 * 3 * 2", "2 ** 3 ** 4"] {
+            let r = LoomRichMarkdown.parse(text)
+            XCTAssertEqual(r.string, text)
+            XCTAssertEqual(r.runs, [LoomRun(location: 0, length: text.utf16.count)])
+        }
+        XCTAssertEqual(LoomRichMarkdown.parse("*.swift in **src**").string, "*.swift in src")
+        let globs = String(repeating: "*.o ", count: 40)
+        XCTAssertEqual(LoomRichMarkdown.parse(globs + "`a`").string, globs + "a")
+        let r = LoomRichMarkdown.parse("*a * b* **c ** d**")
+        XCTAssertEqual(r.string, "a * b c ** d")
+        XCTAssertEqual(r.runs.first { $0.italic }?.range, NSRange(location: 0, length: 5))
+        XCTAssertEqual(r.runs.first { $0.weight == "bold" }?.range, NSRange(location: 6, length: 6))
+    }
+
+    func testRichMarkdownCodeSpanClosesAfterTrailingBackslash() {
+        for (text, string, code) in [("`C:\\`", "C:\\", ["C:\\"]), ("`C:\\` and `D:\\`", "C:\\ and D:\\", ["C:\\", "D:\\"])] {
+            let r = LoomRichMarkdown.parse(text)
+            XCTAssertEqual(r.string, string)
+            XCTAssertEqual(r.runs.filter(\.code).map { (r.string as NSString).substring(with: $0.range) }, code)
+        }
+    }
+
     func testSpansCompileToOneConstantProperty() throws {
         let doc = try LoomCompiler.compile("Text { Span(\"a\"); Span(\"b\").bold().color(.red, opacity: 0.5); Span(\"c\").code(); Span(\"d\").link(\"u\") }")
         let spans = doc.nodes.lazy.compactMap { $0.props.first { $0.key == .spans }?.value }.first
@@ -158,13 +209,13 @@ final class RichSpanTests: XCTestCase {
             let box = TextBox(key: source.key, width: source.width, lines: order.map { source.lines[$0] },
                               origins: Array(source.origins.prefix(order.count)), size: source.size)
             box.backgrounds = [
-                (NSRange(location: 6, length: 4), red, 10, 4, true, false, 0, false),
-                (NSRange(location: 0, length: 6), blue, 10, 4, false, false, 0, false),
-                (NSRange(location: 2, length: 12), red, 10, 4, false, false, 2, false),
-                (NSRange(location: 17, length: 5), blue, 10, 4, false, false, 0, false),
-                (NSRange(location: 22, length: 3), red, 10, 4, false, false, 0, false),
-                (NSRange(location: 6, length: 0), red, 10, 4, false, false, 0, false),
-                (NSRange(location: 6, length: 16), blue, 10, 4, false, true, 0, false)
+                LoomSpanBackground(.badge, range: NSRange(location: 6, length: 4), color: red, padding: 0, ascent: 10, descent: 4),
+                LoomSpanBackground(.plain, range: NSRange(location: 0, length: 6), color: blue, padding: 0, ascent: 10, descent: 4),
+                LoomSpanBackground(.plain, range: NSRange(location: 2, length: 12), color: red, padding: 2, ascent: 10, descent: 4),
+                LoomSpanBackground(.plain, range: NSRange(location: 17, length: 5), color: blue, padding: 0, ascent: 10, descent: 4),
+                LoomSpanBackground(.plain, range: NSRange(location: 22, length: 3), color: red, padding: 0, ascent: 10, descent: 4),
+                LoomSpanBackground(.plain, range: NSRange(location: 6, length: 0), color: red, padding: 0, ascent: 10, descent: 4),
+                LoomSpanBackground(.block, range: NSRange(location: 6, length: 16), color: blue, padding: 0, ascent: 10, descent: 4)
             ]
             try assertBackgroundPixels(box, context: "\(order)")
         }
@@ -247,7 +298,7 @@ final class RichSpanTests: XCTestCase {
         let badge = try XCTUnwrap(t[0].textLayout as? TextBox)
         XCTAssertEqual(badge.backgrounds.count, 1)
         XCTAssertEqual(badge.backgrounds.first?.range, NSRange(location: 9, length: 7))
-        XCTAssertEqual(badge.backgrounds.first?.badge, true)
+        XCTAssertEqual(badge.backgrounds.first?.shape, .badge)
         XCTAssertEqual(t[0].frame.width, t[1].frame.width, "a badge does not kern the run")
         XCTAssertGreaterThan(t[2].frame.width, t[1].frame.width, "a background pads the run")
         _ = window
@@ -312,6 +363,28 @@ final class RichSpanTests: XCTestCase {
         XCTAssertEqual(result.bold, [NSRange(location: 0, length: 8)])
         XCTAssertEqual(result.links.map(\.range), [NSRange(location: 4, length: 4)])
         XCTAssertEqual(result.links.map(\.target), ["guide"])
+    }
+
+    func testLinkRangeSpansFormattingChangesInRegularAndHostedText() throws {
+        let rich = TextSystem.spanText(.list([.record(["text": "[Read **more**](article)[!](other) [Again](article)"])]),
+                                       markdown: "bold", boldInk: nil)
+        XCTAssertEqual(rich.string, "Read more! Again")
+        XCTAssertEqual(rich.runs.first { $0.weight == "bold" }?.range, NSRange(location: 5, length: 4))
+        let hosted = try XCTUnwrap(LoomSpanShaper.attributed(rich, font: FontSpec(size: 13), color: nil, theme: .light, resolvesInk: false))
+        for links in [rich.links, hosted.links] {
+            XCTAssertEqual(links.map(\.target), ["article", "other", "article"])
+            XCTAssertEqual(links.map(\.range), [NSRange(location: 0, length: 9), NSRange(location: 9, length: 1), NSRange(location: 11, length: 5)])
+        }
+    }
+
+    func testInvalidTrailingSpanDoesNotExtendALinkPastTheText() {
+        var label = LoomRun(location: 0, length: 4)
+        label.link = "article"
+        var extra = label
+        extra.location = 4
+        extra.length = 1
+        let rich = LoomRichText(string: "Read", runs: [label, extra])
+        XCTAssertEqual(rich.links.map(\.range), [label.range])
     }
 
     func testMarkdownAppliesInsideSpans() throws {
@@ -401,7 +474,7 @@ final class RichSpanTests: XCTestCase {
         XCTAssertLessThan(balancedSpread, plainSpread)
         let ranges = balanced.lines.map { CTLineGetStringRange($0).length }
         XCTAssertEqual(ranges.reduce(0, +), (text as NSString).length)
-        XCTAssertEqual(TextSystem.balancedWidth(LoomTypesetter.Breaker(LoomTypesetter.Text("one line", font: NSFont.systemFont(ofSize: 13)).typesetter, length: 8), width: 300), 300)
+        XCTAssertEqual(LoomTypesetter.Breaker(LoomTypesetter.Text("one line", font: NSFont.systemFont(ofSize: 13)).typesetter, length: 8).balancedWidth(300), 300)
         XCTAssertEqual((t[2].textLayout as? TextBox)?.string, "short")
         XCTAssertEqual((t[3].textLayout as? TextBox)?.lines.count, 1)
         _ = window
@@ -562,7 +635,7 @@ final class RichSpanTests: XCTestCase {
                     for run in CTLineGetGlyphRuns(line) as! [CTRun] {
                         let r = CTRunGetStringRange(run)
                         guard range.location >= r.location, range.location < r.location + r.length else { continue }
-                        return ((CTRunGetAttributes(run) as NSDictionary)[NSAttributedString.Key.foregroundColor] as? NSColor)?.usingColorSpace(.sRGB)
+                        return LoomCoreTextBackend.foregroundColor(CTRunGetAttributes(run) as NSDictionary)?.native.usingColorSpace(.sRGB)
                     }
                 }
                 return nil
@@ -590,16 +663,61 @@ final class RichSpanTests: XCTestCase {
             view.updateNow()
             let box = try XCTUnwrap(texts(view).first?.textLayout as? TextBox)
             let location = box.string.range(of: "screen").location
-            var found: NSColor?
+            var found: CGColor?
             for line in box.lines {
                 for run in CTLineGetGlyphRuns(line) as! [CTRun] {
                     let r = CTRunGetStringRange(run)
-                    if location >= r.location, location < r.location + r.length { found = (CTRunGetAttributes(run) as NSDictionary)[NSAttributedString.Key.foregroundColor] as? NSColor }
+                    if location >= r.location, location < r.location + r.length { found = LoomCoreTextBackend.foregroundColor(CTRunGetAttributes(run) as NSDictionary) }
                 }
             }
-            let color = try XCTUnwrap(found?.usingColorSpace(.sRGB))
+            let color = try XCTUnwrap(found?.native.usingColorSpace(.sRGB))
             XCTAssertEqual(color.greenComponent, CGFloat(0xAA) / 255, accuracy: 0.01)
             XCTAssertEqual(color.blueComponent, CGFloat(0x33) / 255, accuracy: 0.01)
         }
+    }
+
+    func testABackgroundKeepsTheEmojiAtItsEdgesWhole() throws {
+        for emoji in ["😀", "🇩🇪", "👨‍👩‍👧"] {
+            let (view, window) = try render("""
+            VStack(alignment: .leading) {
+                Text(spans: [["text": "a "], ["text": "b \(emoji)", "background": "accent@0.2"], ["text": " c"]])
+                Text(spans: [["text": "a "], ["text": "b \(emoji)"], ["text": " c"]])
+                Text(spans: [["text": "a \(emoji)"], ["text": "b", "background": "accent@0.2"], ["text": " c"]])
+                Text(spans: [["text": "a \(emoji)"], ["text": "b"], ["text": " c"]])
+            }
+            """)
+            let boxes = texts(view).compactMap { $0.textLayout as? TextBox }
+            XCTAssertEqual(boxes.count, 4)
+            for (highlighted, plain) in [(boxes[0], boxes[1]), (boxes[2], boxes[3])] {
+                XCTAssertEqual(CTLineGetGlyphCount(highlighted.lines[0]), CTLineGetGlyphCount(plain.lines[0]), emoji)
+                XCTAssertEqual(CTLineGetTypographicBounds(highlighted.lines[0], nil, nil, nil),
+                               CTLineGetTypographicBounds(plain.lines[0], nil, nil, nil) + 8, accuracy: 0.01, "4 pt on each side of the run with \(emoji)")
+            }
+            _ = window
+        }
+    }
+
+    func testAnUnderlineCoversAWordThatRunsAgainstItsParagraph() throws {
+        let (view, window) = try render("""
+        VStack(alignment: .leading) {
+            Text(spans: [["text": "abc "], ["text": "שלום", "underline": true], ["text": " def"]]).font(size: 20)
+            Text(spans: [["text": "שלום "], ["text": "word", "underline": true], ["text": " עולם"]]).font(size: 20)
+        }
+        """)
+        for element in texts(view) {
+            let box = try XCTUnwrap(element.textLayout as? TextBox)
+            let word = try XCTUnwrap(box.lines[0].visualSpans(NSRange(location: box.string.length == 12 ? 4 : 5, length: 4)).first)
+            let width = Int(ceil(box.size.width)), height = Int(ceil(box.size.height))
+            let bitmap = try XCTUnwrap(LoomBitmap(width: width, height: height, space: CGColorSpaceCreateDeviceRGB()))
+            bitmap.context.translateBy(x: 0, y: CGFloat(height))
+            bitmap.context.scaleBy(x: 1, y: -1)
+            box.draw(in: bitmap.context, color: CGColor(gray: 0, alpha: 1), height: CGFloat(height))
+            let image = try XCTUnwrap(bitmap.makeImage())
+            let data = try XCTUnwrap(image.dataProvider?.data as Data?)
+            let row = Int(box.origins[0].y) + 1
+            let covered = (0..<width).filter { data[row * image.bytesPerRow + $0 * 4 + 3] > 200 }.count
+            XCTAssertEqual(CGFloat(covered), word.upperBound - word.lowerBound, accuracy: 2, box.string as String)
+        }
+        _ = window
     }
 }

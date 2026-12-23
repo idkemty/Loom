@@ -23,6 +23,45 @@ public enum P3QueryShape {
     }
 }
 
+private struct P3TriangleRay {
+    let origin: SIMD3<Double>
+    let direction: SIMD3<Double>
+    let x: Int
+    let y: Int
+    let z: Int
+
+    init?(from start: V3, to end: V3) {
+        origin = SIMD3<Double>(start)
+        direction = SIMD3<Double>(end) - origin
+        let axis = abs(direction.x) > abs(direction.y) ? 0 : 1
+        z = abs(direction[axis]) > abs(direction.z) ? axis : 2
+        guard direction[z] != 0 else { return nil }
+        x = (z + 1) % 3
+        y = (z + 2) % 3
+    }
+
+    private func project(_ p: SIMD3<Double>) -> SIMD2<Double> {
+        let v = p - origin
+        return SIMD2(v[x] * direction[z] - v[z] * direction[x],
+                     v[y] * direction[z] - v[z] * direction[y])
+    }
+
+    func intersect(_ a: V3, _ b: V3, _ c: V3, before limit: Double) -> (fraction: Double, normal: V3)? {
+        let p = SIMD3<Double>(a), q = SIMD3<Double>(b), r = SIMD3<Double>(c)
+        let u = project(p), v = project(q), w = project(r)
+        let ab = u.x * v.y - u.y * v.x
+        let bc = v.x * w.y - v.y * w.x
+        let ca = w.x * u.y - w.y * u.x
+        guard min(ab, bc, ca) >= 0 || max(ab, bc, ca) <= 0 else { return nil }
+        let n = simd_cross(q - p, r - p)
+        let denominator = simd_dot(n, direction)
+        guard denominator != 0 else { return nil }
+        let t = simd_dot(n, p - origin) / denominator
+        guard t >= 0, t < limit else { return nil }
+        return (t, V3(simd_normalize(denominator > 0 ? -n : n)))
+    }
+}
+
 extension P3World {
     public func rayCastClosest(from p1: V3, to p2: V3, mask: UInt32 = 0xFFFF_FFFF) -> P3RayHit? {
         guard p3Valid(p1), p3Valid(p2) else { return nil }
@@ -48,66 +87,43 @@ extension P3World {
         var bestT = maxF
         var bestN = V3.zero
         var hit = false
-        @inline(__always) func sphere(_ c: V3, _ r: Float) {
-            let m = a - c
-            let bq = dot3(m, d), cq = dot3(m, m) - r * r, dd = dot3(d, d)
-            guard dd > 0 else { return }
-            let disc = bq * bq - dd * cq
-            guard disc >= 0 else { return }
-            let t = (-bq - disc.squareRoot()) / dd
-            if t >= 0 && t < bestT {
-                bestT = t
-                bestN = norm3(a + t * d - c)
-                hit = true
-            }
-        }
-        func triangle(_ v0: V3, _ v1: V3, _ v2: V3) {
-            let e1 = v1 - v0, e2 = v2 - v0
-            let pv = cross3(d, e2)
-            let det = dot3(e1, pv)
-            if abs(det) > 1e-12 {
-                let inv = 1 / det
-                let tv = a - v0
-                let u = dot3(tv, pv) * inv
-                let qv = cross3(tv, e1)
-                let v = dot3(d, qv) * inv
-                let t = dot3(e2, qv) * inv
-                if u >= 0 && v >= 0 && u + v <= 1 && t >= 0 && t < bestT {
-                    bestT = t
-                    let n = norm3(cross3(e1, e2))
-                    bestN = dot3(n, d) > 0 ? -n : n
-                    hit = true
-                }
-            }
+        func hitAt(_ t: Double, normal: V3) -> P3RayHit {
+            let start = SIMD3<Double>(p1)
+            let point = V3(start + t * (SIMD3<Double>(p2) - start))
+            return P3RayHit(shape: s, body: sh.body, point: point, normal: rotate(xf.q, normal), fraction: Float(t))
         }
         switch sh.kind {
-        case .sphere:
-            sphere(.zero, sh.radius)
-        case .capsule:
-            let r = sh.radius, hh = sh.halfHeight
-            let axisPoint = V3(0, min(hh, max(-hh, a.y)), 0)
-            if lenSq3(a - axisPoint) < r * r { return nil }
-            sphere(V3(0, hh, 0), r)
-            sphere(V3(0, -hh, 0), r)
-            let ax = V2C(a.x, a.z), dx = V2C(d.x, d.z)
-            let qa = dx.x * dx.x + dx.y * dx.y
-            if qa > 1e-12 {
-                let qb = ax.x * dx.x + ax.y * dx.y
-                let qc = ax.x * ax.x + ax.y * ax.y - r * r
-                let disc = qb * qb - qa * qc
-                if disc >= 0 {
-                    let t = (-qb - disc.squareRoot()) / qa
-                    let y = a.y + t * d.y
-                    if t >= 0 && t < bestT && abs(y) <= hh {
-                        bestT = t
-                        bestN = norm3(V3(a.x + t * d.x, 0, a.z + t * d.z))
-                        hit = true
-                    }
-                }
+        case .sphere, .capsule:
+            let origin = SIMD3<Double>(a), direction = SIMD3<Double>(b) - origin
+            let radius = Double(sh.radius)
+            var limit = Double(maxF)
+            func intersect(_ offset: SIMD3<Double>, _ motion: SIMD3<Double>, side: Bool = false) {
+                let lengthSquared = simd_length_squared(motion)
+                guard lengthSquared > 0 else { return }
+                let discriminant = radius * radius * lengthSquared - simd_length_squared(simd_cross(offset, motion))
+                guard discriminant >= 0 else { return }
+                let t = (-simd_dot(offset, motion) - discriminant.squareRoot()) / lengthSquared
+                guard t >= 0, t < limit else { return }
+                if side && abs(origin.y + t * direction.y) > Double(sh.halfHeight) { return }
+                limit = t
+                bestN = norm3(V3(offset + t * motion))
+                hit = true
             }
+            if sh.kind == .sphere {
+                intersect(origin, direction)
+            } else {
+                let height = Double(sh.halfHeight)
+                let axisPoint = SIMD3<Double>(0, min(height, max(-height, origin.y)), 0)
+                guard simd_length_squared(origin - axisPoint) >= radius * radius else { return nil }
+                intersect(origin - SIMD3(0, height, 0), direction)
+                intersect(origin + SIMD3(0, height, 0), direction)
+                intersect(SIMD3(origin.x, 0, origin.z), SIMD3(direction.x, 0, direction.z), side: true)
+            }
+            guard hit else { return nil }
+            return hitAt(limit, normal: bestN)
         case .poly:
             let p = polyView(sh.poly)
-            var lower: Float = 0, upper = bestT
+            var lower = -Float.infinity, upper = bestT
             var normal = V3.zero
             var inside = true
             for f in 0..<p.fCount {
@@ -125,29 +141,35 @@ extension P3World {
                 }
                 if upper < lower { inside = false; break }
             }
-            if inside && lenSq3(normal) > 0 && lower < bestT {
+            if inside && lower >= 0 && upper > 0 && lower < bestT {
                 bestT = lower
                 bestN = normal
                 hit = true
             }
-        case .triangle:
-            let p = polyView(sh.poly)
-            let v0 = p.verts[0], v1 = p.verts[1], v2 = p.verts[2]
-            triangle(v0, v1, v2)
-        case .heightfield:
-            if let patch = heightfieldPatch(sh.poly) {
-                patch.ray(from: a, direction: d, limit: maxF) { v0, v1, v2 in
-                    triangle(v0, v1, v2)
-                    return bestT
+        case .triangle, .heightfield:
+            guard let ray = P3TriangleRay(from: a, to: b) else { return nil }
+            var limit = Double(maxF)
+            func triangle(_ v0: V3, _ v1: V3, _ v2: V3) -> Double {
+                if let intersection = ray.intersect(v0, v1, v2, before: limit) {
+                    limit = intersection.fraction
+                    bestN = intersection.normal
+                    hit = true
                 }
+                return limit
             }
+            if sh.kind == .triangle {
+                let p = polyView(sh.poly)
+                _ = triangle(p.verts[0], p.verts[1], p.verts[2])
+            } else if let patch = heightfieldPatch(sh.poly) {
+                patch.ray(from: ray.origin, direction: ray.direction, limit: limit, triangle)
+            }
+            guard hit else { return nil }
+            return hitAt(limit, normal: bestN)
         }
         guard hit else { return nil }
         let point = p1 + bestT * (p2 - p1)
         return P3RayHit(shape: s, body: sh.body, point: point, normal: rotate(xf.q, bestN), fraction: bestT)
     }
-
-    @inline(__always) func V2C(_ x: Float, _ y: Float) -> SIMD2<Float> { SIMD2(x, y) }
 
     func queryProxy(_ q: P3QueryShape) -> P3Proxy {
         switch q {
@@ -182,7 +204,7 @@ extension P3World {
         shapeCast(shape, from: xf, translation: translation, mask: mask, ignoringSeparatingInitialHits: false)
     }
 
-    package func shapeCast(_ shape: P3QueryShape, from xf: P3Transform, translation: V3, mask: UInt32, ignoringSeparatingInitialHits: Bool) -> P3ShapeCastHit? {
+    package func shapeCast(_ shape: P3QueryShape, from xf: P3Transform, translation: V3, mask: UInt32, ignoringSeparatingInitialHits: Bool, ignoring body: Int32 = -1) -> P3ShapeCastHit? {
         guard p3Valid(translation), p3Valid(xf.p), p3Valid(xf.q), shape.isValid else { return nil }
         let proxy = queryProxy(shape)
         let start = proxy.bounds(in: xf)
@@ -191,7 +213,7 @@ extension P3World {
         let len = len3(translation)
         guard len > 1e-9 else { return nil }
         @inline(__always) func visit(_ s: Int32) {
-            guard shapes[s].category & mask != 0, shapes[s].flags & P3ShapeFlags.sensor == 0 else { return }
+            guard shapes[s].body != body, shapes[s].category & mask != 0, shapes[s].flags & P3ShapeFlags.sensor == 0 else { return }
             let other = shapeTransform(s, sims[shapes[s].body].transform)
             visitProxies(s, bounds: proxy.bounds(in: other.invMul(xf)).inflated(p3LinearSlop),
                          translation: invRotate(other.q, translation)) { otherProxy in

@@ -67,6 +67,7 @@ struct ModuleGraph {
     var sources: [Int: String] = [:]
     var imports: [Int: Set<String>] = [:]
     var constants: [String: (ExprAST, Location)] = [:]
+    var constantTypes: [String: LoomType] = [:]
     var orderedConstants: [String] = []
     var prelude: [String: ComponentAST] = [:]
 
@@ -157,7 +158,12 @@ struct ModuleGraph {
             case let .inlineFor(item, index, items, body, loc):
                 return .inlineFor(item: item, index: index, items: items, body: body.map { remap($0, table: table) }, loc: loc)
             case let .call(name, args, children, trailing, modifiers, loc):
-                return .call(name: name, args: args, children: children?.map { remap($0, table: table) }, trailingAction: trailing, modifiers: modifiers, loc: loc)
+                let remappedModifiers = modifiers.map { modifier in
+                    var copy = modifier
+                    copy.views = modifier.views?.map { remap($0, table: table) }
+                    return copy
+                }
+                return .call(name: name, args: args, children: children?.map { remap($0, table: table) }, trailingAction: trailing, modifiers: remappedModifiers, loc: loc)
             case let .slot(name, args, fallback, loc):
                 return .slot(name, args, fallback?.map { remap($0, table: table) }, loc)
             case .content:
@@ -167,11 +173,14 @@ struct ModuleGraph {
 
         mutating func connect(_ file: FileAST, id: Int, sourceID: String?) throws {
             var own: [String: String] = [:]
-            let names = Array(file.components.keys) + file.functions.map(\.name) + file.state.map { $0.0 }
-            for name in names.sorted() {
+            let singleCalls = id == 0 ? [:] : file.actionFunctions.filter { $0.value.isSingleCall }
+            let functionNames = file.functions.map(\.name) + Array(singleCalls.keys)
+            let declarations = file.components.values.map { ($0.name, $0.loc) } + file.functions.map { ($0.name, $0.loc) }
+                + singleCalls.values.map { ($0.name, $0.loc) } + file.state.map { ($0.0, $0.2) }
+            for (name, loc) in declarations.sorted(by: { ($0.0, $0.1.offset) < ($1.0, $1.1.offset) }) {
                 let linked = id == 0 ? name : "@\(id).\(name)"
-                guard own.updateValue(linked, forKey: name) == nil else {
-                    throw ModuleFailure("duplicate declaration \(name)")
+                guard own.updateValue(linked, forKey: name) == nil || id == 0 else {
+                    throw CompileError(message: "duplicate declaration \(name)", line: loc.line, column: loc.column, file: sourceID)
                 }
                 graph.origins[linked] = id
             }
@@ -229,7 +238,20 @@ struct ModuleGraph {
             for function in file.functions {
                 guard let key = own[function.name] else { continue }
                 entry.functions.append((key, function.params, function.body, function.loc))
-                let types = file.functionTypes[function.name]
+                if let bindings = file.funcBindings[function.name] {
+                    let generics = file.functionTypes[function.name]?.generics ?? []
+                    entry.funcBindings[key] = bindings.map {
+                        PureBinding(name: $0.name, type: $0.type.map { remap($0, table: visibleTypes, generics: generics) }, value: $0.value, loc: $0.loc)
+                    }
+                }
+            }
+            for (name, action) in singleCalls {
+                guard let key = own[name] else { continue }
+                entry.actionFunctions[key] = action
+            }
+            for name in functionNames {
+                guard let key = own[name] else { continue }
+                let types = file.functionTypes[name]
                 let generics = types?.generics ?? []
                 if let types {
                     entry.functionTypes[key] = FunctionTypes(
@@ -238,15 +260,11 @@ struct ModuleGraph {
                         generics: generics
                     )
                 }
-                if let bindings = file.funcBindings[function.name] {
-                    entry.funcBindings[key] = bindings.map {
-                        PureBinding(name: $0.name, type: $0.type.map { remap($0, table: visibleTypes, generics: generics) }, value: $0.value, loc: $0.loc)
-                    }
-                }
             }
             for (name, expr, loc) in file.state {
                 guard let key = own[name] else { continue }
                 graph.constants[key] = (expr, loc)
+                graph.constantTypes[key] = file.stateTypes[name].map { remap($0, table: visibleTypes) }
                 graph.orderedConstants.append(key)
             }
         }
@@ -300,10 +318,20 @@ struct ModuleGraph {
     }
 }
 
+extension ActionFuncAST {
+    var isSingleCall: Bool {
+        guard !isAsync, body.count == 1 else { return false }
+        switch body[0] {
+        case .host, .callAction: return true
+        default: return false
+        }
+    }
+}
+
 extension FileAST {
     static func parseModule(_ source: String) throws -> FileAST {
         var lexer = Lexer(source, offsetBase: LoomCompiler.preludeBase)
-        var parser = Parser(try lexer.tokens())
+        var parser = Parser(try lexer.documentTokens())
         let file = try parser.file()
         guard file.isModule else { throw ModuleFailure("modules may declare types, enums, components, functions and let constants") }
         return file
@@ -312,7 +340,8 @@ extension FileAST {
     var isModule: Bool {
         roots.isEmpty && handlers.isEmpty && sources.isEmpty && meta.isEmpty && requirements.isEmpty && shaders.isEmpty && voxels.isEmpty && gameAssets.isEmpty && title.isEmpty
             && state.allSatisfy { constantNames.contains($0.0) }
-            && (!components.isEmpty || !functions.isEmpty || !state.isEmpty || !types.isEmpty || !moduleImports.isEmpty)
+            && (!components.isEmpty || !functions.isEmpty || actionFunctions.values.contains { $0.isSingleCall }
+                || !state.isEmpty || !types.isEmpty || !moduleImports.isEmpty)
     }
 }
 

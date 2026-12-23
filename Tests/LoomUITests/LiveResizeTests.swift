@@ -207,6 +207,90 @@ final class LiveResizeTests: XCTestCase {
         live.setLiveResizing(false)
     }
 
+    func testTypesetterKeptBetweenWidthsMatchesColdShaping() throws {
+        let kept = TextSystem(theme: .light)
+        kept.sharedBoxes = nil
+        let prose = "A **bold** start, a [link](https://example.com) and enough words to wrap over several lines of the bubble"
+        let keys = [
+            TextKey(text: prose, font: FontSpec(size: 14), lineLimit: 0, align: .start, strike: false, underline: false, markdown: "rich"),
+            TextKey(text: prose, font: FontSpec(size: 14), lineLimit: 2, align: .center, strike: true, underline: true),
+            TextKey(text: "رسالة طويلة 👩🏽‍💻 日本語の文章が折り返される and a tail that keeps going", font: FontSpec(size: 17), lineLimit: 0, align: .start, strike: false, underline: false),
+            TextKey(text: String(repeating: "Cafe\u{301} and more. ", count: 30), font: FontSpec(size: 13), lineLimit: 3, align: .start, strike: false, underline: false, truncation: 1)
+        ]
+        for theme: LoomTheme in [.light, .dark, .light] {
+            kept.theme = theme
+            for width: CGFloat in [320, 140, 260, 90, 400, 139] {
+                for key in keys {
+                    let cold = TextSystem(theme: theme)
+                    cold.sharedBoxes = nil
+                    let box = try XCTUnwrap(kept.layout(key, width: width, generation: nil))
+                    let expected = try XCTUnwrap(cold.layout(key, width: width, generation: nil))
+                    XCTAssertEqual(box.size, expected.size)
+                    XCTAssertEqual(box.origins, expected.origins)
+                    XCTAssertEqual(box.truncated, expected.truncated)
+                    XCTAssertEqual(box.drawnGlyphs, expected.drawnGlyphs)
+                    XCTAssertEqual(box.drawnPositions, expected.drawnPositions)
+                    XCTAssertEqual(box.lines.map { CTLineGetStringRange($0).length }, expected.lines.map { CTLineGetStringRange($0).length })
+                }
+            }
+        }
+    }
+
+    private func shapingKeys() -> [TextKey] {
+        let texts = [
+            "", "Short", "  Spaces around  ", "Enough plain words to wrap over several lines of the bubble  ",
+            "A **bold** start, a [link](https://example.com) and words that wrap",
+            "رسالة طويلة 👩🏽‍💻 日本語の文章が折り返される and a tail", "First line\nSecond line that is longer than the first",
+            String(repeating: "Long paragraph with many words. ", count: 40)
+        ]
+        return texts.flatMap { text in
+            [(0, 0), (1, 0), (1, 1), (2, 0)].map { (limit: Int, truncation: UInt8) in
+                TextKey(text: text, font: FontSpec(size: 14), lineLimit: limit, align: .start, strike: false, underline: false, markdown: text.contains("**") ? "rich" : "", truncation: truncation)
+            }
+        }
+    }
+
+    func testNaturalLineFromTypesetterMatchesDirectLine() throws {
+        let system = TextSystem(theme: .light)
+        system.sharedBoxes = nil
+        let font = system.cachedFont(FontSpec(size: 14))
+        for key in shapingKeys() where key.markdown.isEmpty && !key.text.contains("\n") && !key.text.isEmpty {
+            let box = try XCTUnwrap(system.layout(key, width: .greatestFiniteMagnitude, generation: nil))
+            let direct = LoomCoreTextBackend.Label(key.text, font: font).line
+            XCTAssertEqual(box.size.width, ceil(LoomTypesetter.lineWidth(direct)))
+            let runs = CTLineGetGlyphRuns(direct) as! [CTRun]
+            XCTAssertEqual((CTLineGetGlyphRuns(box.lines[0]) as! [CTRun]).map(CTRunGetGlyphCount), runs.map(CTRunGetGlyphCount))
+        }
+    }
+
+    func testPreparedWidthsMatchColdShaping() throws {
+        let widths: [CGFloat] = [180, 70]
+        let system = TextSystem(theme: .light)
+        system.sharedBoxes = nil
+        system.prepare(shapingKeys().map { ($0, widths) })
+        for key in shapingKeys() {
+            for width in widths + [.greatestFiniteMagnitude] {
+                let cold = TextSystem(theme: .light)
+                cold.sharedBoxes = nil
+                let expected = try XCTUnwrap(cold.layout(key, width: width, generation: nil))
+                let box = try XCTUnwrap(system.cachedBox(key, width: width))
+                XCTAssertEqual(box.size, expected.size)
+                XCTAssertEqual(box.origins, expected.origins)
+                XCTAssertEqual(box.truncated, expected.truncated)
+                XCTAssertEqual(box.drawnGlyphs, expected.drawnGlyphs)
+                XCTAssertEqual(box.drawnPositions, expected.drawnPositions)
+            }
+        }
+    }
+
+    func testPrepareSkipsWidthsTheNaturalLineServes() {
+        let system = TextSystem(theme: .light)
+        system.sharedBoxes = nil
+        let key = TextKey(text: "Short", font: FontSpec(size: 14), lineLimit: 0, align: .start, strike: false, underline: false)
+        system.prepare([(key, [180, 70])])
+        XCTAssertEqual(system.layouts, 1)
+    }
+
     func testLiveResizeKeepsBoxesAndStopsWarmStorm() throws {
         let source = """
         state count = 200
@@ -310,6 +394,39 @@ final class LiveResizeTests: XCTestCase {
         view.updateNow()
         XCTAssertEqual(try liveLayers().map(\.version), versions.map { $0 + 1 })
         try assertDrawn(try liveLayers(), "Line")
+    }
+
+    func testSmallLabelsShareACanvasAndMatchAFreshOne() throws {
+        let doc = try LoomCompiler.compile("""
+        VStack(spacing: 4) {
+            for word in ["9", "12:41", "gjpqy", "Wide", "сб"] { Text(word).id(word).font(size: 11).fillWidth() }
+        }.fillWidth()
+        """)
+        let view = LoomView(document: doc, frame: NSRect(x: 0, y: 0, width: 320, height: 160), rendersInitially: false)
+        view.updateNow()
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        for word in ["9", "12:41", "gjpqy", "Wide", "сб"] {
+            let label = try XCTUnwrap(view.element(id: word)?.renderObject as? TextLayer)
+            let live = try XCTUnwrap(label.sublayers?.first { $0 is LiveTextLayer } as? LiveTextLayer)
+            let box = try XCTUnwrap(live.box)
+            for (width, height) in [(41, 28), (64, 32), (47, 30)] {
+                XCTAssertLessThan(LoomBitmap.rowBytes(width) * height, 16 << 10)
+                let raster = LiveTextLayer.Raster(box: box, color: live.color, offset: CGPoint(x: 1, y: 2), scale: 2, width: width, height: height, space: space)
+                let shared = try XCTUnwrap(raster.draw())
+                let fresh = try XCTUnwrap(LoomRasterSpace.context(width: width, height: height, space: space))
+                fresh.translateBy(x: 0, y: CGFloat(height))
+                fresh.scaleBy(x: 2, y: -2)
+                fresh.translateBy(x: 1, y: 2)
+                box.draw(in: fresh, color: live.color, height: box.size.height, backingScale: 2, isolated: true, onEmptyCanvas: true)
+                XCTAssertEqual([shared.width, shared.height], [width, height])
+                XCTAssertEqual(try pixels(shared), try pixels(XCTUnwrap(fresh.makeImage())), word)
+            }
+        }
+    }
+
+    private func pixels(_ image: CGImage) throws -> [UInt8] {
+        let data = try XCTUnwrap(image.dataProvider?.data) as Data
+        return (0..<image.height).flatMap { data[($0 * image.bytesPerRow)..<($0 * image.bytesPerRow + image.width * 4)] }
     }
 
     func testLiveTextLayerDoesNotRedrawWhenOnlyContainerWidthChanges() throws {

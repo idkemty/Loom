@@ -3,6 +3,19 @@ import XCTest
 import LoomGame
 
 final class ValueAndGameValuesTests: XCTestCase {
+    func testWholeDoublesPrintWithoutAFractionUpToTheIntegerRange() {
+        XCTAssertEqual(Value.double(999_999_500_000_000).text, "999999500000000")
+        XCTAssertEqual(Value.double(1_000_000_500_000_000).text, "1000000500000000")
+        XCTAssertEqual(Value.double(-1_500_000_500_000_000).text, "-1500000500000000")
+        XCTAssertEqual(Value.double(12_000_000_500_000_000).text, "12000000500000000")
+        XCTAssertEqual(Value.double(9_007_199_254_740_992).text, "9007199254740992")
+        XCTAssertEqual(Value.double(1e18).text, "1000000000000000000")
+        XCTAssertEqual(Value.double(1e19).text, "1e+19")
+        XCTAssertEqual(Value.double(-1e19).text, "-1e+19")
+        XCTAssertEqual(Value.double(1.5).text, "1.5")
+        XCTAssertEqual(Value.double(40).text, "40")
+    }
+
     func testValueAsDoubleCoversNumericBoolStringAndNonFiniteCases() {
         XCTAssertEqual(Value.int(42).asDouble, 42.0)
         XCTAssertEqual(Value.double(-3.5).asDouble, -3.5)
@@ -59,6 +72,19 @@ final class ValueAndGameValuesTests: XCTestCase {
         XCTAssertEqual(decoded.map.objects.first?.properties["role"], "hero")
     }
 
+    func testCustomCollidersFollowTheTileSizeInsideMapCells() {
+        func polygon(tileWidth: Int, tileHeight: Int, shape: [SIMD2<Float>]) -> [SIMD2<Float>] {
+            let tileset = LoomTileset(image: "tiles.png", tileWidth: tileWidth, tileHeight: tileHeight, columns: 1, tileCount: 1, tiles: [0: LoomTileInfo(collision: .custom, shapes: [LoomTilePolygon(shape)])])
+            let map = LoomTilemap(width: 1, height: 1, tileWidth: 16, tileHeight: 16, tilesets: [tileset], layers: [LoomTileLayer(name: "ground", width: 1, height: 1, gids: [1])])
+            return map.colliders().polygons.first ?? []
+        }
+        let lowerHalf = [SIMD2<Float>(0, 0.5), SIMD2(1, 0.5), SIMD2(1, 1), SIMD2(0, 1)]
+        XCTAssertEqual(polygon(tileWidth: 16, tileHeight: 32, shape: lowerHalf), [SIMD2(0, 0), SIMD2(1, 0), SIMD2(1, 1), SIMD2(0, 1)])
+        let fullTile = [SIMD2<Float>(0, 0), SIMD2(1, 0), SIMD2(1, 1), SIMD2(0, 1)]
+        XCTAssertEqual(polygon(tileWidth: 32, tileHeight: 16, shape: fullTile), [SIMD2(0, 0), SIMD2(2, 0), SIMD2(2, 1), SIMD2(0, 1)])
+        XCTAssertEqual(polygon(tileWidth: 8, tileHeight: 8, shape: fullTile), [SIMD2(0, 0.5), SIMD2(0.5, 0.5), SIMD2(0.5, 1), SIMD2(0, 1)])
+    }
+
     func testGameValuesLayerBitsHandlesNumbersStringsListsAndInvalidInputs() {
         var names = ["player", "enemy"]
         XCTAssertEqual(LoomGameValues.layerBits(.int(5), names: &names, limit: 8), 5)
@@ -95,4 +121,20 @@ final class ValueAndGameValuesTests: XCTestCase {
         XCTAssertNil(args.finiteFloat(at: -1))
         XCTAssertNil(args.finiteFloat(at: args.count))
     }
+
+    func testFiniteFloatRejectsOverflowAfterNarrowing() {
+        let maximum = Double(Float.greatestFiniteMagnitude)
+        let args: [Value] = [.double(maximum), .double(-maximum), .double(1e100), .double(-1e100), .string("1e100"), .string("-1e100")]
+        XCTAssertEqual(args.finiteFloat(at: 0), Float.greatestFiniteMagnitude)
+        XCTAssertEqual(args.finiteFloat(at: 1), -Float.greatestFiniteMagnitude)
+        for value in args.dropFirst(2) {
+            XCTAssertNotNil(value.asFiniteDouble)
+            XCTAssertNil(value.asFiniteFloat)
+        }
+        XCTAssertNil(args.finiteFloat(at: 2))
+        XCTAssertNil(args.finiteFloat(at: 3))
+        XCTAssertEqual(args.clampedFloat(at: 2, limit: 1e6), 1e6)
+        XCTAssertEqual(args.clampedFloat(at: 3, limit: 1e6), -1e6)
+    }
+
 }

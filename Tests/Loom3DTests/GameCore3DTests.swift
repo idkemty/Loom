@@ -209,6 +209,32 @@ final class GameCore3DTests: XCTestCase {
         XCTAssertEqual(pos(p, "hero").z, 2, accuracy: 0.2)
     }
 
+    func testResetStopsANavigationWalk() throws {
+        let (v, p) = try make(GameCore3DTests.level)
+        for _ in 0..<60 { p.tick(1 / 60) }
+        p.perform("g3d.navigate", [.string("hero"), .double(9), .double(0), .double(2), .double(4)])
+        for _ in 0..<30 { p.tick(1 / 60) }
+        XCTAssertGreaterThan(pos(p, "hero").x, -1)
+        p.perform("g3d.reset", [])
+        for _ in 0..<300 { p.tick(1 / 60) }
+        XCTAssertEqual(pos(p, "hero").x, -2, accuracy: 0.05)
+        XCTAssertEqual(pos(p, "hero").z, -2, accuracy: 0.05)
+        XCTAssertEqual(v.runtime.value(of: "arrived"), .string(""))
+    }
+
+    func testNavigateToAnUnreachablePointStopsTheWalk() throws {
+        let (_, p) = try make(GameCore3DTests.level)
+        for _ in 0..<60 { p.tick(1 / 60) }
+        p.perform("g3d.navigate", [.string("hero"), .double(9), .double(0), .double(2), .double(4)])
+        for _ in 0..<30 { p.tick(1 / 60) }
+        p.perform("g3d.navigate", [.string("hero"), .double(0), .double(0), .double(12), .double(4)])
+        for _ in 0..<30 { p.tick(1 / 60) }
+        let stopped = pos(p, "hero")
+        for _ in 0..<60 { p.tick(1 / 60) }
+        XCTAssertEqual(pos(p, "hero").x, stopped.x, accuracy: 0.05)
+        XCTAssertEqual(pos(p, "hero").z, stopped.z, accuracy: 0.05)
+    }
+
     func testCompilerRejectsBad3DGameSyntax() {
         let bad = [
             "import g3d\nScene3D(camera: .follow(\"a\", wobble: 1)) { }",
@@ -216,6 +242,24 @@ final class GameCore3DTests: XCTestCase {
             "import g3d\nScene3D { Mesh(.box).body3d(.dynamic, layers: \"a\") }",
         ]
         for src in bad { XCTAssertThrowsError(try LoomCompiler.compile(src), src) }
+    }
+
+    func testNavmeshFollowsAMeshThatChangesItsShape() throws {
+        let (v, p) = try make("""
+        import g3d
+        state tall = true
+        Scene3D(gravity: [0, -9.81, 0]) {
+            if tall { Mesh(.box).size([6, 2, 6]).navmesh() } else { Mesh(.plane).size([6, 2, 6]).navmesh() }
+        }.frame(height: 300)
+        """)
+        func height() -> Double? {
+            p.query("g3d.navNearest", [.double(0), .double(3), .double(0)]).asList?.compactMap { $0.asDouble }.dropFirst().first
+        }
+        XCTAssertEqual(try XCTUnwrap(height()), 1, accuracy: 0.01)
+        v.runtime.set("tall", .bool(false))
+        v.updateNow()
+        p.scene.update()
+        XCTAssertEqual(try XCTUnwrap(height()), 0, accuracy: 0.01)
     }
 }
 
@@ -251,6 +295,37 @@ final class GameCoreGalleryTests: XCTestCase {
             }
             print("gamecore-gallery \(page.id) worst=\(worst) ms")
         }
+    }
+
+    func testCanyonGlideRestartClearsTheSteering() throws {
+        Loom3D.install()
+        Loom3D.headless = true
+        defer { Loom3D.headless = false }
+        let page = try XCTUnwrap(LoomGallery.page("game-glide"))
+        let v = LoomView(document: try LoomCompiler.compile(page.source), frame: NSRect(x: 0, y: 0, width: 640, height: 500), trust: .app)
+        v.updateNow()
+        v.handle("tap3d", [.string("glider"), .double(3), .double(2), .double(0)])
+        v.handle("key", [.string("up"), .bool(true)])
+        XCTAssertEqual(v.runtime.value(of: "sx"), .int(1))
+        XCTAssertEqual(v.runtime.value(of: "sy"), .int(1))
+        v.handle("key", [.string("r"), .bool(true)])
+        XCTAssertEqual(v.runtime.value(of: "sx"), .int(0))
+        XCTAssertEqual(v.runtime.value(of: "sy"), .int(0))
+    }
+
+    func testJointsDemoResetReturnsTheMotorValues() throws {
+        Loom3D.install()
+        Loom3D.headless = true
+        defer { Loom3D.headless = false }
+        let page = try XCTUnwrap(LoomGallery.page("g3d-joints"))
+        let v = LoomView(document: try LoomCompiler.compile(page.source), frame: NSRect(x: 0, y: 0, width: 640, height: 600), trust: .app)
+        v.updateNow()
+        v.handle("key", [.string("right"), .bool(true)])
+        v.handle("key", [.string("down"), .bool(true)])
+        XCTAssertEqual(v.runtime.value(of: "speed")?.asDouble, 90)
+        v.handle("key", [.string("r"), .bool(true)])
+        XCTAssertEqual(v.runtime.value(of: "speed")?.asDouble, 60)
+        XCTAssertEqual(v.runtime.value(of: "lift")?.asDouble, 0.8)
     }
 
     func testPlatformerPageHeroRunsAndCollectsCoins() throws {

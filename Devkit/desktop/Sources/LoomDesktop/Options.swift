@@ -1,4 +1,5 @@
 import Foundation
+import LoomCore
 
 struct Failure: Error, CustomStringConvertible {
     let description: String
@@ -7,33 +8,42 @@ struct Failure: Error, CustomStringConvertible {
 }
 
 struct Options {
+    struct HelpRequested: Error {}
+
     enum Step {
-        case click(Double, Double), menu(Double, Double), hover(Double, Double), scroll(Double, Double, Double, Double), type(String), key(String), preedit(String, UInt32, UInt32), commit(String), wait(Double)
+        case click(Double, Double), tap(String), select(CGPoint, CGPoint, clicks: UInt32), menu(Double, Double), hover(Double, Double), scroll(Double, Double, Double, Double), swipe(Double, Double, Double), pinch(Double, Double, Double), type(String), key(String), preedit(String, UInt32, UInt32), commit(String), files(Double, Double, [String], released: Bool), mouse(UInt32, Double, Double), wait(Double), handle(String, [Value]), fill(String, String), scrollFirst(Double)
     }
 
     static let usage = """
     usage: LoomDesktop [screen.loom] [--mock file.json] [--prelude prelude.loom] [--scenario name] [--theme file.json[:name]]
-                       [--icons folder] [--strings file.strings] [--media file.json] [--size WxH] [--scale n] [--verbose]
-                       [--shot out.png] [--click x,y] [--menu x,y] [--hover x,y] [--scroll x,y,dx,dy] [--type text] [--key name]
-                       [--preedit text[@start,end]] [--commit text] [--wait seconds]
+                       [--icons folder|set.lvt] [--strings file.strings] [--media file.json] [--size WxH] [--scale n] [--verbose] [--fixture]
+                       [--shot out.png] [--element id] [--tree out.json] [--click x,y] [--tap id] [--menu x,y] [--hover x,y] [--scroll x,y,dx,dy] [--type text] [--key name]
+                       [--preedit text[@start,end]] [--commit text] [--drag x,y,path[,path]] [--drop x,y,path[,path]]
+                       [--select x,y,x,y,clicks] [--swipe x,y,dx] [--pinch x,y,scale] [--wait seconds] [--glass gpui|flat]
+                       [--mouse-down x,y] [--mouse-drag x,y] [--mouse-up x,y]
                        [--bench scenario --json out.json] [--frames 240]
     """
 
-    var screen: URL
+    let screen: URL?
     var mock: URL?
     var prelude: URL?
     var scenario: String?
     var theme: URL?
-    var themeName = "Day"
+    private var screenThemeName: String?
+    private var explicitThemeName: String?
     var icons: URL?
     var strings: URL?
     var media: URL?
     var size: CGSize?
     var scale = 2.0
     var shot: String?
+    var element: String?
+    var tree: URL?
     var steps: [Step] = []
     var verbose = false
+    var isFixture = false
     var bench: String?
+    var glass: GlassBackend?
     var report: URL?
     var frames = 240
     var background: String?
@@ -55,6 +65,12 @@ struct Options {
         return try JSONDecoder().decode([String: Defaults].self, from: Data(contentsOf: file))
     }
 
+    func resolvedTheme(mockTheme: String?, systemIsDark: Bool = false) -> String {
+        explicitThemeName ?? (mockTheme == "dark" ? "Night" : screenThemeName ?? (mockTheme == nil && systemIsDark ? "Night" : "Day"))
+    }
+
+    var followsSystem: Bool { shot == nil && bench == nil }
+
     struct Defaults: Decodable {
         let title: String?
         let mock: String?
@@ -69,9 +85,13 @@ struct Options {
         var screen: String?
         var rest = arguments[...]
         func numbers(_ text: String, _ count: Int, _ name: String) throws -> [Double] {
-            let values = text.split(whereSeparator: { $0 == "," || $0 == "x" }).compactMap { Double($0) }
-            guard values.count == count, values.allSatisfy(\.isFinite) else { throw Failure("\(name) needs \(count) numbers") }
-            return values
+            let parts = text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "," || $0 == "x" })
+            let invalid = Failure("\(name) needs \(count) numbers")
+            guard parts.count == count else { throw invalid }
+            return try parts.map {
+                guard let value = Double($0), value.isFinite else { throw invalid }
+                return value
+            }
         }
         while let argument = rest.popFirst() {
             guard argument.hasPrefix("--") else {
@@ -79,8 +99,13 @@ struct Options {
                 screen = argument
                 continue
             }
+            if argument == "--help" { throw HelpRequested() }
             if argument == "--verbose" {
                 verbose = true
+                continue
+            }
+            if argument == "--fixture" {
+                isFixture = true
                 continue
             }
             guard let value = rest.popFirst() else { throw Failure("\(argument) needs a value\n" + Self.usage) }
@@ -89,13 +114,13 @@ struct Options {
             case "--prelude": prelude = URL(fileURLWithPath: value)
             case "--scenario": scenario = value
             case "--theme":
-                if let mark = value.range(of: ".json:") {
-                    theme = URL(fileURLWithPath: String(value[..<mark.lowerBound]) + ".json")
-                    themeName = String(value[mark.upperBound...])
-                } else if value.hasSuffix(".json") {
+                if let mark = value.range(of: ".json:", options: .caseInsensitive) {
+                    theme = URL(fileURLWithPath: String(value[..<mark.upperBound].dropLast()))
+                    explicitThemeName = String(value[mark.upperBound...])
+                } else if value.lowercased().hasSuffix(".json") {
                     theme = URL(fileURLWithPath: value)
                 } else {
-                    themeName = value
+                    explicitThemeName = value
                 }
             case "--icons": icons = URL(fileURLWithPath: value)
             case "--strings": strings = URL(fileURLWithPath: value)
@@ -105,33 +130,56 @@ struct Options {
                 size = CGSize(width: v[0], height: v[1])
             case "--scale": scale = try numbers(value, 1, argument)[0]
             case "--shot": shot = value
+            case "--element": element = value
+            case "--tree": tree = URL(fileURLWithPath: value)
             case "--click": let v = try numbers(value, 2, argument); steps.append(.click(v[0], v[1]))
+            case "--tap": steps.append(.tap(value))
+            case "--select": let v = try numbers(value, 5, argument); steps.append(.select(CGPoint(x: v[0], y: v[1]), CGPoint(x: v[2], y: v[3]), clicks: UInt32(max(1, min(3, v[4])))))
             case "--menu": let v = try numbers(value, 2, argument); steps.append(.menu(v[0], v[1]))
             case "--hover": let v = try numbers(value, 2, argument); steps.append(.hover(v[0], v[1]))
             case "--scroll": let v = try numbers(value, 4, argument); steps.append(.scroll(v[0], v[1], v[2], v[3]))
+            case "--swipe": let v = try numbers(value, 3, argument); steps.append(.swipe(v[0], v[1], v[2]))
+            case "--pinch": let v = try numbers(value, 3, argument); steps.append(.pinch(v[0], v[1], v[2]))
             case "--type": steps.append(.type(value))
             case "--key": steps.append(.key(value))
             case "--commit": steps.append(.commit(value))
             case "--preedit":
-                guard let mark = value.lastIndex(of: "@") else { steps.append(.preedit(value, .max, .max)); break }
-                let v = try numbers(String(value[value.index(after: mark)...]), 2, argument).map { UInt32(max(0, min(1_048_576, $0))) }
-                steps.append(.preedit(String(value[..<mark]), v[0], v[1]))
+                steps.append(Self.preedit(value))
+            case "--drag", "--drop":
+                let parts = value.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+                let paths = parts.dropFirst(2)
+                guard !paths.isEmpty, !paths.contains("") else { throw Failure("\(argument) needs x,y,path") }
+                guard paths.allSatisfy({ !$0.utf8.contains(10) }) else { throw Failure("\(argument) paths cannot contain newlines") }
+                let v = try numbers(parts[0] + "," + parts[1], 2, argument)
+                steps.append(.files(v[0], v[1], Array(paths), released: argument == "--drop"))
             case "--bench": bench = value
+            case "--glass":
+                guard let chosen = GlassBackend(rawValue: value) else { throw Failure("--glass needs gpui or flat") }
+                glass = chosen
+            case "--mouse-down", "--mouse-drag", "--mouse-up":
+                let v = try numbers(value, 2, argument)
+                steps.append(.mouse(argument == "--mouse-down" ? 1 : argument == "--mouse-drag" ? 3 : 2, v[0], v[1]))
             case "--json": report = URL(fileURLWithPath: value)
-            case "--frames": frames = max(1, Int(value) ?? 240)
+            case "--frames":
+                guard let count = Int(value), count > 0 else { throw Failure("--frames needs a positive integer") }
+                frames = count
             case "--wait": steps.append(.wait(try numbers(value, 1, argument)[0]))
             default: throw Failure("unknown option \(argument)\n" + Self.usage)
             }
         }
-        home = screen == nil
+        if element != nil, shot == nil { throw Failure("--element needs --shot") }
+        if tree != nil, shot == nil { throw Failure("--tree needs --shot") }
+        home = screen == nil && bench == nil
         if let screen {
             self.screen = URL(fileURLWithPath: screen)
-        } else if let page = Self.start() {
-            self.screen = page
+        } else if bench != nil {
+            self.screen = nil
+            return
         } else {
-            throw Failure(Self.usage)
+            self.screen = Self.start()
         }
-        let folder = self.screen.deletingLastPathComponent()
+        guard let file = self.screen else { throw Failure(Self.usage) }
+        let folder = file.deletingLastPathComponent()
         func find(_ name: String) -> URL? {
             var base = folder
             for _ in 0..<4 {
@@ -140,21 +188,33 @@ struct Options {
             }
             return nil
         }
-        let beside = self.screen.deletingPathExtension().appendingPathExtension("mock.json")
+        let beside = file.deletingPathExtension().appendingPathExtension("mock.json")
         let shared = folder.appendingPathComponent("desktop.json")
-        if let own = try Self.defaults(shared)[self.screen.deletingPathExtension().lastPathComponent] {
+        if let own = try Self.defaults(shared)[file.deletingPathExtension().lastPathComponent] {
             title = own.title
-            if mock == nil, let name = own.mock, scenario == nil { mock = folder.appendingPathComponent(name) }
-            scenario = scenario ?? own.scenario
+            if mock == nil {
+                if let name = own.mock, scenario == nil { mock = folder.appendingPathComponent(name) }
+                scenario = scenario ?? own.scenario
+            }
             background = own.background
-            if let theme = own.theme, !arguments.contains("--theme") { themeName = theme }
+            if theme == nil, explicitThemeName == nil, let name = own.theme { screenThemeName = name }
             if size == nil, let width = own.width, let height = own.height { size = CGSize(width: width, height: height) }
         }
-        if mock == nil, FileManager.default.fileExists(atPath: beside.path) { mock = beside }
+        for file in [beside, file.deletingPathExtension().appendingPathExtension("mock.loom")] where mock == nil && FileManager.default.fileExists(atPath: file.path) { mock = file }
         prelude = prelude ?? find("prelude/prelude.loom") ?? find("prelude.loom")
         theme = theme ?? find("theme/themes.json")
-        icons = icons ?? find("icons")
+        icons = icons ?? find("icons") ?? find("icons.lvt")
         strings = strings ?? find("Localizable.strings")
         media = media ?? find("media/media.json")
+    }
+
+    private static func preedit(_ value: String) -> Step {
+        guard let mark = value.lastIndex(of: "@") else { return .preedit(value, .max, .max) }
+        let offsets = value[value.index(after: mark)...].split(separator: ",", omittingEmptySubsequences: false)
+        guard offsets.count == 2, let start = Double(offsets[0]), let end = Double(offsets[1]),
+              start.isFinite, end.isFinite else { return .preedit(value, .max, .max) }
+        let lower = UInt32(max(0, min(1_048_576, start)))
+        let upper = UInt32(max(0, min(1_048_576, end)))
+        return .preedit(String(value[..<mark]), lower, upper)
     }
 }

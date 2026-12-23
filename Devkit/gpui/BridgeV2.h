@@ -4,23 +4,22 @@
 #include <stdbool.h>
 
 #define LOOM_GPUI_V2_MAJOR 2
-#define LOOM_GPUI_V2_MINOR 0
+#define LOOM_GPUI_V2_MINOR 2
 
 typedef uint64_t LoomSurface;
 typedef struct { const uint8_t *data; size_t length; } LoomBytes;
 LoomSurface loom_gpui_v2_create(uintptr_t metalLayer, uint32_t widthPx, uint32_t heightPx, float scale);
 bool loom_gpui_v2_resize(LoomSurface surface, uint32_t widthPx, uint32_t heightPx, float scale);
 void loom_gpui_v2_destroy(LoomSurface surface);
-bool loom_gpui_v2(LoomSurface surface, LoomBytes frame);
-static inline bool loom_gpui_v2_submit(LoomSurface surface, const uint8_t *bytes, size_t length) {
-    return loom_gpui_v2(surface, (LoomBytes){bytes, length});
-}
+typedef struct { const LoomBytes *parts; size_t count; } LoomFrame;
+bool loom_gpui_v2(LoomSurface surface, LoomFrame frame);
+bool loom_gpui_v2_stage(LoomSurface surface, LoomFrame frame);
 
 enum LoomOpcode {
     LoomBegin = 1, LoomEnd = 2, LoomQuad = 3, LoomLinearGradient = 4, LoomImage = 5, LoomPath = 6,
     LoomPushClip = 7, LoomPopClip = 8, LoomPushOpacity = 9, LoomPopOpacity = 10,
     LoomPushTransform = 11, LoomPopTransform = 12, LoomRegisterImage = 13, LoomReleaseImage = 14,
-    LoomRegisterPath = 15, LoomReleasePath = 16
+    LoomRegisterPath = 15, LoomReleasePath = 16, LoomKeep = 32
 };
 
 #pragma pack(push, 1)
@@ -28,6 +27,9 @@ typedef struct { uint32_t opcode, totalBytesIncludingHeader; } LoomRecord;
 typedef struct { uint32_t major, minor; uint64_t sequence; double seconds; } LoomBeginPayload;
 typedef struct { float x, y, width, height; } LoomRect;
 typedef struct { float topLeft, topRight, bottomRight, bottomLeft; } LoomRadii;
+typedef struct { uint64_t sequence; uint32_t first, count; } LoomKeepPayload;
+enum LoomCornerCurve { LoomCircularCorners = 0, LoomContinuousCorners = 1 };
+typedef struct { uint32_t curve; } LoomOptionalTrailingCornerCurve;
 typedef struct { LoomRect rect; LoomRadii radii; } LoomClipPayload;
 typedef struct { float opacity; } LoomOpacityPayload;
 typedef struct { float a, b, c, d, tx, ty; } LoomTransformPayload;
@@ -55,7 +57,7 @@ typedef struct { uint64_t handle, generation; } LoomResource;
 typedef struct {
     LoomResource key;
     uint32_t widthPx, heightPx, bytesPerRow;
-    uint8_t premultipliedRGBA8[];
+    uint8_t premultipliedBGRA8[];
 } LoomRegisterImagePayload;
 typedef struct {
     LoomResource key;
@@ -89,6 +91,22 @@ enum LoomShapesOpcode {
 };
 typedef LoomGradientPayload LoomRadialPayload;
 typedef LoomGradientPayload LoomSweepPayload;
+
+enum LoomEffectsOpcode {
+    LoomBackdrop = 69, LoomBeginShadow = 70, LoomEndShadow = 71,
+    LoomPushBlend = 72, LoomPopBlend = 73, LoomPushLayer = 74, LoomPopLayer = 75
+};
+typedef struct {
+    LoomRect rect;
+    LoomRadii radii;
+    float blur, saturation, level, slope, bend;
+    LoomRRGGBBAA tint, fallback;
+    uint32_t inLinearLight;
+    float rim;
+} LoomBackdropPayload;
+typedef struct { float x, y, blur; LoomRRGGBBAA color; uint32_t hidesContent; } LoomShadowPayload;
+enum LoomBlend { LoomSoftLight = 0, LoomImageSoftLight = 1 };
+typedef struct { uint32_t mode; float opacity; } LoomBlendPayload;
 #pragma pack(pop)
 
 typedef struct { uint8_t *data; size_t length; } LoomOutput;
@@ -96,4 +114,10 @@ bool loom_gpui_v2_render(uint32_t widthPx, uint32_t heightPx, float scale, LoomB
 static inline bool loom_gpui_v2_readback(uint32_t widthPx, uint32_t heightPx, float scale,
                                          const uint8_t *bytes, size_t length, uint8_t *bgra, size_t capacity) {
     return loom_gpui_v2_render(widthPx, heightPx, scale, (LoomBytes){bytes, length}, (LoomOutput){bgra, capacity});
+}
+
+typedef struct { double *data; size_t length; } LoomNumbers;
+bool loom_gpui_v2_statistics(LoomSurface surface, LoomNumbers values);
+static inline bool loom_gpui_v2_statistics_read(LoomSurface surface, double *values, size_t count) {
+    return loom_gpui_v2_statistics(surface, (LoomNumbers){values, count});
 }

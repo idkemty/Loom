@@ -1,108 +1,32 @@
-import AppKit
 import LoomCore
 import LoomCoreAnimation
 import LoomCoreAnimationCA
 
-struct LoomStoryRingModel: Equatable {
-    static let basicColors: [CGColor] = [LoomTheme.rgb(0x34C76F), LoomTheme.rgb(0x3DA1FD)]
-    static let closeColors: [CGColor] = [LoomTheme.rgb(0x7CD636), LoomTheme.rgb(0x26B470)]
-    static let liveColors: [CGColor] = [LoomTheme.rgb(0xFF3777), LoomTheme.rgb(0xFF2D55)]
-    static let seenLight: [CGColor] = [LoomTheme.rgb(0xD8D8E1), LoomTheme.rgb(0xD8D8E1)]
+typealias LoomStoryRingModel = LoomStoryRing<CGColor>
 
-    var count = 0
-    var unseen = 0
-    var active = false
-    var close = false
-    var live = false
-    var rounded = false
-    var colors = LoomStoryRingModel.basicColors
-    var closeColors = LoomStoryRingModel.closeColors
-    var liveColors = LoomStoryRingModel.liveColors
-    var seen = LoomStoryRingModel.seenLight
-    var lineWidth: CGFloat = 2
-    var seenWidth: CGFloat = 1
-    var spacing: CGFloat = 1
-    var loading = false
-    var loadingColors: [CGColor]?
-    var upload: Float?
+private let ringColors = LoomStoryRingColors<CGColor> { LoomTheme.rgb($0) }
 
-    init() {}
+extension LoomStoryRing where Color == CGColor {
+    static var basicColors: [CGColor] { ringColors.basic }
+    static var closeColors: [CGColor] { ringColors.close }
+    static var liveColors: [CGColor] { ringColors.live }
+    static var seenLight: [CGColor] { ringColors.seenLight }
 
-    init(_ v: Value, theme: LoomTheme) {
-        seen = LoomStoryRingModel.defaultSeen(theme)
-        guard case let .record(r) = v else { return }
-        if let x = r["count"]?.asDouble, x.isFinite { count = max(0, Int(x)) }
-        if let x = r["unseen"]?.asDouble, x.isFinite { unseen = max(0, min(count, Int(x))) }
-        active = r["active"].map { $0.isTruthy } ?? (unseen > 0)
-        close = r["close"]?.isTruthy ?? false
-        live = r["live"]?.isTruthy ?? false
-        rounded = r["rounded"]?.isTruthy ?? false
-        if let c = LoomStoryRingModel.colors(r["colors"], theme) { colors = c }
-        if let c = LoomStoryRingModel.colors(r["closeColors"], theme) { closeColors = c }
-        if let c = LoomStoryRingModel.colors(r["liveColors"], theme) { liveColors = c }
-        if let c = LoomStoryRingModel.colors(r["seen"], theme) { seen = c }
-        if let x = r["lineWidth"]?.asDouble, x.isFinite { lineWidth = max(0, CGFloat(x)) }
-        if let x = r["seenWidth"]?.asDouble, x.isFinite { seenWidth = max(0, CGFloat(x)) }
-        if let x = r["spacing"]?.asDouble, x.isFinite { spacing = max(0, min(1, CGFloat(x))) }
-        loading = r["loading"]?.isTruthy ?? false
-        loadingColors = LoomStoryRingModel.colors(r["loadingColors"], theme)
-        if let x = r["upload"]?.asDouble, x.isFinite { upload = Float(x) }
+    init() {
+        self.init(.null, defaults: ringColors, seen: nil) { _ in nil }
     }
+
+    init(_ value: Value, theme: LoomTheme) {
+        self.init(value, defaults: ringColors, seen: Self.defaultSeen(theme)) { theme.colorOrNil($0) }
+    }
+
+    var progressColors: [CGColor] { progressColors(ringColors) }
 
     static func defaultSeen(_ theme: LoomTheme) -> [CGColor] {
         guard theme.isDark else { return seenLight }
         let gray = theme.color(.token("secondary"), default: "secondary")
         let c = gray.copy(alpha: 0.5) ?? gray
         return [c, c]
-    }
-
-    static func colors(_ v: Value?, _ theme: LoomTheme) -> [CGColor]? {
-        guard let v else { return nil }
-        if let list = v.asList {
-            let out = list.compactMap { ColorRef($0).flatMap(theme.colorOrNil) }
-            return out.isEmpty ? nil : out
-        }
-        return ColorRef(v).flatMap(theme.colorOrNil).map { [$0, $0] }
-    }
-
-    var activeColors: [CGColor] {
-        live ? liveColors : close ? closeColors : colors
-    }
-
-    var ringWidth: CGFloat {
-        active ? lineWidth : seenWidth
-    }
-
-    var segmented: Bool {
-        let gap = 3 * spacing
-        return !live && count > 1 && gap >= 2 && count < 50 && !rounded
-    }
-
-    var showsProgress: Bool {
-        loading || upload != nil
-    }
-
-    var progressColors: [CGColor] {
-        if upload != nil { return colors }
-        if let loadingColors { return loadingColors }
-        if active { return close ? LoomStoryRingModel.closeColors : LoomStoryRingModel.basicColors }
-        return seen
-    }
-
-    var progressWidth: CGFloat {
-        upload != nil || active ? lineWidth : seenWidth
-    }
-
-    var progressValue: Float? {
-        upload.map { max(0.028, min(1, $0)) }
-    }
-
-    var drawing: LoomStoryRingModel {
-        var d = self
-        d.loading = false
-        d.loadingColors = nil
-        d.upload = nil
-        return d
     }
 
     static func gradient(_ colors: [CGColor]) -> CGGradient? {
@@ -116,28 +40,19 @@ struct LoomStoryRingModel: Equatable {
     }
 
     func segments(size: CGSize) -> (seen: CGPath, unseen: CGPath)? {
-        guard segmented else { return nil }
-        let lineWidth = ringWidth
-        let gap = 3 * spacing
-        let diameter = size.width
+        guard let layout = self.arcs(diameter: size.width) else { return nil }
         let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-        let radius = (diameter - lineWidth) * 0.5
-        guard radius > 0 else { return nil }
-        let angularSpacing = gap / radius
-        let circleLength = CGFloat.pi * 2 * radius
-        let segmentLength = (circleLength - gap * CGFloat(count)) / CGFloat(count)
-        let segmentAngle = segmentLength / radius
-        guard segmentLength >= 1 else { return nil }
+        let radius = layout.radius
         func arcs(_ range: Range<Int>) -> CGPath {
             let path = CGMutablePath()
             for i in range {
-                let start = CGFloat(i) * (angularSpacing + segmentAngle) - CGFloat.pi * 0.5 + angularSpacing * 0.5
+                let start = layout.start(i)
                 path.move(to: CGPoint(x: center.x + cos(start) * radius, y: center.y + sin(start) * radius))
-                path.addArc(center: center, radius: radius, startAngle: start, endAngle: start + segmentAngle, clockwise: false)
+                path.addArc(center: center, radius: radius, startAngle: start, endAngle: start + layout.angle, clockwise: false)
             }
             return path
         }
-        return (arcs(0 ..< count - unseen), arcs(count - unseen ..< count))
+        return (arcs(layout.seen), arcs(layout.unseen))
     }
 
     func outline(size: CGSize) -> CGPath {
@@ -145,8 +60,8 @@ struct LoomStoryRingModel: Equatable {
         let diameter = size.width
         let rect = CGRect(origin: CGPoint(x: size.width * 0.5 - diameter * 0.5, y: size.height * 0.5 - diameter * 0.5), size: size).insetBy(dx: lineWidth * 0.5, dy: lineWidth * 0.5)
         if rounded {
-            let corner = min(floor(diameter * 0.33), min(rect.width, rect.height) / 2)
-            return CGPath(roundedRect: rect, cornerWidth: max(0, corner), cornerHeight: max(0, corner), transform: nil)
+            let corner = self.corner(width: size.width, height: size.height)
+            return CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil)
         }
         return CGPath(ellipseIn: rect, transform: nil)
     }
@@ -185,73 +100,60 @@ struct LoomStoryRingModel: Equatable {
     }
 }
 
-private final class StoryRingDrawLayer: CALayer {
-    var model = LoomStoryRingModel()
+struct LoomStoryRingImage: Hashable {
+    static let cache = LoomImageCache<LoomStoryRingImage>(byteLimit: 2 << 20, countLimit: 128)
 
-    override init() {
-        super.init()
-        anchorPoint = .zero
-        needsDisplayOnBoundsChange = true
+    let model: LoomStoryRingModel
+    let size: CGSize
+    let scale: CGFloat
+    let space: CGColorSpace
+
+    func image() -> CGImage? {
+        if let hit = Self.cache.get(self) { return hit }
+        let drawn = draw()
+        Self.cache.set(self, drawn)
+        return drawn
     }
 
-    override init(layer: Any) {
-        super.init(layer: layer)
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func action(forKey event: String) -> CAAction? { NSNull() }
-
-    override func draw(in ctx: CGContext) {
-        if !contentsAreFlipped() {
-            ctx.translateBy(x: 0, y: bounds.height)
-            ctx.scaleBy(x: 1, y: -1)
-        }
-        model.draw(in: ctx, size: bounds.size)
+    private func draw() -> CGImage? {
+        guard let (width, height) = LoomRuntimeLimits.bitmap(width: size.width, height: size.height, scale: scale, rounding: .toNearestOrAwayFromZero),
+              let context = LoomRasterSpace.context(width: width, height: height, space: space) else { return nil }
+        context.translateBy(x: 0, y: size.height * scale)
+        context.scaleBy(x: scale, y: -scale)
+        model.draw(in: context, size: size)
+        return context.makeImage()
     }
 }
 
 final class StoryRingLayer: LoomLayer {
     static let fadeKey = "storyRingOpacity"
-    private let ring = StoryRingDrawLayer()
+    let layers = LoomStoryRingLayers()
     #if (DEBUG || LOOM_BENCH) && os(macOS)
     weak var gpuiView: LoomView?
-    private var colorLayer: CALayer?
+    #endif
 
     override var rasterSpace: CGColorSpace {
-        didSet { (colorLayer as? LoomGPUIOverlay)?.rendersInSRGB = rasterSpace === LoomRasterSpace.sRGB }
+        didSet {
+            if rasterSpace !== oldValue, let model { showRing(model.drawing) }
+        }
     }
-    #else
-    private var colorLayer: LoomCAGradient?
-    #endif
-    private static let dashLength = 0.0333
-    private static let copies = LoomReplication(count: 30, rotation: -.pi / 2, step: 2 * .pi * dashLength, delay: 0.025)
-    private static let spin = LoomScalarTrack(.rotation, .tween(0, 2 * .pi), duration: 2, repeats: true)
-    private static let sweep = LoomScalarTrack(.rotation, .tween(-.pi / 2, 1.5 * .pi), duration: 4, repeats: true)
-    private static let trim = LoomScalarTrack(.strokeStart, .keyframes([
-        .init(0, 0), .init(0.45, dashLength), .init(0.55, dashLength), .init(1, 0)
-    ]), duration: 2.5, repeats: true)
+
     private(set) var model: LoomStoryRingModel?
+    private var shown: LoomStoryRingImage?
     private(set) var draws = 0
 
     override func commonInit() {
         super.commonInit()
         masksToBounds = false
-        addSublayer(ring)
+        addSublayer(layers.ring)
     }
 
-    var showsProgress: Bool { colorLayer != nil }
-
-    var ringLayer: CALayer { ring }
+    var showsProgress: Bool { layers.progress != nil }
 
     func reset() {
         model = nil
-        ring.model = LoomStoryRingModel()
-        ring.contents = nil
-        ring.opacity = 1
-        ring.removeAllAnimations()
-        colorLayer?.removeFromSuperlayer()
-        colorLayer = nil
+        shown = nil
+        layers.reset()
     }
 
     override func configure(_ e: Element, theme: LoomTheme) {
@@ -260,7 +162,7 @@ final class StoryRingLayer: LoomLayer {
 
     override func layoutSublayers() {
         super.layoutSublayers()
-        if let model, ring.frame.size != bounds.size {
+        if let model, layers.ring.frame.size != bounds.size {
             layoutRing(model, previous: model, animated: false)
         }
     }
@@ -269,50 +171,33 @@ final class StoryRingLayer: LoomLayer {
         let animated = model != nil
         let previous = model
         model = next
-        if previous?.drawing != next.drawing || ring.frame.size != bounds.size {
-            ring.model = next.drawing
-            if ring.frame != bounds { ring.frame = bounds }
-            ring.contentsScale = contentsScale
-            ring.setNeedsDisplay()
-            ring.displayIfNeeded()
-            draws += 1
-        }
-        layoutRing(next, previous: previous, animated: animated && previous?.upload != nil && next.upload != nil && previous?.upload != next.upload && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        layoutRing(next, previous: previous, animated: next.animatesUpload(from: previous, animated: animated, reduceMotion: LoomMotionPreferences.reduceMotion))
         if previous?.showsProgress != next.showsProgress {
             fade(next.showsProgress, animated: animated)
         }
     }
 
     private func layoutRing(_ m: LoomStoryRingModel, previous: LoomStoryRingModel?, animated: Bool) {
-        if ring.frame != bounds {
-            ring.frame = bounds
-            ring.setNeedsDisplay()
-            ring.displayIfNeeded()
-        }
+        showRing(m.drawing)
         guard m.showsProgress else { return }
-        let frame = CGRect(x: 0, y: 0, width: bounds.width, height: bounds.width)
-        let inset = m.lineWidth * 0.5
-        let stroke = LoomEllipseStroke(rect: frame.insetBy(dx: inset, dy: inset), width: m.progressWidth)
-        let loading = m.upload == nil
-        let mask = LoomStrokeLayer(bounds: frame, stroke: stroke, end: m.progressValue.map(Double.init) ?? Self.dashLength, replicas: loading ? Self.copies : nil)
+        let (mask, rotation, trim) = m.progressMask(diameter: bounds.width)
         #if (DEBUG || LOOM_BENCH) && os(macOS)
         if LoomGPUIOverlay.enabled {
-            let overlay = colorLayer as? LoomGPUIOverlay ?? LoomGPUIOverlay()
-            if colorLayer == nil {
-                overlay.rendersInSRGB = rasterSpace === LoomRasterSpace.sRGB
+            let overlay = layers.progress as? LoomGPUIOverlay ?? LoomGPUIOverlay()
+            if layers.progress == nil {
                 overlay.opacity = 0
-                colorLayer = overlay
+                layers.progress = overlay
                 addSublayer(overlay)
             }
             overlay.apply(mask, paint: .init(start: .zero, end: .init(x: 0, y: 1), colors: m.progressColors),
-                          scale: contentsScale, rotation: loading ? Self.sweep : Self.spin,
-                          trim: loading ? Self.trim : nil, animated: animated, view: gpuiView)
+                          scale: contentsScale, rotation: rotation, trim: trim, animated: animated, view: gpuiView)
             return
         }
-        let current = colorLayer as? LoomCAGradient
-        #else
-        let current = colorLayer
         #endif
+        let current = layers.progress as? LoomCAGradient
+        let replaced = current == nil ? layers.progress : nil
+        defer { replaced?.removeFromSuperlayer() }
+        let opacity = replaced?.opacity ?? 0
         let colorLayer: LoomCAGradient
         if let current {
             colorLayer = current
@@ -322,42 +207,161 @@ final class StoryRingLayer: LoomLayer {
         } else {
             colorLayer = LoomCAGradient()
             colorLayer.anchorPoint = .zero
-            colorLayer.opacity = 0
+            colorLayer.opacity = opacity
             colorLayer.apply(.init(start: .zero, end: .init(x: 0, y: 1), colors: m.progressColors))
-            self.colorLayer = colorLayer
+            layers.progress = colorLayer
             addSublayer(colorLayer)
         }
         let transaction = LoomFrameCommit.transaction
-        colorLayer.apply(mask, in: transaction, transition: animated ? 0.3 : nil)
-        colorLayer.animateMask(loading ? Self.sweep : Self.spin, trim: loading ? Self.trim : nil, in: transaction)
+        colorLayer.apply(mask, in: transaction, transition: animated ? StoryRingOverlay.transition : nil)
+        colorLayer.animateMask(rotation, trim: trim, in: transaction)
+    }
+
+    private func showRing(_ drawing: LoomStoryRingModel) {
+        let ring = layers.ring
+        if ring.frame != bounds { ring.frame = bounds }
+        let next = LoomStoryRingImage(model: drawing, size: bounds.size, scale: contentsScale, space: rasterSpace)
+        guard shown != next else { return }
+        shown = next
+        ring.contentsScale = contentsScale
+        ring.contents = next.image()
+        draws += 1
     }
 
     private func fade(_ shows: Bool, animated: Bool) {
-        let ringTarget: Float = shows ? 0 : 1
-        animateOpacity(ring, to: ringTarget, animated: animated)
-        if shows {
-            if let colorLayer { animateOpacity(colorLayer, to: 1, animated: animated) }
-        } else if let colorLayer {
-            self.colorLayer = nil
-            if animated {
-                animateOpacity(colorLayer, to: 0, animated: true) { [weak colorLayer] in
-                    colorLayer?.removeFromSuperlayer()
-                }
-            } else {
-                colorLayer.removeFromSuperlayer()
-            }
+        let fade = StoryRingFade(shows: shows, animated: animated)
+        animateOpacity(layers.ring, to: fade.ringTarget, fade: fade)
+        guard let colorLayer = layers.progress else { return }
+        switch fade.progress {
+        case .show:
+            animateOpacity(colorLayer, to: 1, fade: fade)
+        case .fadeOut:
+            layers.progress = nil
+            animateOpacity(colorLayer, to: 0, fade: fade, removing: true)
+        case .remove:
+            layers.progress = nil
+            colorLayer.removeFromSuperlayer()
         }
     }
 
-    private func animateOpacity(_ layer: CALayer, to value: Float, animated: Bool, completion: (() -> Void)? = nil) {
+    private func animateOpacity(_ target: any LoomHostLayer, to value: Float, fade: StoryRingFade, removing: Bool = false) {
+        guard let layer = target.appKitLayer else { return }
         let from = layer.presentation()?.opacity ?? layer.opacity
         layer.opacity = value
-        guard animated, from != value else {
-            completion?()
+        guard let track = fade.track(from: from, to: value) else {
+            if removing { layer.removeFromSuperlayer() }
             return
         }
         let transaction = LoomFrameCommit.transaction
-        let track = LoomScalarTrack(.opacity, .tween(Double(from), Double(value)), duration: 0.2, curve: .easeOut)
-        transaction.animate(track, on: layer, key: Self.fadeKey, completion: completion)
+        let remove: () -> Void = { [weak layer] in layer?.removeFromSuperlayer() }
+        guard removing, LoomFrameCommit.defers else {
+            return transaction.animate(track, on: layer, key: Self.fadeKey, completion: removing ? remove : nil)
+        }
+        transaction.animate(track, on: layer, key: Self.fadeKey)
+        if !LoomFrameCommit.afterAnimations(on: layer, keys: [Self.fadeKey], remove) { remove() }
     }
 }
+
+#if (DEBUG || LOOM_BENCH) && os(macOS)
+final class GPUIRingDrawing: GPUIDrawing {
+    let side: CGFloat
+    let ring: GPUIRing
+    private let scale: CGFloat
+    private(set) lazy var picture: CGImage? = draw()
+
+    init(_ ring: GPUIRing, side: CGFloat, scale: CGFloat) {
+        self.ring = ring
+        self.side = side
+        self.scale = scale
+    }
+
+    func natural(contentsScale: CGFloat) -> CGSize { CGSize(width: side, height: side) }
+
+    private func draw() -> CGImage? {
+        let colors = [ring.top, ring.bottom].map(GPUIColor.unpacked) as CFArray
+        guard let gradient = CGGradient(colorsSpace: LoomRasterSpace.sRGB, colors: colors, locations: nil) else { return nil }
+        return LoomRaster.image(in: ring.rect, scale: scale, space: LoomRasterSpace.sRGB) { context in
+            let center = CGPoint(x: ring.rect.midX, y: ring.rect.midY), radius = CGFloat(ring.radius)
+            for arc in ring.arcs where arc.length > 0 {
+                let start = CGFloat(arc.start)
+                context.move(to: CGPoint(x: center.x + radius * cos(start), y: center.y + radius * sin(start)))
+                context.addArc(center: center, radius: radius, startAngle: start, endAngle: start + CGFloat(arc.length), clockwise: false)
+            }
+            guard !context.isPathEmpty else { return }
+            context.setLineWidth(CGFloat(ring.width))
+            context.setLineCap(.round)
+            context.replacePathWithStrokedPath()
+            context.clip()
+            context.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 0, y: side), options: [])
+        }
+    }
+}
+
+final class LoomGPUIOverlay: LoomActionlessLayer {
+    static var enabled = ProcessInfo.processInfo.environment["LOOM_BACKEND"] == "gpui"
+    private(set) var drawing: GPUIRingDrawing? { didSet { GPUIMirrorChanges.shared.touch(self, .contents) } }
+    private var cancel: (() -> Void)?
+    private var overlay = StoryRingOverlay()
+    private var palette: (top: UInt32, bottom: UInt32) = (0, 0)
+    private var rotation: LoomScalarTrack?
+    private var trim: LoomScalarTrack?
+    private var failure: String?
+
+    deinit { cancel?() }
+
+    private func unsupported(_ reason: String) {
+        if failure != reason { NSLog("Loom GPUI unsupported: %@", reason) }
+        failure = reason
+        drawing = nil
+        showUnsupportedBorder()
+        cancel?()
+        cancel = nil
+    }
+
+    func apply(_ next: LoomStrokeLayer, paint: LoomLinearGradient<[CGColor]>, scale: CGFloat,
+               rotation: LoomScalarTrack, trim: LoomScalarTrack?, animated: Bool, view: LoomView?) {
+        frame = next.bounds.cgRect
+        contentsScale = scale
+        if let reason = StoryRingOverlay.unsupported(next, bounds: LoomRect(bounds), scale: scale, paint: paint) {
+            unsupported(reason)
+            return
+        }
+        let now = LoomFrameCommit.transaction.targetTime ?? (view?.frameClock?.manual == true ? view?.frameClock?.frameTarget : nil) ?? LoomHostClock.now
+        overlay.apply(next, at: now, animated: animated, failed: failure != nil)
+        failure = nil
+        borderWidth = 0
+        palette = (GPUIColor.packed(paint.colors[0]), GPUIColor.packed(paint.colors[1]))
+        self.rotation = rotation
+        self.trim = trim
+        if cancel == nil {
+            cancel = view?.loomFrames(maxFps: 0) { [weak self] _ in
+                self?.draw(at: LoomFrameCommit.transaction.targetTime ?? LoomHostClock.now)
+            }
+        }
+        draw(at: now)
+    }
+
+    private func draw(at time: Double) {
+        let elapsed = overlay.elapsed(at: time)
+        guard failure == nil, let model = overlay.model, let angle = rotation?.sample(elapsed: elapsed) else { return }
+        var arcs = [GPUIRing.Arc]()
+        arcs.reserveCapacity(model.replicas?.count ?? 1)
+        LoomStoryRingMotion.arcs(angle: angle, end: overlay.end(at: time, default: model.end), copies: model.replicas,
+                                 trim: trim, elapsed: elapsed) { from, sweep in
+            arcs.append(.init(start: Float(from), length: Float(sweep)))
+        }
+        let ring = GPUIRing(rect: bounds, radius: Float(model.stroke.rect.width / 2), width: Float(model.stroke.width),
+                            top: palette.top, bottom: palette.bottom, arcs: arcs)
+        drawing = GPUIRingDrawing(ring, side: bounds.width, scale: contentsScale)
+    }
+
+    override func render(in context: CGContext) {
+        guard let picture = drawing?.picture else { return super.render(in: context) }
+        LoomLayerTransaction.still {
+            self.contents = picture
+            super.render(in: context)
+            self.contents = nil
+        }
+    }
+}
+#endif

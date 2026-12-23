@@ -1,5 +1,34 @@
 import LoomCore
 
+extension ExprAST {
+    var containsAwait: Bool {
+        switch self {
+        case .awaitCall:
+            return true
+        case .literal, .ident, .binding, .enumCase:
+            return false
+        case let .interpolation(parts), let .list(parts):
+            return parts.contains(where: \.containsAwait)
+        case let .record(fields):
+            return fields.contains { $0.1.containsAwait }
+        case let .unary(_, x):
+            return x.containsAwait
+        case let .binary(_, a, b):
+            return a.containsAwait || b.containsAwait
+        case let .ternary(c, a, b):
+            return c.containsAwait || a.containsAwait || b.containsAwait
+        case let .field(b, _, _):
+            return b.containsAwait
+        case let .index(b, i):
+            return b.containsAwait || i.containsAwait
+        case let .call(_, args, _):
+            return args.contains(where: \.containsAwait)
+        case let .lambda(_, b, _):
+            return b.containsAwait
+        }
+    }
+}
+
 extension Codegen {
     struct CPSContext {
         var nextAction: Int32 = -1
@@ -9,6 +38,7 @@ extension Codegen {
         var returnTarget: Int32 = -1
         var returnLocal: Int32 = -1
         var helperDepth = 0
+        var inTimer = false
         var mutationChecked = false
     }
 
@@ -25,8 +55,10 @@ extension Codegen {
             return true
         case let .local(_, e, _, _, _), let .assign(_, e, _), let .compound(_, _, e, _), let .append(_, e, _), let .remove(_, e, _):
             return containsAwait(e)
-        case let .setIndex(_, i, e, _), let .setField(_, i, _, e, _):
+        case let .setIndex(_, i, e, _):
             return containsAwait(i) || containsAwait(e)
+        case let .setField(_, i, _, e, _):
+            return i.map(containsAwait) == true || containsAwait(e)
         case let .emit(_, args), let .host(_, args, _):
             return args.contains(where: containsAwait)
         case let .animate(_, inner):
@@ -40,32 +72,7 @@ extension Codegen {
         }
     }
 
-    func containsAwait(_ e: ExprAST) -> Bool {
-        switch e {
-        case .awaitCall:
-            return true
-        case .literal, .ident, .binding, .enumCase:
-            return false
-        case let .interpolation(parts), let .list(parts):
-            return parts.contains(where: containsAwait)
-        case let .record(fields):
-            return fields.contains { containsAwait($0.1) }
-        case let .unary(_, x):
-            return containsAwait(x)
-        case let .binary(_, a, b):
-            return containsAwait(a) || containsAwait(b)
-        case let .ternary(c, a, b):
-            return containsAwait(c) || containsAwait(a) || containsAwait(b)
-        case let .field(b, _, _):
-            return containsAwait(b)
-        case let .index(b, i):
-            return containsAwait(b) || containsAwait(i)
-        case let .call(_, args, _):
-            return args.contains(where: containsAwait)
-        case let .lambda(_, b, _):
-            return containsAwait(b)
-        }
-    }
+    func containsAwait(_ e: ExprAST) -> Bool { e.containsAwait }
 
     mutating func nextTemp(_ prefix: String) -> String {
         let n = asyncTempCounter
@@ -89,6 +96,7 @@ extension Codegen {
                 default:
                     let loc = Location(line: 0, column: 0)
                     let temporary = nextTemp("operand")
+                    loweredExpressions[temporary] = operand
                     steps.append(.local(temporary, value, mutable: false, loc))
                     values.append(.ident(temporary, loc))
                 }
@@ -121,6 +129,7 @@ extension Codegen {
             let (preA, aPure) = try lowerExpr(a)
             let loc = Location(line: 0, column: 0)
             let tmp = nextTemp("sc")
+            loweredExpressions[tmp] = e
             var pre = preA
             pre.append(.local(tmp, aPure, mutable: true, loc))
             let cond: ExprAST
@@ -270,7 +279,7 @@ extension Codegen {
     mutating func compileLoweredLocal(_ name: String, _ mutable: Bool, _ declaredType: LoomType?, _ steps: [StmtAST], _ value: ExprAST, _ scope: Scope, _ tail: ArraySlice<StmtAST>, _ ctx: CPSContext, _ loc: Location) throws -> [ActionOp] {
         guard scope.localCount < Self.maxLocals else { throw error("more than \(Self.maxLocals) locals in scope", loc) }
         let after = Scope(parent: scope)
-        after.bindLocal(name, mutable: mutable)
+        after.bindLocal(name, mutable: mutable, isLet: !mutable)
         if let declaredType { after.localTypes[name] = declaredType }
         var inner = ctx
         inner.nextAction = try compileTail(tail, after, ctx)
@@ -288,6 +297,8 @@ extension Codegen {
             if !ctx.mutationChecked { try checkStateMutation(s, scope: scope) }
             switch s {
             case let .local(name, .awaitCall(fnName, args, timeout, callLoc), mutable, loc, declaredType):
+                guard !ctx.inTimer else { throw error("await is not allowed in a timer", callLoc) }
+                let declaredType = linkedType(declaredType, scope)
                 if let declaredType { try validateType(declaredType, loc) }
                 if args.contains(where: containsAwait) || timeout.map(containsAwait) == true {
                     let (pre, loweredArgs, loweredTimeout) = try lowerAwaitArguments(args, timeout)
@@ -298,7 +309,7 @@ extension Codegen {
                 guard scope.localCount < Self.maxLocals else { throw error("more than \(Self.maxLocals) locals in scope", loc) }
                 let inner = Scope(parent: scope)
                 let resSlot = inner.localCount
-                inner.bindLocal(name, mutable: mutable)
+                inner.bindLocal(name, mutable: mutable, isLet: !mutable)
                 if let declaredType { inner.localTypes[name] = declaredType }
                 if isAwaitGroup(fnName) {
                     let resume = try compileTail(tail, inner, ctx)
@@ -306,7 +317,7 @@ extension Codegen {
                     return ops
                 }
                 if fnName.contains(".") {
-                    let fnIdx = try hostFunction(fnName, args.count, kind: .async, callLoc)
+                    let fnIdx = try hostFunction(fnName, args.count, kind: .async, callLoc, module: scope.module)
                     let argRefs = try args.map { try exprRef($0, scope) }
                     let timeoutRef = try timeout.map { try exprRef($0, scope) } ?? -1
                     let resumeIdx = try compileTail(tail, inner, ctx)
@@ -318,6 +329,7 @@ extension Codegen {
                 return ops
 
             case let .awaitStmt(fnName, args, timeout, loc):
+                guard !ctx.inTimer else { throw error("await is not allowed in a timer", loc) }
                 if args.contains(where: containsAwait) || timeout.map(containsAwait) == true {
                     let (pre, loweredArgs, loweredTimeout) = try lowerAwaitArguments(args, timeout)
                     let call = StmtAST.awaitStmt(name: fnName, args: loweredArgs, timeout: loweredTimeout, loc: loc)
@@ -330,7 +342,7 @@ extension Codegen {
                     return ops
                 }
                 if fnName.contains(".") {
-                    let fnIdx = try hostFunction(fnName, args.count, kind: .async, loc)
+                    let fnIdx = try hostFunction(fnName, args.count, kind: .async, loc, module: scope.module)
                     let argRefs = try args.map { try exprRef($0, scope) }
                     let timeoutRef = try timeout.map { try exprRef($0, scope) } ?? -1
                     let resumeIdx = try compileTail(tail, scope, ctx)
@@ -368,6 +380,7 @@ extension Codegen {
                 return ops
 
             case let .local(name, e, mutable, loc, declaredType):
+                let declaredType = linkedType(declaredType, scope)
                 if let declaredType {
                     try validateType(declaredType, loc)
                     if !containsAwait(e) { try requireType(e, declaredType, scope: scope, loc: loc) }
@@ -376,6 +389,7 @@ extension Codegen {
                     guard !mutable else { throw error("a closure needs an immutable let binding", loc) }
                     let inner = Scope(parent: scope)
                     inner.params[name] = (target.expression, target.scope)
+                    inner.lets.insert(name)
                     scope = inner
                     continue
                 }
@@ -388,24 +402,20 @@ extension Codegen {
                 let slotIdx = scope.localCount
                 ops.append(.setLocal(index: slotIdx, expr: try exprRef(e, scope)))
                 let inner = Scope(parent: scope)
-                inner.bindLocal(name, mutable: mutable)
+                inner.bindLocal(name, mutable: mutable, isLet: !mutable && loc.line > 0)
                 if let declaredType { inner.localTypes[name] = declaredType }
-                else if checksTypes { inner.localTypes[name] = typeOf(e, scope) }
+                else if checksTypes { inner.localTypes[name] = inferredLocalType(loweredExpressions[name] ?? e, mutable: mutable, scope) }
                 scope = inner
 
             case let .timer(kind, key, delay, binding, body, loc):
-                guard !containsAwait(delay), key.map(containsAwait) != true, !needsCPS(body) else { throw error("await is not allowed in a timer", loc) }
-                if case let .local(name, mutable) = binding {
-                    guard scope.localCount < Self.maxLocals else { throw error("more than \(Self.maxLocals) locals in scope", loc) }
-                    let slotIdx = scope.localCount
+                guard !containsAwait(delay), key.map(containsAwait) != true else { throw error("await is not allowed in a timer", loc) }
+                let slotIdx = scope.localCount
+                let timer = try timerOperation(kind, key: key, delay: delay, binding: binding, body: body, scope: &scope, context: ctx, loc: loc)
+                if case let .timer(timerKind, keyRef, delayRef, .bind, inner) = timer {
                     ops.append(.setLocal(index: slotIdx, expr: try exprRef(.literal(.null), scope)))
-                    let inner = Scope(parent: scope)
-                    inner.bindLocal(name, mutable: mutable)
-                    scope = inner
-                    guard case let .timer(timerKind, keyRef, delayRef, _, inner) = try timerOperation(kind, key: key, delay: delay, binding: .discard, body: body, scope: &scope, loc: loc) else { continue }
                     ops.append(.timer(kind: timerKind, key: keyRef, delay: delayRef, target: .local(slotIdx), ops: inner))
                 } else {
-                    ops.append(try timerOperation(kind, key: key, delay: delay, binding: binding, body: body, scope: &scope, loc: loc))
+                    ops.append(timer)
                 }
 
             case let .cancelTimer(name, loc):
@@ -427,8 +437,8 @@ extension Codegen {
 
             case let .compound(name, op, e, loc):
                 if containsAwait(e) {
-                    let (pre, pe) = try lowerExpr(.binary(op, .ident(name, loc), e))
-                    ops += try compileLowered(pre + [.assign(name, pe, loc)], scope, tail, ctx, mutationChecked: true)
+                    let (pre, pe) = try lowerExpr(e)
+                    ops += try compileLowered(pre + [.compound(name, op, pe, loc)], scope, tail, ctx, mutationChecked: true)
                     return ops
                 }
                 if let local = scope.lookupMutable(name) {
@@ -440,7 +450,7 @@ extension Codegen {
                 }
 
             case let .toggle(name, loc):
-                ops.append(.toggle(slot: try slot(name, loc, scope: scope)))
+                ops.append(.toggle(slot: try changedSlot(name, loc, scope: scope)))
 
             case let .append(name, e, loc):
                 if containsAwait(e) {
@@ -448,7 +458,7 @@ extension Codegen {
                     ops += try compileLowered(pre + [.append(name, pe, loc)], scope, tail, ctx, mutationChecked: true)
                     return ops
                 }
-                ops.append(.append(slot: try slot(name, loc, scope: scope), expr: try exprRef(e, scope)))
+                ops.append(.append(slot: try changedSlot(name, loc, scope: scope), expr: try exprRef(e, scope)))
 
             case let .remove(name, e, loc):
                 if containsAwait(e) {
@@ -456,7 +466,7 @@ extension Codegen {
                     ops += try compileLowered(pre + [.remove(name, pe, loc)], scope, tail, ctx)
                     return ops
                 }
-                ops.append(.remove(slot: try slot(name, loc, scope: scope), index: try exprRef(e, scope)))
+                ops.append(.remove(slot: try changedSlot(name, loc, scope: scope), index: try exprRef(e, scope)))
 
             case let .setIndex(name, i, e, loc):
                 if containsAwait(i) || containsAwait(e) {
@@ -464,15 +474,17 @@ extension Codegen {
                     ops += try compileLowered(pre + [.setIndex(name, values[0], values[1], loc)], scope, tail, ctx, mutationChecked: true)
                     return ops
                 }
-                ops.append(.setIndex(slot: try slot(name, loc, scope: scope), index: try exprRef(i, scope), expr: try exprRef(e, scope)))
+                ops.append(.setIndex(slot: try changedSlot(name, loc, scope: scope), index: try exprRef(i, scope), expr: try exprRef(e, scope)))
 
             case let .setField(name, i, f, e, loc):
-                if containsAwait(i) || containsAwait(e) {
-                    let (pre, values) = try lowerOperands([i, e])
-                    ops += try compileLowered(pre + [.setField(name, values[0], f, values[1], loc)], scope, tail, ctx, mutationChecked: true)
+                if i.map(containsAwait) == true || containsAwait(e) {
+                    let (pre, values) = try lowerOperands(i.map { [$0, e] } ?? [e])
+                    let loweredIndex = i.map { _ in values[0] }
+                    let loweredValue = values[values.count - 1]
+                    ops += try compileLowered(pre + [.setField(name, loweredIndex, f, loweredValue, loc)], scope, tail, ctx, mutationChecked: true)
                     return ops
                 }
-                ops.append(.setField(slot: try slot(name, loc, scope: scope), index: try exprRef(i, scope), field: f, expr: try exprRef(e, scope)))
+                ops.append(.setField(slot: try changedSlot(name, loc, scope: scope), index: try fieldIndexRef(i, scope), field: f, expr: try exprRef(e, scope)))
 
             case let .emit(name, args):
                 if args.contains(where: containsAwait) {
@@ -488,7 +500,7 @@ extension Codegen {
                     ops += try compileLowered(pre + [.host(name, out, loc)], scope, tail, ctx)
                     return ops
                 }
-                let index = try hostFunction(name, args.count, kind: .action, loc)
+                let index = try hostFunction(name, args.count, kind: .action, loc, module: scope.module)
                 ops.append(.host(function: index, args: try args.map { try exprRef($0, scope) }))
 
             case let .ifElse(cond, thenStmts, elseStmts):
@@ -497,7 +509,13 @@ extension Codegen {
                     ops += try compileLowered(pre + [.ifElse(pc, thenStmts, elseStmts)], scope, tail, ctx)
                     return ops
                 }
-                if !needsCPS(thenStmts) && !needsCPS(elseStmts) {
+                if let folded = try foldedBranch(cond, thenStmts, elseStmts, scope) {
+                    var branchCtx = ctx
+                    let leaves = needsCPS(folded)
+                    branchCtx.nextAction = leaves ? try compileTail(tail, scope, ctx) : -1
+                    ops += try compileCPSRaw(folded[...], Scope(parent: scope), branchCtx)
+                    if leaves { return ops }
+                } else if !needsCPS(thenStmts) && !needsCPS(elseStmts) {
                     var inlineCtx = ctx
                     inlineCtx.nextAction = -1
                     let tOps = try compileCPSRaw(thenStmts[...], Scope(parent: scope), inlineCtx)
@@ -530,11 +548,11 @@ extension Codegen {
                 let idxSlot = loopScope.localCount
                 loopScope.bindLocal(idxName, mutable: true)
                 let itemSlot = loopScope.localCount
-                loopScope.bindLocal(item, mutable: false)
+                loopScope.bindLocal(item, mutable: false, isLet: true)
                 var idxVarSlot: Int32 = -1
                 if let indexName = indexName {
                     idxVarSlot = loopScope.localCount
-                    loopScope.bindLocal(indexName, mutable: false)
+                    loopScope.bindLocal(indexName, mutable: false, isLet: true)
                 }
                 let headerIdx = try reserveAction()
                 let incExpr = try exprRef(.binary(.add, .ident(idxName, loc), .literal(.int(1))), loopScope)
@@ -552,7 +570,7 @@ extension Codegen {
                 enterOps += bodyOps
                 let exitOps: [ActionOp] = afterIdx >= 0 ? [.jump(action: afterIdx)] : []
                 actions[Int(headerIdx)] = makeAction([.ifElse(cond: condExpr, then: enterOps, otherwise: exitOps)], animDuration: ctx.animDuration)
-                ops.append(.setLocal(index: listSlot, expr: try exprRef(itemsExpr, scope)))
+                ops.append(.setLocal(index: listSlot, expr: try exprRef(.call("$entries", [itemsExpr], loc), scope)))
                 ops.append(.setLocal(index: idxSlot, expr: try exprRef(.literal(.int(0)), scope)))
                 ops.append(.jump(action: headerIdx))
                 return ops
@@ -564,7 +582,7 @@ extension Codegen {
                 if let errName = errName {
                     guard catchScope.localCount < Self.maxLocals else { throw error("more than \(Self.maxLocals) locals in scope", loc) }
                     catchLocal = catchScope.localCount
-                    catchScope.bindLocal(errName, mutable: false)
+                    catchScope.bindLocal(errName, mutable: false, isLet: true)
                 }
                 var catchCtx = ctx
                 catchCtx.nextAction = afterIdx
@@ -622,10 +640,13 @@ extension Codegen {
             ops.append(.setLocal(index: resultSlot, expr: try exprRef(.literal(.null), callerScope)))
         }
         guard calleeScope.localCount + Int32(af.params.count) <= Self.maxLocals else { throw error("more than \(Self.maxLocals) locals in scope", loc) }
+        let types = file.functionTypes[name]?.parameters ?? [:]
+        calleeScope.localTypes = types
         for (param, arg) in zip(af.params, args) {
+            if let type = types[param] { try requireType(arg, type, scope: callerScope, loc: loc) }
             let pSlot = calleeScope.localCount
             ops.append(.setLocal(index: pSlot, expr: try exprRef(arg, callerScope)))
-            calleeScope.bindLocal(param, mutable: false)
+            calleeScope.bindLocal(param, mutable: false, isLet: true)
         }
         var calleeCtx = ctx
         calleeCtx.mutationChecked = false

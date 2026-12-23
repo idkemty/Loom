@@ -10,6 +10,7 @@ public struct ScrollTarget: Equatable, Sendable {
     public let axis: ScrollAxis
     public var offset: Double
     public let maxOffset: Double
+    var mapsVerticalWheel = false
 
     public init(id: String, axis: ScrollAxis, offset: Double, maxOffset: Double) {
         self.id = id
@@ -50,6 +51,7 @@ public struct ScrollRouter: Equatable, Sendable {
     public var ownerID: String?
     public var lastEventTime: Double?
     public let gestureTimeout: Double
+    private var claimed = false
 
     public init(gestureTimeout: Double = 0.25) {
         self.gestureTimeout = (gestureTimeout.isFinite && gestureTimeout > 0) ? gestureTimeout : 0.25
@@ -59,6 +61,25 @@ public struct ScrollRouter: Equatable, Sendable {
         lockedAxis = nil
         ownerID = nil
         lastEventTime = nil
+        claimed = false
+    }
+
+    private func continues(at time: Double) -> Bool {
+        guard time.isFinite, let last = lastEventTime else { return false }
+        return time >= last && time - last <= gestureTimeout
+    }
+
+    public func isLocked(at time: Double) -> Bool { lockedAxis != nil && continues(at: time) }
+
+    public func isClaimed(at time: Double) -> Bool { claimed && continues(at: time) }
+
+    public func isOwned(by id: String, at time: Double) -> Bool { ownerID == id && continues(at: time) }
+
+    public mutating func claim(at time: Double) {
+        lockedAxis = .horizontal
+        ownerID = nil
+        lastEventTime = time
+        claimed = true
     }
 
     public mutating func route(
@@ -70,34 +91,32 @@ public struct ScrollRouter: Equatable, Sendable {
     ) -> ScrollRouteResult {
         let safeDX = dx.isFinite ? dx : 0
         let safeDY = dy.isFinite ? dy : 0
-        let dominant: ScrollAxis = abs(safeDX) > abs(safeDY) ? .horizontal : .vertical
 
-        let withinGesture: Bool
-        if precise, time.isFinite, let prev = lastEventTime, time >= prev, (time - prev) <= gestureTimeout {
-            withinGesture = true
+        let withinGesture = precise && continues(at: time)
+        claimed = false
+
+        let captured = withinGesture ? ownerID : nil
+        let strip: ScrollTarget?
+        if let captured, let owner = chain.first(where: { $0.id == captured }) {
+            strip = owner.axis == .horizontal && owner.maxOffset > 0 ? owner : nil
         } else {
-            withinGesture = false
+            strip = chain.first { $0.axis == .horizontal && $0.maxOffset > 0 }
         }
-
+        let redirect = strip?.mapsVerticalWheel == true && !(withinGesture && lockedAxis == .vertical)
         let axis: ScrollAxis
         if withinGesture, let locked = lockedAxis {
             axis = locked
         } else {
-            axis = dominant
-            if precise {
-                lockedAxis = axis
-                ownerID = nil
-            } else {
-                lockedAxis = nil
-                ownerID = nil
-            }
+            axis = redirect || abs(safeDX) > abs(safeDY) ? .horizontal : .vertical
+            lockedAxis = precise && chain.contains(where: { $0.axis == axis && $0.maxOffset > 0 }) ? axis : nil
+            ownerID = nil
         }
 
         if time.isFinite {
             lastEventTime = time
         }
 
-        let matchingIndices = chain.indices.filter { chain[$0].axis == axis }
+        let matchingIndices = chain.indices.filter { redirect ? chain[$0].id == strip?.id : chain[$0].axis == axis }
         guard !matchingIndices.isEmpty else {
             if let currentOwner = ownerID, !chain.contains(where: { $0.id == currentOwner }) {
                 ownerID = nil
@@ -118,7 +137,8 @@ public struct ScrollRouter: Equatable, Sendable {
         }
 
         let candidateIndices = matchingIndices.filter { $0 >= startIdx }
-        var remaining = axis == .horizontal ? -safeDX : -safeDY
+        let horizontalDelta = redirect && safeDY != 0 ? safeDY : safeDX
+        var remaining = axis == .horizontal ? -horizontalDelta : -safeDY
         var steps: [ScrollStep] = []
 
         if abs(remaining) <= 1e-6 {
@@ -144,21 +164,6 @@ public struct ScrollRouter: Equatable, Sendable {
         }
 
         return ScrollRouteResult(lockedAxis: axis, steps: steps, unconsumed: remaining)
-    }
-
-    public static func loadMoreNeeded(
-        offset: Double,
-        maxOffset: Double,
-        threshold: Double = 400,
-        alreadyRequested: Bool,
-        loading: Bool
-    ) -> Bool {
-        guard !alreadyRequested, !loading,
-              offset.isFinite, maxOffset.isFinite, threshold.isFinite,
-              maxOffset > 0 else {
-            return false
-        }
-        return (maxOffset - max(0, offset)) < max(0, threshold)
     }
 
     public static func pageOffset(

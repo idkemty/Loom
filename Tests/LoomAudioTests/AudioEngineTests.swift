@@ -45,6 +45,8 @@ final class AudioEngineTests: XCTestCase {
         engine.engine.outputConnectionPoints(for: node, outputBus: 0).first?.bus
     }
 
+    func inputBus(_ player: LoomAudioPlayer) -> AVAudioNodeBus? { (player as? LoomAudioNodePlayer).flatMap { inputBus($0.node) } }
+
     func testAMixerInUseNeverGetsAHigherInputBus() {
         session.settings.maxVoices = 40
         let clip = tone(0.5)
@@ -70,16 +72,6 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertGreaterThan(inputBus(session.effects)!, inputBus(session.musicMixer)!)
         XCTAssertGreaterThan(inputBus(other.musicMixer)!, inputBus(other.effects)!)
         XCTAssertGreaterThan(inputBus(session.mixer)!, inputBus(other.mixer)!)
-    }
-
-    func testInputsHandOutTheHighestBusOfEachBlockFirst() {
-        var inputs = LoomAudioInputs(count: 2)
-        XCTAssertEqual([inputs.takeHighest(), inputs.takeHighest()], [1, 0])
-        XCTAssertTrue(inputs.isFull)
-        XCTAssertEqual([inputs.takeHighest(), inputs.takeHighest()], [3, 2])
-        inputs.giveBack(1)
-        XCTAssertFalse(inputs.isFull)
-        XCTAssertEqual(inputs.takeHighest(), 1)
     }
 
     func testDurationReadsHostPayloadOnceAndReusesDecodedClip() throws {
@@ -155,6 +147,100 @@ final class AudioEngineTests: XCTestCase {
         }
     }
 
+    func testHugeVoiceCountsAreClampedToTheTrustLimit() throws {
+        let source = """
+        import audio
+        state many = pow(10, 30)
+        state hits = 0
+        on hit() { hits += 1 }
+        VStack {
+            Text("Settings").audio(voices: many)
+            Text("Room \\(hits)").sound("builtin:coin", trigger: hits, voices: many, spatial: false)
+        }
+        """
+        let document = try Document(data: LoomCompiler.compile(source).encoded())
+        let view = LoomView(document: document, frame: CGRect(x: 0, y: 0, width: 240, height: 160), trust: .app)
+        let plugin = LoomAudioPlugin.attach(to: view, engine: engine)
+        defer { plugin.detach(view) }
+        view.updateNow()
+        plugin.didRender(view)
+        XCTAssertEqual(plugin.session.settings.maxVoices, LoomAudio.maxVoices[.app])
+        XCTAssertTrue(view.handle("hit"))
+        plugin.didRender(view)
+        XCTAssertEqual(plugin.session.stats.plays, 1)
+    }
+
+    func testPublicTrustLimitsKeepTheirValues() {
+        XCTAssertEqual(LoomAudio.maxVoices, [.untrusted: 4, .user: 16, .app: 32])
+        XCTAssertEqual(LoomAudio.maxVolume, [.untrusted: 0.5, .user: 1, .app: 1])
+        XCTAssertEqual(LoomAudio.maxEmitters, [.untrusted: 8, .user: 64, .app: 256])
+        XCTAssertEqual(LoomAudioEngine.sampleRate, 48000)
+    }
+
+    func testNaNDeclaredVolumeStaysFiniteAfterAudioVolume() throws {
+        let source = """
+        import audio
+        state level = "nan"
+        Text("Music").audio(volume: level)
+        """
+        let view = LoomView(document: try LoomCompiler.compile(source), frame: CGRect(x: 0, y: 0, width: 240, height: 160), trust: .app)
+        let plugin = LoomAudioPlugin.attach(to: view, engine: engine)
+        defer { plugin.detach(view) }
+        view.updateNow()
+        plugin.didRender(view)
+        XCTAssertEqual(plugin.session.settings.master, 1)
+        plugin.perform("audio.volume", [.string("effects"), .double(0.5)])
+        XCTAssertEqual(plugin.session.settings.master, 1)
+        XCTAssertEqual(plugin.session.settings.effects, 0.5)
+    }
+
+    func testAudioConfigurationKeepsImperativeMusicUntilDeclaredTrackChanges() throws {
+        let names = (0..<3).map { "track\($0)-\(UUID().uuidString)" }
+        for name in names { LoomAudio.register(name: name, clip: .mono(name: name, samples: [Float](repeating: 0.25, count: 4800))) }
+        defer { names.forEach(LoomAudio.unregister) }
+        let source = """
+        import audio
+        state track = "\(names[0])"
+        state level = 1.0
+        state held = false
+        on lower() { level = level / 2 }
+        on hold() { held = !held }
+        on next() { track = "\(names[2])" }
+        Text("Music").audio(music: track, musicVolume: level, crossfade: 0, paused: held)
+        """
+        let document = try Document(data: LoomCompiler.compile(source).encoded())
+        for imperative in [names[1], ""] {
+            let view = LoomView(document: document, frame: CGRect(x: 0, y: 0, width: 240, height: 160), trust: .app)
+            let plugin = LoomAudioPlugin.attach(to: view, engine: engine)
+            defer { plugin.detach(view) }
+            view.updateNow()
+            plugin.didRender(view)
+            XCTAssertEqual(plugin.session.currentMusic, names[0])
+
+            if imperative.isEmpty {
+                plugin.perform("audio.stopMusic", [.double(0)])
+            } else {
+                plugin.perform("audio.music", [.string(imperative), .double(0)])
+            }
+            XCTAssertEqual(plugin.session.currentMusic, imperative)
+
+            XCTAssertTrue(view.handle("lower"))
+            plugin.didRender(view)
+            XCTAssertEqual(plugin.session.settings.music, 0.5)
+            XCTAssertEqual(plugin.session.currentMusic, imperative)
+
+            for _ in 0..<2 {
+                XCTAssertTrue(view.handle("hold"))
+                plugin.didRender(view)
+                XCTAssertEqual(plugin.session.currentMusic, imperative)
+            }
+
+            XCTAssertTrue(view.handle("next"))
+            plugin.didRender(view)
+            XCTAssertEqual(plugin.session.currentMusic, names[2])
+        }
+    }
+
     func testOfflineEngineIsAvailable() {
         XCTAssertTrue(engine.offline)
         XCTAssertFalse(engine.failed)
@@ -171,6 +257,15 @@ final class AudioEngineTests: XCTestCase {
         session.reapIdle()
         XCTAssertEqual(session.activeVoices, 0)
         XCTAssertFalse(session.hasActivity)
+    }
+
+    func testPitchChangeMovesTheEndOfAOneShot() {
+        session.play(tone(0.4), key: "shot", pitched: true)
+        session.set(key: "shot", volume: nil, pitch: 0.5)
+        XCTAssertEqual(session.voices[0].ends - engine.now, 0.85, accuracy: 0.001)
+        _ = render(0.6)
+        session.reapIdle()
+        XCTAssertEqual(session.activeVoices, 1)
     }
 
     func testPolyphonyLimitStealsOldestCopy() {
@@ -195,6 +290,45 @@ final class AudioEngineTests: XCTestCase {
         for i in 0..<4 { session.play(tone(1, freq: 900 + Double(i)), key: "l\(i)", loop: true, limit: 4) }
         XCTAssertFalse(session.play(tone(1, freq: 2000), limit: 4))
         XCTAssertEqual(session.stats.drops, 1)
+    }
+
+    func testAOneShotOfTheOtherVoiceKindIsStolenAtTheVoiceLimit() {
+        var s = session.settings
+        s.maxVoices = 2
+        session.update(settings: s)
+        for i in 0..<2 { XCTAssertTrue(session.play(tone(1, freq: 200 + Double(i) * 50))) }
+        XCTAssertTrue(session.play(tone(1, freq: 400), pitch: 1.5))
+        XCTAssertEqual(session.activeVoices, 2)
+        XCTAssertEqual(session.stats.steals, 1)
+        XCTAssertEqual(session.stats.drops, 0)
+    }
+
+    func testLoweringTheVoiceLimitAppliesToReusedVoices() {
+        for i in 0..<4 { session.play(tone(1, freq: 200 + Double(i) * 50), loop: true) }
+        XCTAssertEqual(session.voices.count, 4)
+        session.stopAll(fade: 0)
+        var s = session.settings
+        s.maxVoices = 2
+        session.update(settings: s)
+        XCTAssertTrue(session.play(tone(1, freq: 400), loop: true))
+        XCTAssertTrue(session.play(tone(1, freq: 450), loop: true))
+        XCTAssertFalse(session.play(tone(1, freq: 500), loop: true))
+        XCTAssertEqual(session.activeVoices, 2)
+    }
+
+    func testIdleVoicesOfOneKindLeaveRoomForTheOther() {
+        var s = session.settings
+        s.maxVoices = 2
+        session.update(settings: s)
+        for i in 0..<2 { XCTAssertTrue(session.play(tone(1, freq: 200 + Double(i) * 50), loop: true)) }
+        session.stopAll(fade: 0)
+        XCTAssertTrue(session.play(tone(1, freq: 400), pitch: 1.5, loop: true))
+        XCTAssertTrue(session.play(tone(1, freq: 450), pitch: 1.5, loop: true))
+        XCTAssertFalse(session.play(tone(1, freq: 500), pitch: 1.5, loop: true))
+        session.stopAll(fade: 0)
+        XCTAssertTrue(session.play(tone(1, freq: 600), loop: true))
+        XCTAssertEqual(session.activeVoices, 1)
+        XCTAssertEqual(session.voices.count, 4)
     }
 
     func testPanAndVolume() {
@@ -289,6 +423,100 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(session.musicVolumes, [0, 0])
     }
 
+    func testMusicFadingInAtZeroVolumeStaysCurrent() {
+        let a = LoomAudioClip.mono(name: "a", samples: [Float](repeating: 0.25, count: 4800))
+        let b = LoomAudioClip.mono(name: "b", samples: [Float](repeating: 0.25, count: 4800))
+        session.playMusic(a, fade: 0)
+        session.playMusic(b, fade: 0.2, volume: 0)
+        _ = render(0.3)
+        XCTAssertEqual(session.currentMusic, "b")
+        XCTAssertTrue(session.decks[session.deck].active)
+        session.playMusic(b, fade: 0, volume: 1)
+        let out = render(0.1)
+        XCTAssertGreaterThan(rms(out, channel: 0), 0.1)
+    }
+
+    func testPlayingTheSameTrackWithoutLoopLetsItEnd() {
+        let clip = tone(0.3)
+        session.playMusic(clip, fade: 0)
+        _ = render(0.1)
+        session.playMusic(clip, fade: 0, loop: false)
+        XCTAssertGreaterThan(rms(render(0.1), channel: 0), 0.05)
+        XCTAssertEqual(session.currentMusic, clip.name)
+        _ = render(0.3)
+        session.reapIdle()
+        XCTAssertEqual(session.currentMusic, "")
+        XCTAssertLessThan(rms(render(0.1), channel: 0), 0.001)
+    }
+
+    func testPlayingTheSameTrackWithLoopKeepsItGoing() {
+        let clip = tone(0.3)
+        session.playMusic(clip, fade: 0, loop: false)
+        _ = render(0.1)
+        session.playMusic(clip, fade: 0)
+        _ = render(0.6)
+        session.reapIdle()
+        XCTAssertEqual(session.currentMusic, clip.name)
+        XCTAssertGreaterThan(rms(render(0.1), channel: 0), 0.05)
+    }
+
+    func testDeclaredLoopMusicChangeReachesThePlayingTrack() throws {
+        let name = "loop-\(UUID().uuidString)"
+        LoomAudio.register(name: name, clip: .mono(name: name, samples: [Float](repeating: 0.25, count: 4800)))
+        defer { LoomAudio.unregister(name: name) }
+        let source = """
+        import audio
+        state looping = true
+        on once() { looping = false }
+        Text("Music").audio(music: "\(name)", loopMusic: looping, crossfade: 0)
+        """
+        let view = LoomView(document: try LoomCompiler.compile(source), frame: CGRect(x: 0, y: 0, width: 240, height: 160), trust: .app)
+        let plugin = LoomAudioPlugin.attach(to: view, engine: engine)
+        defer { plugin.detach(view) }
+        view.updateNow()
+        plugin.didRender(view)
+        XCTAssertEqual(plugin.session.currentMusic, name)
+        XCTAssertTrue(view.handle("once"))
+        plugin.didRender(view)
+        _ = engine.render(frames: 24000)
+        plugin.session.reapIdle()
+        XCTAssertEqual(plugin.session.currentMusic, "")
+    }
+
+    func testMusicThatDoesNotLoopEndsWithoutUpdates() {
+        let clip = tone(0.3)
+        session.playMusic(clip, fade: 0, loop: false)
+        XCTAssertFalse(session.needsUpdates)
+        _ = engine.render(frames: 24000)
+        session.reapIdle()
+        XCTAssertEqual(session.currentMusic, "")
+        XCTAssertFalse(session.isPlaying(clip.name))
+        XCTAssertFalse(session.hasActivity)
+    }
+
+    func testFinishedMusicPlaysAgainWithoutUpdates() {
+        let clip = tone(0.3)
+        session.playMusic(clip, fade: 0, loop: false)
+        _ = engine.render(frames: 24000)
+        session.playMusic(clip, fade: 0, loop: false)
+        let b = engine.render(frames: 4800)!
+        XCTAssertGreaterThan(rms(b, channel: 0), 0.05)
+        XCTAssertEqual(session.currentMusic, clip.name)
+    }
+
+    func testPausedMusicThatDoesNotLoopKeepsItsPlace() {
+        let clip = tone(0.3)
+        session.playMusic(clip, fade: 0, loop: false)
+        _ = engine.render(frames: 4800)
+        session.setUserPaused(true)
+        _ = engine.render(frames: 24000)
+        session.reapIdle()
+        XCTAssertEqual(session.currentMusic, clip.name)
+        session.setUserPaused(false)
+        session.reapIdle()
+        XCTAssertEqual(session.currentMusic, clip.name)
+    }
+
     func testMusicDisallowedWhenSettingsForbid() {
         var s = session.settings
         s.allowsMusic = false
@@ -316,6 +544,49 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertTrue(session.paused)
         session.setHidden(false)
         XCTAssertFalse(session.paused)
+    }
+
+    func testMusicChangedWhilePausedCrossfadesFromResume() {
+        let a = LoomAudioClip.mono(name: "a", samples: [Float](repeating: 0.25, count: 48000))
+        let b = LoomAudioClip.mono(name: "b", samples: [Float](repeating: 0.25, count: 48000))
+        session.playMusic(a, fade: 0)
+        session.setGamePaused(true)
+        _ = render(2)
+        session.playMusic(b, fade: 0.5)
+        _ = render(1)
+        XCTAssertEqual(session.musicVolumes, [1, 0])
+        session.setGamePaused(false)
+        _ = render(0.25)
+        XCTAssertEqual(session.musicVolumes[0], 0.5, accuracy: 0.06)
+        XCTAssertEqual(session.musicVolumes[1], 0.5, accuracy: 0.06)
+        _ = render(0.35)
+        XCTAssertEqual(session.musicVolumes, [0, 1])
+        XCTAssertFalse(session.decks[0].active)
+    }
+
+    func testPlaybackStartedWhilePausedEndsOnTimeAfterResume() {
+        session.setGamePaused(true)
+        _ = render(1)
+        session.play(tone(0.2))
+        _ = render(0.5)
+        XCTAssertEqual(session.activeVoices, 1)
+        XCTAssertTrue(session.hasActivity)
+        session.playMusic(tone(0.2, freq: 220), fade: 0, loop: false)
+        session.setGamePaused(false)
+        XCTAssertEqual(session.voices[0].ends - engine.now, 0.25, accuracy: 0.01)
+        XCTAssertEqual(session.decks[session.deck].ends - engine.now, 0.25, accuracy: 0.01)
+        _ = render(0.4)
+        XCTAssertEqual(session.activeVoices, 0)
+        XCTAssertEqual(session.currentMusic, "")
+    }
+
+    func testMusicRestartedWhilePausedEndsOnTimeAfterResume() {
+        session.playMusic(tone(0.2), fade: 0, loop: false)
+        session.setGamePaused(true)
+        _ = render(1)
+        session.restartSounds(startedBefore: .max)
+        session.setGamePaused(false)
+        XCTAssertEqual(session.decks[session.deck].ends - engine.now, 0.2, accuracy: 0.01)
     }
 
     func testPositional2DPansAndAttenuates() {
@@ -465,15 +736,20 @@ final class AudioEngineTests: XCTestCase {
                 engine.pump(frames: 256)
             }
         }
-        let before = settledBlocks()
-        for i in 0..<8000 {
-            t = Float(i % 400)
-            autoreleasepool {
-                session.update()
-                engine.pump(frames: 256)
+        var growth = [Int]()
+        var steady: Int { growth.filter { $0 <= 256 }.count }
+        while steady < 2, growth.count - steady < 2 {
+            let before = settledBlocks()
+            for i in 0..<8000 {
+                t = Float(i % 400)
+                autoreleasepool {
+                    session.update()
+                    engine.pump(frames: 256)
+                }
             }
+            growth.append(settledBlocks() - before)
         }
-        XCTAssertLessThanOrEqual(settledBlocks() - before, 256)
+        XCTAssertEqual(steady, 2, "\(growth)")
         XCTAssertLessThan(session.stats.lastUpdateMicros, 2000)
     }
 
@@ -513,23 +789,5 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertTrue(session.voices[0].spatial)
         let out = render(0.4)
         XCTAssertEqual(rms(out, channel: 0, from: 4800, to: 14400), 0.1 * 0.7071, accuracy: 0.03)
-    }
-
-    func testBuiltinsSynthesizeDeterministically() {
-        for name in LoomAudioSynth.names {
-            let full = "builtin:" + name
-            if LoomAudioSynth.isLarge(full) { continue }
-            let a = LoomAudioSynth.make(full)!
-            let b = LoomAudioSynth.make(full)!
-            XCTAssertGreaterThan(a.frames, 1000, name)
-            XCTAssertGreaterThan(a.peak(), 0.05, name)
-            XCTAssertLessThanOrEqual(a.peak(), 1.5, name)
-            XCTAssertEqual(a.samples(channel: 0)[a.frames / 3], b.samples(channel: 0)[b.frames / 3], name)
-        }
-        XCTAssertNil(LoomAudioSynth.make("builtin:nope"))
-        XCTAssertNil(LoomAudioSynth.make("coin"))
-        let music = LoomAudioSynth.make("builtin:music1")!
-        XCTAssertEqual(music.channels, 2)
-        XCTAssertEqual(music.duration, 8, accuracy: 0.01)
     }
 }

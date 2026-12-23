@@ -180,7 +180,7 @@ It shapes only the view it is written on: children keep their own hit areas, and
 
 `blend("multiply")` composites the view onto what is behind it: `multiply`, `screen`, `overlay`, `darken`, `lighten`, `colorDodge`, `colorBurn`, `softLight`, `hardLight`, `difference`, `exclusion`, `hue`, `saturation`, `color`, `luminosity`, `linearBurn`, `linearDodge`, `plusL`, `subtract`, `divide`, `sourceAtop`, `sourceIn`, `sourceOut`, `sourceOver`.
 
-In a `LoomContextInk` bitmap, `.blend("destinationOut")` erases earlier pixels with the alpha of a `Path` fill or stroke, or a solid `Circle` or `Rect`. A round stroke follows the pointer and later marks paint normally.
+In a `LoomContextInk` bitmap, `.blend("destinationOut")` erases earlier pixels with the alpha of a `Path` fill or stroke, or a solid `Circle` or `Rect`. A round stroke follows the pointer and later marks paint normally. `.blend("copy")` on a `Path` replaces what is under the mark instead of blending with it, so a translucent pen never darkens where it crosses earlier paint.
 
 ```loom
 Path("M4 4 Q12 8 20 4").contentMode("original").border("#000000", width: 4)
@@ -224,9 +224,19 @@ The host window must be non-opaque with a clear background (a borderless transpa
 ### glass
 
 `glass(radius: 20, tint: "accent@0.3", appearance: "dark", shadow: true, border: true, interactive: true, clip: true)` puts liquid glass behind the view's children.
+On macOS the host chooses who draws it, once, at setup. The markup and the look stay the same.
+- By default it is the system's glass, where the system has one.
+- `LoomGlassSetup.use(.metal)` draws Loom's own glass with Metal. The environment variable `TG_LOOM_GLASS_BACKEND=metal` (or `TG_LOOM_METAL_GLASS=1`) does the same.
+- `LoomGlassSetup.use(.gpui)` draws Loom's own glass with GPUI, as `TG_LOOM_GLASS_BACKEND=gpui` does. It needs `LoomGPUI.bundle` in the app's `PlugIns` folder, or pass one: `use(.gpui, gpui: bundle)`. Build it with `bash Devkit/gpui/build.sh release`.
+- Call `use(.gpui)` when the app launches: Loom then compiles the shaders on a background queue, so the first glass does not wait for them. With the environment variable alone the bundle loads at the first glass, which compiles them itself.
+- `LoomGlassSetup.activeBackend` tells which one draws. Without the bundle that is `.metal`, and the log says so.
+
+"The Metal glass" below means Loom's own glass, with either backend.
 - `radius: 999` is a capsule. `tint` replaces the default tint; `appearance` forces `"light"`, `"dark"` or `"chrome"`.
-- `interactive: true` springs and stretches the glass toward the pointer while pressed; `ancestorPress: true` lets a larger tappable parent drive it.
+- `interactive: true` springs and stretches the glass toward the pointer while pressed; `ancestorPress: true` lets a larger tappable parent drive it. With the Metal glass (`TG_LOOM_METAL_GLASS=1`) it presses as on macOS instead: the glass scales by about 2.5 pt with a spring and a glow follows the pointer, with no stretch.
 - A glass view never clips its children; `clip: true` clips the glass itself.
+- With the Metal glass a `Path` glass gets a distance field, so its rim, refraction, highlight and shadow follow the path.
+- `contentLensing: true` (Metal glass) refracts the view's own children at the rim, as `glassForeground` does natively: they are drawn into the glass and clipped to its shape.
 - On a `Path`, the glass takes the path's shape: a bubble with a tail is one glass shape, `.border` strokes its outline and `.shadow` follows it. A changed path animates with the view's `animation(…)`: the shape animates and the glass under it keeps the larger size until the animation ends instead of resizing every frame.
 - `look: "baked"` draws a static bitmap instead of live glass, for many small shapes (pills, badges).
 - The host draws the glass; without one (in tests and shots) it is drawn in software.

@@ -48,6 +48,42 @@ final class AsyncCompilerTests: XCTestCase {
         return out
     }
 
+    func testFieldAssignmentsUseTheTypeOfTheRecordTheyChange() throws {
+        let declarations = """
+        type Person { name: string }
+        type Sound { volume: int }
+        type Settings { sound: Sound, limits: [string: int] }
+        state people: [string: Person] = [:]
+        state scores: [string: int] = ["ann": 1]
+        state settings: Settings = ["sound": ["volume": 1], "limits": ["day": 1]]
+
+        """
+        let doc = try LoomCompiler.compile(declarations + """
+        on change() {
+            people.ann = ["name": "Ann"]
+            people["ann"].name = "Anna"
+            scores.ann += 2
+            settings["sound"].volume = 3
+            settings["limits"].day = 4
+        }
+        Text("")
+        """)
+        let runtime = LoomRuntime(document: doc)
+        XCTAssertTrue(runtime.handle("change"))
+        XCTAssertEqual(runtime.value(of: "people"), .record(["ann": .record(["name": "Anna"])]))
+        XCTAssertEqual(runtime.value(of: "scores"), .record(["ann": 3]))
+        XCTAssertEqual(runtime.value(of: "settings"), .record(["sound": .record(["volume": 3]), "limits": .record(["day": 4])]))
+        for (mutation, expected) in [
+            ("people.ann = \"Ann\"", "expected Person, got string"),
+            ("scores.ann = \"high\"", "expected int, got string"),
+            ("settings[\"sound\"].volume = \"high\"", "expected int, got string"),
+            ("settings[\"sound\"].sound = 1", "unknown field sound on Sound"),
+            ("settings[\"voice\"].volume = 1", "use a declared field to update Settings")
+        ] {
+            assertCompileFails(declarations + "on change() { \(mutation) }\nText(\"\")", containing: expected)
+        }
+    }
+
     func testTypedStateMutationsAfterAwait() {
         for (mutation, expected) in [
             ("n = \"bad\"", "expected int, got string"),
@@ -114,6 +150,43 @@ final class AsyncCompilerTests: XCTestCase {
         async func fresh() { return 1 }
         Button("Go") { n = (item ?? make(await fresh())).missing }
         """, containing: "unknown field missing on Item")
+    }
+
+    func testAnAwaitedRightOperandKeepsTheTypeOfTheWholeExpression() throws {
+        func document(_ statement: String) throws -> Document {
+            try compile("""
+            type Item { name: string }
+            type Folder { label: string }
+            state cached: Item? = nil
+            state folder: Folder? = nil
+            state nick: string? = nil
+            state retries: int = 0
+            state ready: bool = true
+            state title: string = ""
+            func caption(text: string) -> string = "[" + text + "]"
+            func make(name: string) -> Item = ["name": name]
+            func show(item: Item) { title = item.name }
+            async func load(value) { return value }
+            on go() { \(statement) }
+            Text(title)
+            """)
+        }
+        for (statement, expected) in [
+            ("show(cached ?? await load([\"name\": \"Loaded\"]))", "Loaded"),
+            ("show(cached ?? make(await load(\"Loaded\")))", "Loaded"),
+            ("title = caption(nick ?? await load(nil) ?? await load(\"Loaded\"))", "[Loaded]"),
+            ("title = caption(retries || await load(\"Loaded\"))", "[Loaded]"),
+            ("title = caption(ready && await load(\"Loaded\"))", "[Loaded]"),
+            ("title = (folder ?? await load(make(\"Loaded\"))).name", "Loaded"),
+        ] {
+            let runtime = LoomRuntime(document: try document(statement))
+            XCTAssertTrue(runtime.handle("go"), statement)
+            _ = runtime.flush()
+            XCTAssertEqual(runtime.root.style.text, expected, statement)
+        }
+        XCTAssertThrowsError(try document("title = caption(cached ?? make(await load(\"Loaded\")))")) { error in
+            XCTAssertEqual((error as? CompileError)?.message, "expected string, got Item")
+        }
     }
 
     func testAwaitedMutationUsesBoundStateType() throws {
@@ -528,7 +601,7 @@ final class AsyncCompilerTests: XCTestCase {
         import api
         func bad() { return await api.fetch(1) }
         Text("\\(bad())")
-        """, containing: "await is only allowed inside actions")
+        """, containing: "bad is an action function; call it inside an action")
 
         assertCompileFails("""
         import api
@@ -694,5 +767,43 @@ final class AsyncCompilerTests: XCTestCase {
             functions: ["api.fetch"]
         )
         XCTAssertThrowsError(try Document(data: badLocal.encoded()))
+    }
+
+    func testArgumentsBeforeAnAwaitAreCheckedLikeOtherArguments() throws {
+        func document(_ call: String) throws -> Document {
+            try compile("""
+            type Item { name: string }
+            enum Tab { all, unread }
+            state ready: bool = false
+            state title: string = ""
+            func add(item: Item, note: string) { title = item.name + note }
+            func pick(tab: Tab, note: string) { title = tab + note }
+            func list(tabs: [Tab], note: string) { title = join(tabs, ",") + note }
+            func label(item: Item, note: string) -> string = item.name + note
+            async func load() { return "!" }
+            on go() { \(call) }
+            Text(title)
+            """)
+        }
+        for (call, expected) in [
+            ("add([\"name\": \"Ada\"], await load())", "Ada!"),
+            ("title = label([\"name\": \"Ada\"], await load())", "Ada!"),
+            ("pick(ready ? .all : .unread, await load())", "unread!"),
+            ("list([.all, .unread], await load())", "all,unread!"),
+        ] {
+            let runtime = LoomRuntime(document: try document(call))
+            XCTAssertTrue(runtime.handle("go"), call)
+            _ = runtime.flush()
+            XCTAssertEqual(runtime.root.style.text, expected, call)
+        }
+        for (call, message) in [
+            ("add([\"nme\": \"Ada\"], await load())", "unknown field nme on Item"),
+            ("add([\"name\": 5], await load())", "expected string, got int"),
+            ("pick(ready ? .all : .unred, await load())", "unknown case unred on Tab"),
+        ] {
+            XCTAssertThrowsError(try document(call), call) { error in
+                XCTAssertEqual((error as? CompileError)?.message, message, call)
+            }
+        }
     }
 }

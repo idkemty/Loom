@@ -71,6 +71,20 @@ final class ScrollTargetsTests: XCTestCase {
         XCTAssertNil(view.scrollElement(id: "a1"))
     }
 
+    func testScrollElementFindsAScrollViewAfterItsIdChanges() throws {
+        let view = try makeView("""
+        state tab = "inbox"
+        ScrollView { Rect().frame(height: 900) }.frame(width: 100, height: 100).id(tab)
+        """)
+        XCTAssertNotNil(view.scrollElement(id: "inbox"))
+        XCTAssertNil(view.scrollElement(id: "archive"))
+
+        view.runtime.set("tab", .string("archive"))
+        view.updateNow()
+        XCTAssertNotNil(view.scrollElement(id: "archive"))
+        XCTAssertNil(view.scrollElement(id: "inbox"))
+    }
+
     func testScrollingOneScrollViewLeavesTheOtherAlone() throws {
         let view = try twoScrollView()
         let a = try XCTUnwrap(view.scrollElement(id: "a"))
@@ -209,6 +223,17 @@ final class ScrollTargetsTests: XCTestCase {
         XCTAssertEqual(b.scrollOffset.y, 0, accuracy: 0.5)
     }
 
+    func testScrollingAnotherScrollViewKeepsTheLegacyHold() throws {
+        let view = try twoScrollView()
+        let a = try XCTUnwrap(view.scrollElement(id: "a"))
+        let b = try XCTUnwrap(view.scrollElement(id: "b"))
+        view.setScrollPosition(try XCTUnwrap(view.scrollPosition()), updateImmediately: false)
+        view.scrollByUser(b, by: 5)
+        view.runtime.set("rowsA", rows(-9...30))
+        view.updateNow()
+        XCTAssertEqual(a.scrollOffset.y, 10 * 40, accuracy: 0.5)
+    }
+
     func testAHoldOnOneScrollViewLeavesTheFastPathsOfTheOtherOpen() throws {
         let view = try twoScrollView()
         let a = try XCTUnwrap(view.scrollElement(id: "a"))
@@ -238,6 +263,23 @@ final class ScrollTargetsTests: XCTestCase {
         XCTAssertNil(view.scrollElement(id: "narrowScroll"))
     }
 
+    func testScrollTargetsFollowTheShownFitsAlternative() throws {
+        let view = try makeView("""
+        ViewThatFits {
+            HStack { ScrollView { Rect().frame(height: 900) }.frame(width: 100, height: 100).id("wide") }.frame(minWidth: 480)
+            ScrollView { Rect().frame(height: 900) }.frame(width: 100, height: 100).id("narrow")
+        }
+        """, width: 400)
+        XCTAssertNil(view.scrollElement(id: "wide"))
+        XCTAssertTrue(view.firstScroll() === view.scrollElement(id: "narrow"))
+
+        view.setFrameSize(NSSize(width: 600, height: 300))
+        view.updateNow()
+        let wide = try XCTUnwrap(view.scrollElement(id: "wide"))
+        XCTAssertNil(view.scrollElement(id: "narrow"))
+        XCTAssertTrue(view.firstScroll() === wide)
+    }
+
     func testTheLegacyHoldStillAnchorsTheFirstScrollView() throws {
         let view = try twoScrollView()
         let a = try XCTUnwrap(view.scrollElement(id: "a"))
@@ -248,5 +290,48 @@ final class ScrollTargetsTests: XCTestCase {
         view.updateNow()
         XCTAssertEqual(view.rect(of: try XCTUnwrap(view.element(id: "a1"))).minY, 50, accuracy: 0.5)
         XCTAssertEqual(a.scrollOffset.y, 10 * 40, accuracy: 0.5)
+    }
+
+    func testInsetsThatAreNotFiniteAreIgnored() throws {
+        let view = try makeView("""
+        state inset = 40
+        ScrollView { VStack(spacing: 0) { for r in range(20) key r { Rect().fill("#3366cc").frame(height: 40).fillWidth().id("r\\(r)") } } }
+            .contentInsets(top: inset, bottom: inset).scrollerInsets(top: inset, bottom: inset).id("s")
+        on grow(undefined) {
+            let huge = pow(10, 300) * pow(10, 300)
+            inset = undefined ? huge - huge : huge
+        }
+        """)
+        let scroll = try XCTUnwrap(view.scrollElement(id: "s"))
+        for undefined in [false, true] {
+            view.handle("grow", [.bool(undefined)])
+            _ = view.runtime.flush()
+            XCTAssertEqual(scroll.contentInsetTop, 0)
+            XCTAssertEqual(scroll.contentInsetBottom, 0)
+            XCTAssertEqual(scroll.styleScrollerInsets?.top, 0)
+            XCTAssertEqual(scroll.styleScrollerInsets?.bottom, 0)
+            view.update(force: true)
+            XCTAssertEqual(scroll.contentSize.height, 800)
+        }
+    }
+
+    func testAFocusedButtonIsRevealedBetweenTheContentInsets() throws {
+        let view = try makeView("""
+        ScrollView {
+            VStack(spacing: 0) { for r in range(20) key r { Button("Row \\(r)") {}.frame(height: 40).fillWidth().id("b\\(r)") } }
+        }.fillWidth().fillHeight().contentInsets(top: 60, bottom: 50).id("s")
+        """)
+        let scroll = try XCTUnwrap(view.scrollElement(id: "s"))
+        view.focus(try XCTUnwrap(view.element(id: "b5")))
+        XCTAssertEqual(view.rect(of: try XCTUnwrap(view.element(id: "b5"))).maxY, 300 - 50 - 8)
+        view.scroll(scroll, toOffset: 300, animated: false)
+        view.focus(try XCTUnwrap(view.element(id: "b6")))
+        XCTAssertEqual(view.rect(of: try XCTUnwrap(view.element(id: "b6"))).minY, 60 + 8)
+        view.scroll(scroll, toOffset: 0, animated: false)
+        view.reveal(try XCTUnwrap(view.element(id: "b5")))
+        XCTAssertEqual(view.rect(of: try XCTUnwrap(view.element(id: "b5"))).maxY, 300 - 50)
+        view.scroll(scroll, toOffset: 300, animated: false)
+        view.reveal(try XCTUnwrap(view.element(id: "b6")))
+        XCTAssertEqual(view.rect(of: try XCTUnwrap(view.element(id: "b6"))).minY, 60)
     }
 }

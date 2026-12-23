@@ -1,7 +1,8 @@
-import AppKit
+import Foundation
 import LoomCore
+import LoomGeometry
 
-final class LoomTokenFieldControl: LoomNativeTextInput, LoomHostFramedControl {
+final class LoomTokenFieldControl: LoomHostProvider, LoomFocusProvider, LoomHostFramedControl {
     private struct Key: Equatable {
         var background: CGColor
         var surface: CGColor
@@ -12,26 +13,24 @@ final class LoomTokenFieldControl: LoomNativeTextInput, LoomHostFramedControl {
         var accentSelect: CGColor
         var red: CGColor
         var title: String
-        var font: NSFont
+        var font: LoomFont
         var isDark: Bool
     }
 
     let field: LoomTokenizedView
     private let changed: (Value) -> Void
-    private var reported = ""
+    private var state = LoomTokenFieldState()
     private var key: Key?
-    private var tokens: [LoomInputToken] = []
-    private var failed: [Int64] = []
     private var applying = false
     var onSubmit: ((String) -> Void)?
 
-    var view: NSView { field.input }
-    var responder: NSResponder? { field.responder }
+    var nativeHost: LoomHost { field.input }
+    var focusTarget: LoomFocusTarget? { field.responder }
 
     init(_ element: Element, theme: LoomTheme, changed: @escaping (Value) -> Void) {
         self.changed = changed
         let key = LoomTokenFieldControl.key(element, theme)
-        field = LoomTokenizedView(frame: NSRect(x: 0, y: 0, width: 200, height: 30), style: LoomTokenFieldControl.style(key, theme))
+        field = LoomTokenizedView(frame: CGRect(x: 0, y: 0, width: 200, height: 30), style: LoomTokenFieldControl.style(key, theme))
         field.isBare = element.style.stripWheel
         self.key = key
         field.onText = { [weak self] text in self?.report(text) }
@@ -40,17 +39,13 @@ final class LoomTokenFieldControl: LoomNativeTextInput, LoomHostFramedControl {
     }
 
     private func report(_ text: String) {
-        guard !applying, text != reported else { return }
-        reported = text
+        guard !applying, state.typed(text) else { return }
         changed(.string(text))
     }
 
     private func removed(_ list: [LoomInputToken]) {
         guard !applying else { return }
-        let kept = Set(list.map(\.id))
-        let gone = tokens.filter { !kept.contains($0.id) }
-        tokens = list
-        for t in gone { changed(.record(["removed": .int(Int(t.id))])) }
+        for t in state.removed(leaving: list) { changed(.record(["removed": .int(Int(t.id))])) }
     }
 
     func frame(for rect: CGRect) -> CGRect {
@@ -68,42 +63,34 @@ final class LoomTokenFieldControl: LoomNativeTextInput, LoomHostFramedControl {
             field.style = LoomTokenFieldControl.style(key, theme)
         }
         if field.isBare != element.style.stripWheel { field.isBare = element.style.stripWheel }
+        field.label = element.style.accessibilityLabel
         applying = true
         defer { applying = false }
-        let list = LoomTokenFieldControl.tokens(element.style.steps)
-        if list != tokens {
-            tokens = list
-            field.setTokens(list, animated: animated)
-        }
-        let failed = (element.style.markers.asList ?? []).compactMap { $0.asInt.map(Int64.init) }
-        if failed != self.failed {
-            self.failed = failed
+        if let list = state.update(tokens: element.style.steps) { field.setTokens(list, animated: animated) }
+        if let failed = state.update(failed: element.style.markers) {
             if failed.isEmpty { field.removeAllFailed(animated: animated) } else { field.markAsFailed(failed, animated: animated) }
         }
-        let text = element.style.text
-        if text != reported {
-            reported = text
-            if field.query != text { field.setString(text) }
+        switch state.update(text: element.style.text, shown: field.query) {
+        case .none: break
+        case .show: field.setString(element.style.text)
+        case .report:
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.report(self.field.query)
+            }
         }
+        let enabled = !element.style.disabled
+        if field.isEnabled != enabled { field.isEnabled = enabled }
     }
 
     func shake() {}
 
-    static func tokens(_ value: Value) -> [LoomInputToken] {
-        (value.asList ?? []).enumerated().map { index, item in
-            if case let .record(r) = item {
-                return LoomInputToken(id: Int64(r["id"]?.asInt ?? index), title: r["title"]?.text ?? r["name"]?.text ?? "")
-            }
-            return LoomInputToken(id: Int64(index), title: item.text)
-        }
-    }
-
     static func measure(_ element: Element, maxWidth: CGFloat, theme: LoomTheme) -> CGSize {
         let width = maxWidth.isFinite ? maxWidth : 200
-        return CGSize(width: width, height: LoomTokenizedView.height(titles: tokens(element.style.steps).map(\.title), width: width, font: titleFont(theme)))
+        return CGSize(width: width, height: LoomTokenizedView.height(titles: LoomInputToken.list(element.style.steps).map(\.title), width: width, font: titleFont(theme)))
     }
 
-    private static func titleFont(_ theme: LoomTheme) -> NSFont {
+    private static func titleFont(_ theme: LoomTheme) -> LoomFont {
         theme.nativeFonts["tokenTitle"] ?? .systemFont(ofSize: 14)
     }
 
@@ -115,16 +102,15 @@ final class LoomTokenFieldControl: LoomNativeTextInput, LoomHostFramedControl {
     }
 
     private static func style(_ key: Key, _ theme: LoomTheme) -> LoomTokenizedView.Style {
-        func color(_ c: CGColor) -> NSColor { NSColor(cgColor: c) ?? .textColor }
-        let clearColor = color(key.accentText).withAlphaComponent(0.7)
+        let clearColor = key.accentText.copy(alpha: 0.7) ?? key.accentText
         let themeImage = theme.images?("icon.searchClear")
         let imageScale = themeImage != nil ? theme.resolvedImageScale(fallback: 2) : 2
-        return LoomTokenizedView.Style(background: color(key.background), grayBackground: color(key.surface), textColor: color(key.text), grayTextColor: color(key.secondary),
-                                       underSelectColor: color(key.accentText), accentColor: color(key.accent), accentSelectColor: color(key.accentSelect), redColor: color(key.red),
+        return LoomTokenizedView.Style(background: key.background, grayBackground: key.surface, textColor: key.text, grayTextColor: key.secondary,
+                                       underSelectColor: key.accentText, accentColor: key.accent, accentSelectColor: key.accentSelect, redColor: key.red,
                                        clearImage: tinted(themeImage, color: clearColor), placeholder: key.title, font: key.font, imageScale: imageScale)
     }
 
-    private static func tinted(_ image: CGImage?, color: NSColor) -> CGImage {
+    private static func tinted(_ image: CGImage?, color: CGColor) -> CGImage {
         let w = image?.width ?? 26, h = image?.height ?? 26
         guard let ctx = LoomRasterSpace.context(width: w, height: h) else {
             preconditionFailure("failed to allocate bitmap context for token clear icon")
@@ -133,10 +119,10 @@ final class LoomTokenFieldControl: LoomNativeTextInput, LoomHostFramedControl {
         ctx.interpolationQuality = .high
         if let image {
             ctx.clip(to: rect, mask: image)
-            ctx.setFillColor(color.cgColor)
+            ctx.setFillColor(color)
             ctx.fill(rect)
         } else {
-            ctx.setFillColor(color.cgColor)
+            ctx.setFillColor(color)
             ctx.fillEllipse(in: rect.insetBy(dx: 2, dy: 2))
             ctx.setBlendMode(.clear)
             ctx.setLineWidth(3)

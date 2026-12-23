@@ -2,6 +2,12 @@ import XCTest
 @testable import LoomCompiler
 
 final class SyntaxAPITests: XCTestCase {
+    func testPartialLexingKeepsLineNumbers() {
+        let source = "state total = 0\nstate q = \"open\nstate rows = [] from db.rows()"
+        XCTAssertEqual(Set(LoomSyntax.lexed(source).tokens.map(\.loc.line)), [1, 2, 3])
+        XCTAssertNil(DocumentSymbols.scan(source).states.first { $0.name == "total" }?.sourceCall)
+    }
+
     func testStringTokenKindsKeepEscapesAndLiteralInterpolationMarkers() {
         let cases: [(String, LoomToken.Kind)] = [
             (#""🌙 é \\(name)""#, .string),
@@ -31,6 +37,10 @@ final class SyntaxAPITests: XCTestCase {
                 NSRange(location: start + 7, length: 7), NSRange(location: start + second.utf16.count, length: 3)
             ])
         }
+    }
+
+    func testCombiningMarkRightAfterAnInterpolationKeepsTheStringClosed() {
+        XCTAssertNoThrow(try LoomCompiler.compile("VStack { Text(\"\\(1)\u{301}\") }"))
     }
 
     func testStringStartingWithCombiningMarksKeepsItsDelimiterAndFollowingOffsets() throws {
@@ -408,6 +418,19 @@ final class SyntaxAPITests: XCTestCase {
         ])
     }
 
+    func testComponentsSkipCommentsAndStrings() {
+        let source = "// component Old(name)\n/* component Retired(old) */\n" + """
+        component Chat(name) {
+            Text("Pick a component first")
+            Text(\"\"\"
+            component Quoted(text)
+            \"\"\")
+        }
+        """
+
+        XCTAssertEqual(LoomSyntax.components(source), [LoomComponentInfo(name: "Chat", parameters: ["name"])])
+    }
+
     func testStateSlotsParsesMultilineDeclarations() {
         let source = """
         state count = 0
@@ -447,8 +470,8 @@ final class SyntaxAPITests: XCTestCase {
 
     func testDiagnosticRangesMatchCompilerLocationsAcrossLineEndings() throws {
         let lines = ["VStack {", #"  Text("👩🏽‍💻")"#, "  Text(unknownValue)", "}"]
-        let sources = [lines.joined(separator: "\n"), lines.joined(separator: "\r\n"),
-                       lines[0] + "\n" + lines[1] + "\r\n" + lines[2] + "\n" + lines[3]]
+        let mixed = "\(lines[0])\n\(lines[1])\r\n\(lines[2])\n\(lines[3])"
+        let sources = [lines.joined(separator: "\n"), lines.joined(separator: "\r\n"), mixed]
         for source in sources {
             let diagnostic = try XCTUnwrap(LoomSyntax.diagnose(source, prelude: nil, trust: .user))
             XCTAssertEqual(diagnostic.line, 3)
@@ -465,6 +488,18 @@ final class SyntaxAPITests: XCTestCase {
         XCTAssertEqual(LoomSyntax.range(source, line: 2, column: 3), NSRange(location: 11, length: 4))
         XCTAssertEqual(LoomSyntax.range(source, line: 2, column: 13), NSRange(location: 22, length: 8))
         XCTAssertEqual(LoomSyntax.range(source, line: 2, column: 99), NSRange(location: 31, length: 1))
+    }
+
+    func testDiagnosticsFindNamesAfterStringsThatBeginWithAModifier() throws {
+        for line in [#"Text(join(["🏻", "🏼", "🏽"], missing))"#, "Text(\"\\(1)\u{FE0F}\u{20E3}\").id(missing)"] {
+            let source = "VStack {\n\(line)\n}"
+            let diagnostic = try XCTUnwrap(LoomSyntax.diagnose(source, prelude: nil))
+            let expected = (source as NSString).range(of: "missing")
+            XCTAssertEqual(diagnostic.range, expected, line)
+            XCTAssertEqual(LoomSyntax.diagnosticRanges(source, locations: [(1, 1), (diagnostic.line, diagnostic.column)]).last, expected, line)
+            let excerpt = try XCTUnwrap(CompileError.excerpt(source, line: diagnostic.line, column: diagnostic.column))
+            XCTAssertEqual(excerpt, "2 | \(line)\n  | " + String(repeating: " ", count: diagnostic.column - 1) + "^", line)
+        }
     }
 
     func testDiagnosticsSelectCompleteIdentifiersAndUnexpectedGraphemes() throws {

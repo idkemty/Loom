@@ -36,6 +36,17 @@ final class AccessibilityLabelTests: XCTestCase {
         XCTAssertEqual(buttonLabels(), ["Open", "Open", "Close"])
     }
 
+    func testSensitiveTextStaysOutOfTheRowAroundItWithoutVoiceOver() throws {
+        try XCTSkipIf(NSWorkspace.shared.isVoiceOverEnabled)
+        let source = "VStack { HStack { Text(\"Code\"); Text(\"1234\").accessibility(role: \"sensitive\") }.onTap { emit(\"copy\") } }"
+        let view = LoomView(document: try LoomCompiler.compile(source), frame: CGRect(x: 0, y: 0, width: 160, height: 60), trust: .app)
+        view.updateNow()
+        let row = try XCTUnwrap(view.runtime.root.layoutChildren.first)
+        let info = view.accessibilityInfo(for: row, prefix: "")
+        XCTAssertEqual(info.label, "Code")
+        XCTAssertNil(info.value)
+    }
+
     func testMarkdownLinksFollowTheCurrentTextOnAnExistingAccessibilityElement() throws {
         _ = NSApplication.shared
         let source = """
@@ -88,5 +99,136 @@ final class AccessibilityLabelTests: XCTestCase {
         XCTAssertEqual(row.accessibilityLabel(), "Done")
         XCTAssertEqual(row.accessibilityValue() as? String, "Done")
         XCTAssertNil(row.accessibilityChildren())
+    }
+
+    private func elements(_ source: String) throws -> (LoomView, [LoomAccessibilityElement]) {
+        _ = NSApplication.shared
+        let frame = CGRect(x: 0, y: 0, width: 320, height: 200)
+        let view = LoomView(document: try LoomCompiler.compile(source), frame: frame, trust: .app)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        addTeardownBlock { window.close() }
+        window.contentView = view
+        view.updateNow()
+        return (view, (view.accessibilityChildren() ?? []).compactMap { $0 as? LoomAccessibilityElement })
+    }
+
+    func testVoiceOverOffersTheSwipeActionsOfARow() throws {
+        for (row, names) in [("", ["Pin", "Mute", "Delete"]), (".onTap { }.accessibilityAction(\"Mute\") { log = log + [\"own\"] }", ["Pin", "Delete", "Mute"])] {
+            let (view, items) = try elements("""
+            state log = []
+            HStack { Text("Anna"); Spacer() }.fillWidth()\(row)
+                .reveal(leading: [["id": "pin", "title": "Pin"]], trailing: [["id": "mute", "title": "Mute"], ["id": "delete", "title": "Delete"]]) { log = log + [action] }
+            """)
+            let actions = items.first?.accessibilityCustomActions() ?? []
+            XCTAssertEqual(actions.map(\.name), names, row)
+            XCTAssertEqual(actions.first?.handler?(), true, row)
+            view.updateNow()
+            XCTAssertEqual(view.runtime.value(of: "log"), .list([.string("pin")]), row)
+        }
+    }
+
+    func testAViewWithOnlyALabelIsReadUnlessItHoldsReadableViews() throws {
+        let (_, items) = try elements("""
+        VStack(spacing: 12) {
+            ZStack(alignment: .leading) {
+                Rect().fill(.track).fillWidth().frame(height: 8)
+                Rect().fill(.accent).frame(width: "50%", height: 8)
+            }.fillWidth().accessibilityLabel("Progress").accessibilityValue("Step 2 of 4")
+            Rect().frame(width: 20, height: 20).onDrag { }.accessibilityLabel("Handle").accessibilityAction("Move up") { }
+            VStack { Text("Anna") }.accessibilityLabel("Contact")
+            VStack { TimePicker(time: ["hours": 9, "minutes": 30]) }.accessibilityLabel("Alarm")
+            \(String(repeating: "VStack { ", count: 30))Text("Deep")\(String(repeating: " }.accessibilityLabel(\"Group\")", count: 30))
+        }
+        """)
+        XCTAssertEqual(items.map { $0.accessibilityLabel() }, ["Progress", "Handle", "Anna", "Deep"])
+        XCTAssertEqual(items.first?.accessibilityValue() as? String, "Step 2 of 4")
+        XCTAssertEqual(items.dropFirst().first?.accessibilityCustomActions()?.map(\.name), ["Move up"])
+    }
+
+    func testAnExplicitValueOfATextAndAStepSliderIsRead() throws {
+        let (_, items) = try elements("""
+        state size = 1
+        VStack {
+            Text("5").accessibility("Unread", value: "5 messages")
+            Text("Agree").accessibility(role: "checkBox", value: true)
+            StepSlider(value: size, steps: ["S", "M"]).onChange { size = newValue }.accessibility("Size", value: "13 points")
+            Text("Plain")
+        }
+        """)
+        XCTAssertEqual(items.first?.accessibilityLabel(), "Unread")
+        XCTAssertEqual(items.first?.accessibilityValue() as? String, "5 messages")
+        XCTAssertEqual(items.dropFirst().first?.accessibilityValue() as? Int, 1)
+        XCTAssertEqual(items.dropFirst(2).first?.accessibilityValue() as? String, "13 points")
+        XCTAssertEqual(items.last?.accessibilityValue() as? String, "Plain")
+    }
+
+    func testASwitchWithATitleIsNamedByIt() throws {
+        let (_, items) = try elements("""
+        state on = true
+        VStack { Toggle("Wi-Fi", isOn: $on); Toggle("Wi-Fi", isOn: $on).accessibilityLabel("Wireless") }
+        """)
+        XCTAssertEqual(items.map { $0.accessibilityLabel() }, ["Wi-Fi", "Wireless"])
+    }
+
+    func testVoiceOverReadsTheLabelOfSearchAndTokenFields() throws {
+        _ = NSApplication.shared
+        let source = """
+        state query = ""
+        state title = "Search members"
+        VStack {
+            SearchField("Search", text: $query).accessibilityLabel(title).id("search")
+            TokenField("Add", text: $query, tokens: []).accessibilityLabel("Recipients").id("tokens")
+            SearchField("Find", text: $query).id("plain")
+        }
+        """
+        let frame = CGRect(x: 0, y: 0, width: 320, height: 160)
+        let view = LoomView(document: try LoomCompiler.compile(source), frame: frame, trust: .app)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = view
+        view.updateNow()
+        func labels() -> [String?] {
+            (view.accessibilityChildren() ?? []).map { ($0 as? NSAccessibilityProtocol)?.accessibilityLabel() }
+        }
+        XCTAssertEqual(labels(), ["Search members", "Recipients", "Find"])
+        view.runtime.set("title", .string("Search chats"))
+        view.updateNow()
+        XCTAssertEqual(labels().first, "Search chats")
+        let search = try XCTUnwrap(view.searchField(for: try XCTUnwrap(view.element(id: "search"))))
+        search.change(state: .focus, animated: false)
+        XCTAssertEqual(search.textInput.accessibilityLabel(), "Search chats")
+    }
+
+    func testVoiceOverPutsTheCursorIntoATextFieldInsteadOfSubmittingIt() throws {
+        _ = NSApplication.shared
+        let source = """
+        state name = ""
+        state sent = 0
+        state locked = false
+        VStack { TextField("Name", text: $name).onTap { sent += 1 }.disabled(locked).id("name") }
+        """
+        let frame = CGRect(x: 0, y: 0, width: 320, height: 100)
+        let view = LoomView(document: try LoomCompiler.compile(source), frame: frame, trust: .app)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = view
+        view.updateNow()
+        let field = try XCTUnwrap(view.accessibilityChildren()?.first as? LoomAccessibilityElement)
+        XCTAssertEqual(field.accessibilityRole(), .textField)
+        field.setAccessibilityFocused(true)
+        XCTAssertEqual(view.focusedFieldId, "name")
+        view.focus(nil)
+        window.makeFirstResponder(nil)
+        XCTAssertNil(view.focusedFieldId)
+        XCTAssertTrue(field.accessibilityPerformPress())
+        XCTAssertEqual(view.focusedFieldId, "name")
+        view.runtime.set("locked", .bool(true))
+        view.updateNow()
+        _ = field.accessibilityPerformPress()
+        XCTAssertNil(view.focusedFieldId)
+        XCTAssertEqual(view.runtime.value(of: "sent"), .int(0))
     }
 }

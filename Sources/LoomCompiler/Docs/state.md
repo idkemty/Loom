@@ -144,7 +144,6 @@ An `if` whose every path ends in `return` keeps a function pure, so views and im
     }
 
 An assignment, or an `if` with a path that doesn't return, makes it an action function: calling it from a view is `x is an action function; call it inside an action`.
-A syntax error anywhere inside an action function's body is reported as `expected '}'` at the body's first line; when you see it, check every statement of the body against [Assignment targets](#assignment-targets).
 
 `on change(name)` runs after a source writes a new value into a slot, with the slot's name, before the screen redraws; host and handler writes do not run it. To react to any change of a value, whoever wrote it, use `onChange(of:)`.
 
@@ -224,6 +223,6 @@ If a host suspends sources during a start or cancel callback, that ends the curr
 
     import time
     state now = 0 from time.now(1000)
-    Text(formatDate(now / 1000, "time"))
+    Text(formatDate(now, "time"))
 
 A source keeps a slot in sync with live data while the screen is open. When an argument's value changes, the source restarts with the new value. Values and queued events from a stopped subscription are discarded. `motion.reduced()`, `time.now(ms)`, `time.tick(…)` and `time.frame()` are engine sources; `loomc docs libraries` lists them all.

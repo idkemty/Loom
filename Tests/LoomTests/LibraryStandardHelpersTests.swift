@@ -166,6 +166,19 @@ final class LibraryStandardHelpersTests: XCTestCase {
         XCTAssertEqual(libs.callPure("format.number", [.double(.nan)]), .null)
     }
 
+    func testSpringSettleIsZeroWhenTheDistanceStaysWithinTolerance() {
+        func settle(_ distance: Double, _ tolerance: Double, rate: Double, limit: Double) -> Value {
+            libs.callPure("motion.springSettle", [.double(distance), .double(tolerance), .double(21), .double(0.84), .double(rate), .double(limit)])
+        }
+        for (rate, limit) in [(120.0, 2.0), (100.0, 2.0), (60.0, 1.0), (30.0, 1.0), (120.0, 0.5)] {
+            for distance in [0, 0.1, -0.1, 0.2] {
+                XCTAssertEqual(settle(distance, 0.2, rate: rate, limit: limit), .double(0), "\(distance) \(rate) \(limit)")
+            }
+            let moving = settle(300, 0.2, rate: rate, limit: limit).asDouble ?? 0
+            XCTAssertGreaterThan(moving, 0.3, "\(rate) \(limit)")
+        }
+    }
+
     func testFormatLanguageRegionAndScriptNamesFollowTheSystem() {
         let english = Locale(identifier: "en")
         let french = Locale(identifier: "fr")
@@ -205,6 +218,11 @@ final class LibraryStandardHelpersTests: XCTestCase {
         XCTAssertEqual(libs.callPure("text.withoutEmoji", [.string("A❤️B👨‍👩‍👧‍👦C🇺🇸D")]), .string("ABCD"))
         XCTAssertEqual(libs.callPure("text.withoutEmoji", [.string("1️⃣2#️⃣3©️4©5")]), .string("234©5"))
         XCTAssertEqual(libs.callPure("text.withoutEmoji", [.string("Привет 🌍")]), .string("Привет "))
+    }
+
+    func testWithoutEmojiRemovesTonedEmojiThatDefaultToText() {
+        XCTAssertEqual(libs.callPure("text.withoutEmoji", [.string("A\u{261D}\u{1F3FD}B\u{270C}\u{1F3FB}C\u{270D}\u{1F3FF}D")]), .string("ABCD"))
+        XCTAssertEqual(libs.callPure("text.withoutEmoji", [.string("1\u{1F3FD}")]), .string("1\u{1F3FD}"))
     }
 
     func testTimeAndDateFormattingHelpersAndThreadSafety() {
@@ -276,4 +294,66 @@ final class LibraryStandardHelpersTests: XCTestCase {
         }
         XCTAssertEqual(mismatches, 0)
     }
+
+    #if !canImport(Darwin)
+    func testDateTimeNamesTheDaysAroundToday() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let now = Date(timeIntervalSince1970: 1_793_520_000)
+        for (locale, expected) in [
+            ("en_GB", ["30 Oct 2026 at 00:00", "Yesterday at 00:00", "Today at 00:00", "Tomorrow at 00:00", "3 Nov 2026 at 00:00"]),
+            ("de_DE", ["Vorgestern, 00:00", "Gestern, 00:00", "Heute, 00:00", "Morgen, 00:00", "Übermorgen, 00:00"]),
+            ("ja_JP", ["一昨日 0:00", "昨日 0:00", "今日 0:00", "明日 0:00", "明後日 0:00"]),
+        ] {
+            func formatter(_ time: DateFormatter.Style) -> DateFormatter {
+                let f = DateFormatter()
+                f.locale = Locale(identifier: locale)
+                f.timeZone = zone
+                f.dateStyle = .medium
+                f.timeStyle = time
+                return f
+            }
+            let full = formatter(.short), day = formatter(.none)
+            let shown = [1_793_332_800, 1_793_419_200, 1_793_505_600, 1_793_595_600, 1_793_682_000].map { seconds -> String in
+                let date = Date(timeIntervalSince1970: seconds)
+                return LoomStandardLibrary.namingNearDay(date, writtenAs: day.string(from: date), in: full.string(from: date), now: now, locale: full.locale, timeZone: zone)
+            }
+            XCTAssertEqual(shown, expected, locale)
+        }
+        let day = LoomStandardLibrary.clockFormatter(includeDate: true)
+        day.timeStyle = .none
+        for (offset, isNamed) in [(0.0, true), (-86_400 * 10, false)] {
+            let seconds = Date().timeIntervalSince1970 + offset
+            let text = try XCTUnwrap(libs.callPure("format.dateTime", [.double(seconds)]).asString)
+            XCTAssertEqual(text.contains(day.string(from: Date(timeIntervalSince1970: seconds))), !isNamed, text)
+        }
+    }
+
+    func testDateTimeNamesTheDaysAroundAClockChangeThatSkipsMidnight() throws {
+        for (name, month, day) in [("America/Nuuk", 3, 29), ("Africa/Cairo", 4, 24), ("Asia/Beirut", 3, 29), ("America/Havana", 3, 8), ("America/Santiago", 9, 6), ("Atlantic/Azores", 3, 29), ("Europe/Berlin", 3, 29)] {
+            let zone = try XCTUnwrap(TimeZone(identifier: name))
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
+            func formatter(_ time: DateFormatter.Style) -> DateFormatter {
+                let f = DateFormatter()
+                f.locale = Locale(identifier: "en_US")
+                f.timeZone = zone
+                f.dateStyle = .medium
+                f.timeStyle = time
+                return f
+            }
+            let full = formatter(.short), written = formatter(.none)
+            func shown(_ offset: Int, now: Int) throws -> String {
+                let date = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: month, day: day + offset, hour: 15)))
+                let clock = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: month, day: day + now, hour: 18)))
+                return LoomStandardLibrary.namingNearDay(date, writtenAs: written.string(from: date), in: full.string(from: date), now: clock, locale: full.locale, timeZone: zone)
+            }
+            XCTAssertTrue(try shown(0, now: 0).hasPrefix("Today"), name)
+            XCTAssertTrue(try shown(1, now: 0).hasPrefix("Tomorrow"), name)
+            XCTAssertTrue(try shown(-1, now: 0).hasPrefix("Yesterday"), name)
+            XCTAssertTrue(try shown(0, now: 1).hasPrefix("Yesterday"), name)
+            XCTAssertTrue(try shown(1, now: 1).hasPrefix("Today"), name)
+            XCTAssertFalse(try shown(3, now: 0).contains("day"), name)
+        }
+    }
+    #endif
 }

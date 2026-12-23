@@ -4,6 +4,7 @@ import CLoomHost
 import LoomCore
 
 private var screen: Screen?
+private var home: Screen?
 private var pendingAckSeq: UInt64 = 0
 
 private func readImeText() -> String {
@@ -25,7 +26,7 @@ private func syncField(_ field: Field?, restart: Bool) {
     var flags: UInt32 = 0
     if Field.multiline(element) { flags |= 1 }
     if element.kind == .searchField { flags |= 2 }
-    if element.style.secure { flags |= 4 }
+    if element.style.secure || KeyEntry.holds(element) { flags |= 4 }
     if element.style.onTap != nil || element.kind == .searchField { flags |= 8 }
     if screen?.hasMultipleFields == true { flags |= 16 }
     let sel = field.editor.utf16Selection
@@ -48,24 +49,43 @@ private func syncField(_ field: Field?, restart: Bool) {
 @_cdecl("loom_android_start")
 public func start() -> Bool {
     do {
-        let path = FileManager.default.fileExists(atPath: "demo/android-ime.loom")
-            ? "demo/android-ime.loom"
-            : "fixtures/settings.root.loom"
-        let loaded = try Screen(Options([path]))
-        loaded.emitted = { name, args in
-            let summary = args.isEmpty ? name : "\(name) \(args.map(\.text).joined(separator: " "))"
-            loom_android_log(summary)
+        if FileManager.default.fileExists(atPath: "demo/android-ime.loom") {
+            screen = try attach(Screen(Options(["demo/android-ime.loom"])))
             return true
         }
-        loaded.onFieldSync = { field, restart in
-            syncField(field, restart: restart)
+        let base = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let screens = try DemoScreens.list(base)
+        let made = try attach(Screen(Options(["demo/home.loom"]), state: ["screens": DemoScreens.value(screens)]))
+        made.emitted = { name, args in
+            guard name == "open", let index = args.first?.asInt, screens.indices.contains(index) else { return false }
+            do {
+                screen = try attach(Screen(Options([screens[index].file.path])))
+            } catch {
+                loom_android_log(String(describing: error))
+                home?.show(["problem": .string("\(error)")])
+            }
+            loom_host_redraw()
+            return true
         }
-        screen = loaded
+        home = made
+        screen = made
         return true
     } catch {
         loom_android_log(String(describing: error))
         return false
     }
+}
+
+private func attach(_ loaded: Screen) -> Screen {
+    loaded.emitted = { name, args in
+        let summary = args.isEmpty ? name : "\(name) \(args.map(\.text).joined(separator: " "))"
+        loom_android_log(summary)
+        return true
+    }
+    loaded.onFieldSync = { field, restart in
+        syncField(field, restart: restart)
+    }
+    return loaded
 }
 
 @_cdecl("loom_android_frame")
@@ -74,23 +94,42 @@ public func frame(_ width: Float, _ height: Float, _ scale: Float, _ time: Doubl
 }
 
 @_cdecl("loom_android_tap")
-public func tap(_ x: Float, _ y: Float) {
+public func tap(_ x: Float, _ y: Float, _ clicks: UInt32) {
     let point = CGPoint(x: Double(x), y: Double(y))
-    screen?.down(point, button: 0, clicks: 1, modifiers: 0)
-    screen?.up(point, button: 0, clicks: 1, modifiers: 0)
+    screen?.down(point, button: 0, clicks: Int(clicks), modifiers: 0)
+    screen?.up(point, button: 0, clicks: Int(clicks), modifiers: 0)
     screen?.exit()
 }
 
+@_cdecl("loom_android_hold_delay")
+public func holdDelay(_ x: Float, _ y: Float) -> Double {
+    screen?.holdDelay(CGPoint(x: Double(x), y: Double(y))) ?? -1
+}
+
+@_cdecl("loom_android_hold")
+public func hold(_ x: Float, _ y: Float) {
+    screen?.hold(CGPoint(x: Double(x), y: Double(y)))
+}
+
 @_cdecl("loom_android_scroll")
-public func scroll(_ x: Float, _ y: Float, _ dy: Float) {
-    screen?.scroll(CGPoint(x: Double(x), y: Double(y)), dx: 0, dy: Double(dy), precise: true)
+public func scroll(_ x: Float, _ y: Float, _ dx: Float, _ dy: Float) -> Bool {
+    let moved = screen?.scroll(CGPoint(x: Double(x), y: Double(y)), dx: Double(dx), dy: Double(dy), precise: true) ?? false
     screen?.exit()
+    return moved
 }
 
 @_cdecl("loom_android_back")
 public func back(_ release: Bool) -> Bool {
-    guard let screen, screen.editing else { return false }
-    if release { screen.key("escape", modifiers: 0) }
+    guard let current = screen else { return false }
+    if current.editing || current.painter.hostMenu != nil {
+        if release { current.key("escape", modifiers: 0) }
+        return true
+    }
+    guard let home, current !== home else { return false }
+    if release {
+        screen = home
+        loom_host_redraw()
+    }
     return true
 }
 

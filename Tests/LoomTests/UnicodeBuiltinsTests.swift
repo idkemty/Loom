@@ -38,6 +38,7 @@ final class UnicodeBuiltinsTests: XCTestCase {
         XCTAssertEqual(try run("fromCodepoints([128077, 55296])", [""]), [.null])
         XCTAssertEqual(try run("fromCodepoints([-1])", [""]), [.null])
         XCTAssertEqual(try run("fromCodepoints([\"a\"])", [""]), [.null])
+        XCTAssertEqual(try run("fromCodepoints([true])", [""]), [.null])
         XCTAssertEqual(try run("fromCodepoints(v)", [""]), [.null])
     }
 
@@ -60,6 +61,18 @@ final class UnicodeBuiltinsTests: XCTestCase {
         XCTAssertEqual(try run("emojiWithSkinTone(v, fromCodepoints([127997]))", inputs), cases.map { .string($0.3) })
     }
 
+    func testSkinToneResultOverTheStringLimitIsNilBeforeItIsBuilt() throws {
+        let joiners = String(repeating: "\u{200D}", count: 64)
+        XCTAssertNil(LoomUnicode.withSkinTone(joiners, String(repeating: "a", count: VM.stringLimit)))
+        XCTAssertNil(LoomUnicode.withSkinTone("ab", String(repeating: "a", count: VM.stringLimit - 1)))
+        XCTAssertEqual(LoomUnicode.withSkinTone("ab", String(repeating: "a", count: VM.stringLimit - 2))?.utf8.count, VM.stringLimit)
+        XCTAssertEqual(LoomUnicode.withSkinTone("a\u{200D}b\u{200D}c", "xy"), "axy\u{200D}bxy\u{200D}c")
+        let doc = try LoomCompiler.compile("state out = 0\non run { out = emojiWithSkinTone(padStart(\"\", 64, fromCodepoints([8205])), padStart(\"\", 1000000, \"a\")) ?? \"nil\" }\nText(\"\")")
+        let runtime = LoomRuntime(document: doc)
+        _ = runtime.handle("run")
+        XCTAssertEqual(runtime.value(of: "out"), .string("nil"))
+    }
+
     func testStringLiteralsKeepCombiningScalarsAfterTheOpeningQuote() throws {
         let doc = try LoomCompiler.compile("state tones = [\"🏻\", \"🏽🏿\", \"\u{301}x\", \"\u{FE0F}\"]\nstate word = \"caf\u{65}\u{301}\"\nText(\"\u{FE0F}\" + \"🏽\")")
         let runtime = LoomRuntime(document: doc)
@@ -76,7 +89,6 @@ final class UnicodeBuiltinsTests: XCTestCase {
         XCTAssertThrowsError(try LoomCompiler.compile("state x = emojiWithSkinTone(\"a\")\nText(\"\")"))
     }
 
-    #if canImport(AppKit)
     func testGlyphCountTellsWhichEmojiTakeASkinTone() throws {
         XCTAssertEqual(LoomTextMeasure.glyphCount(""), 0)
         XCTAssertEqual(LoomTextMeasure.glyphCount("👍🏻"), 1)
@@ -89,6 +101,15 @@ final class UnicodeBuiltinsTests: XCTestCase {
         XCTAssertEqual(runtime.value(of: "out"), .list([.bool(true), .bool(true), .bool(false), .bool(false), .bool(false)]))
     }
 
+    func testOnlySequencesWithAPictureOfTheirOwnCountAsOneGlyph() {
+        let joined = ["👨‍💻", "👩🏽‍💻", "🏃🏻‍♀️", "👩🏻‍❤️‍👨🏿", "🧑🏻‍🤝‍🧑🏿", "🤝🏽", "🫱🏻‍🫲🏿", "🏴‍☠️", "🇺🇸", "1️⃣", "🏻", "é"]
+        XCTAssertEqual(joined.filter { LoomUnicode.glyphCount($0) != 1 }, [])
+        let loose = ["👨🏻‍👩🏻‍👧", "👩🏻‍👦", "🐻🏻‍❄️", "👁️🏻‍🗨️", "🧑🏻‍🤝🏻‍🧑🏻", "a🏻", "👍👍", "ok"]
+        XCTAssertEqual(loose.filter { LoomUnicode.glyphCount($0) < 2 }, [])
+        XCTAssertEqual(LoomUnicode.glyphCount("Hi 👋🏽 e\u{301}"), 6)
+    }
+
+    #if canImport(AppKit)
     func testRightToLeftReadsTheFirstGlyphRunsDirection() throws {
         XCTAssertTrue(LoomTextMeasure.rightToLeft("عرض المزيد"))
         XCTAssertTrue(LoomTextMeasure.rightToLeft("שלום עולם"))

@@ -61,6 +61,63 @@ final class InlineForTests: XCTestCase {
         XCTAssertEqual(runtime.value(of: "flag"), .bool(false))
     }
 
+    func testLocalsOfAFoldedBranchEndWithTheBranch() throws {
+        let doc = try LoomCompiler.compile(#"""
+        state total = 0
+        VStack {
+            inline for item in [["big": true]] {
+                Button("Go") {
+                    if item.big {
+                        let step = 10
+                        total += step
+                    }
+                    let extra = 1
+                    total += extra
+                }.id("go")
+            }
+        }
+        """#)
+        let runtime = LoomRuntime(document: doc)
+        _ = runtime.flush()
+        let button = try XCTUnwrap(find("go", in: runtime))
+        runtime.perform(action: try XCTUnwrap(button.style.onTap), on: button)
+        _ = runtime.flush()
+        XCTAssertEqual(runtime.value(of: "total"), .int(11))
+    }
+
+    func testAFoldedBranchMayCallAnActionFunction() throws {
+        let doc = try LoomCompiler.compile(#"""
+        state flag = false
+        state log = []
+        func note(text) { log.append(text) }
+        component Row(value, id) {
+            Button("Go") {
+                if value != nil {
+                    let before = value
+                    value = !value
+                    note("\(id) was \(before)")
+                } else {
+                    note("\(id) has no value")
+                }
+                let last = "after \(id)"
+                log.append(last)
+            }.id(id)
+        }
+        VStack {
+            inline for r in [["id": "a", "value": $flag], ["id": "b"]] { Row(value: r.value, id: r.id) }
+        }
+        """#)
+        let runtime = LoomRuntime(document: doc)
+        _ = runtime.flush()
+        for id in ["a", "b"] {
+            let button = try XCTUnwrap(find(id, in: runtime))
+            runtime.perform(action: try XCTUnwrap(button.style.onTap), on: button)
+            _ = runtime.flush()
+        }
+        XCTAssertEqual(runtime.value(of: "flag"), .bool(true))
+        XCTAssertEqual(runtime.value(of: "log")?.text, "[a was false, after a, b has no value, after b]")
+    }
+
     func testSeparatorsFollowRowsHiddenAtRunTime() throws {
         let doc = try LoomCompiler.compile(#"""
         state showFirst = false

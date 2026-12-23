@@ -7,7 +7,7 @@ Pointer actions, feedback, key routing, focus, text input, list selection and dr
 ## Rules
 
 1. Action modifiers run a block: `.onTap { … }`, `.onDoubleTap`, `.onLongPress`, `.onHover`, `.onDrag`, `.onMagnify`, `.onRotate`, `.onPress`, `.onScroll`, `.onSwipe`, `.onMenu`, `.onLink`, `.onChange`, `.onDrop`. Blocks read the table values as plain names.
-2. The deepest view with a handler under the pointer gets the event; `.disabled(true)` turns a view's handlers off.
+2. The deepest view with a handler under the pointer gets the event; `.disabled(true)` turns a view's handlers off (see `disabled`).
 3. Keys go to the focused control first (Space and Return activate it, arrows move a slider), then to a focused text field, then to the document's `on key(name, modifiers)`.
 4. `on key` receives keys only when no text field has focus. Use `on fieldKey` for keys typed into fields in the app's screens and add-ons.
 5. Tab and Shift-Tab traverse buttons, tappable views, toggles, sliders and text fields in document order. Escape clears focus. Each enclosing scroll view reveals a focused button.
@@ -126,7 +126,7 @@ Gestures that start over no handler and their momentum scroll normally. Document
 During a view's `onDrag` or `onPress`, pinches or rotations anywhere in the window go to its own `onMagnify` or `onRotate`, so a lifted item can scale mid-drag.
 `onMagnify` gets `magnification` (change since the previous event, as `NSEvent.magnification`: scale by `1 + magnification`) and `ended`.
 `onRotate` gets `degrees` (change since the previous event, counterclockwise positive) and `ended`. `ended` is true on the final event.
-Both get `x`, `y` in view coordinates and `cancelled`, true on the final event if the system cancelled the gesture (`ended` is also true).
+Both get `x`, `y` in view coordinates and `cancelled`, true on the final event if the system cancelled it or the view left its window (`ended` is also true).
 Both are opt-in, run alongside `onDrag` on the same view, never tap and update without animation.
 `loomc test` cannot send these gestures. Put the work in a `func` or `on` handler and test it with `handle`.
 
@@ -208,7 +208,7 @@ A click that reveals a spoiler in a `Text` inside the view runs the handler once
 
 ### disabled
 
-`disabled(cond)`: dims a control and turns its handlers off; a disabled `Button` does not hover, press or tap, and tests report it as `element(id).disabled`.
+`disabled(cond)`: dims a control and turns its handlers off. Only `onTap` still runs, so a screen can say why it is off, but not on a `Button`. Tests read `element(id).disabled`.
 
 ### hitThrough
 
@@ -337,9 +337,9 @@ Host only. `on swipe(direction)` runs on a three-finger swipe anywhere in the wi
 
 Tab and Shift-Tab move focus through buttons, tappable views, toggles, sliders and enabled text fields in document order, with a focus ring; Space or Return activates the focused control, the arrows move a focused slider, and Escape clears focus. A host can focus a field with `ui.focus(id)`; tests use `focus("id")`.
 
-In `ViewThatFits`, Tab and Shift-Tab visit only the chosen alternative's controls.
+Tab and Shift-Tab visit only the chosen `ViewThatFits` alternative or selected `Pager` page.
+Switching alternatives or pages clears focus from controls in the outgoing one.
 `focusable(false)` excludes the view and its contents, like native controls outside the key-view order. See `focusable`.
-Inside a `Pager`, they visit only the selected page, and changing pages clears focus from a control on the outgoing page.
 
 ## Text input
 

@@ -16,7 +16,7 @@ final class TextMeasureTests: XCTestCase {
     func testMeasureEqualsShapeAttributedText() {
         for (fontValue, width, limit) in Self.fonts {
             let font = LoomTextMeasure.font(fontValue)
-            for text in Self.samples {
+            for text in Self.samples where limit != 1 || !text.contains("\n") {
                 let measured = LoomTextMeasure.measure(text, font: fontValue, maxWidth: width.isFinite && width < 1e10 ? .double(Double(width)) : nil, lineLimit: limit.map { .int($0) })
                 let attributed = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.textColor])
                 let legacy = TextSystem.shapeAttributedText(attributed, maxWidth: width, alignment: .leading, lineLimit: limit)
@@ -27,10 +27,57 @@ final class TextMeasureTests: XCTestCase {
         }
     }
 
+    func testLineLimitEndsTheLastLineAtAHardBreak() throws {
+        let font = LoomTextMeasure.font(.int(13))
+        var theme = LoomTheme.light
+        theme.nativeFonts["body"] = font
+        func width(_ text: String) -> CGFloat {
+            LoomTypesetter.lineWidth(CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font])))
+        }
+        for (text, limit, last) in [("Hi\nthere", 1, "Hi\u{2026}"), ("Hi\r\nthere", 1, "Hi\u{2026}"), ("a\nbb\nc", 2, "bb\u{2026}")] {
+            let attributed = NSAttributedString(string: text, attributes: [.font: font])
+            let shaped = try XCTUnwrap(TextSystem.shapeAttributedText(attributed, maxWidth: 300, alignment: .leading, lineLimit: limit))
+            XCTAssertEqual(shaped.lines.count, limit, text)
+            XCTAssertEqual(LoomTypesetter.lineWidth(try XCTUnwrap(shaped.lines.last)), width(last), accuracy: 0.5, text)
+
+            for modifier in ["font(size: 13)", "font(.body)"] {
+                let document = try LoomCompiler.compile("""
+                state value = ""
+                Text(value).\(modifier).lineLimit(\(limit)).frame(width: 300).id("t")
+                """)
+                let view = LoomView(document: document, theme: theme, initialState: ["value": .string(text)], frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+                view.shapesOffMain = false
+                view.updateNow()
+                let box = try XCTUnwrap(view.element(id: "t")?.textLayout as? TextBox)
+                XCTAssertEqual(box.lines.count, limit, "\(modifier) \(text)")
+                XCTAssertEqual(LoomTypesetter.lineWidth(try XCTUnwrap(box.lines.last)), width(last), accuracy: 0.5, "\(modifier) \(text)")
+            }
+        }
+    }
+
+    func testContainerSizeAppliesTheKerningOfTheFont() throws {
+        func width(_ font: Value) throws -> Double {
+            try XCTUnwrap(LoomTextMeasure.containerValue("abcdefgh", font: font, maxWidth: nil).asList?.first?.asDouble)
+        }
+        let plain = try width(["size": 13])
+        let kerned = try width(["size": 13, "kern": 4])
+        XCTAssertGreaterThan(kerned - plain, 27)
+    }
+
+    func testMeasuringALabelWithALineBreakLeavesRoomForAllOfIt() {
+        for label in ["x\ny Grape", "Star\nof the North"] {
+            let whole = LoomTypesetter.lineWidth(LoomTypesetter.line(label, font: LoomTextMeasure.font(.int(13))))
+            for source in [Value.string(label), .list([.record(["text": .string(label)])])] {
+                XCTAssertEqual(LoomTextMeasure.measure(source, font: .int(13), maxWidth: .int(160), lineLimit: .int(1)), [Double(ceil(whole)), 16, 1], label)
+                XCTAssertEqual(LoomTextMeasure.measure(source, font: .int(13), maxWidth: .int(160), lineLimit: .int(1), exact: true)[0], Double(whole), accuracy: 0.001, label)
+            }
+        }
+    }
+
     func testFontRecordMatchesThemeFonts() {
         let rounded = LoomTextMeasure.font(.record(["size": .int(12), "weight": .string("semibold"), "design": .string("rounded")]))
         XCTAssertEqual(rounded.fontName, LoomTheme.light.font(FontSpec(size: 12, weight: "semibold", design: FontSpec.designCode(.string("rounded")))).fontName)
-        XCTAssertEqual(LoomTextMeasure.font(.int(13)), NSFont.systemFont(ofSize: 13))
+        XCTAssertEqual(LoomTextMeasure.font(.int(13)), LoomFont.systemFont(ofSize: 13))
     }
 
     func testDocumentReadsMeasureInARenderedView() throws {
@@ -54,6 +101,12 @@ final class TextMeasureTests: XCTestCase {
         XCTAssertEqual(texts["h"], Value.double(expected[1]).text)
         XCTAssertEqual(texts["n"], "1")
         XCTAssertEqual(texts["empty"], "0")
+    }
+
+    func testClustersNameTheFontThatDrawsThem() {
+        let font = LoomFont.systemFont(ofSize: 15), names = LoomTextMeasure.clusters("a漢", font: font, maxWidth: .greatestFiniteMagnitude, lineLimit: nil).map(\.fontName)
+        XCTAssertEqual(names.first, CTFontCopyPostScriptName(font) as String)
+        XCTAssertEqual(Set(names).count, 2)
     }
 
     func testClustersCoverLigaturesEmojiArabicAndTheTruncationToken() {
@@ -164,7 +217,7 @@ final class TextMeasureTests: XCTestCase {
         let measured = LoomTextMeasure.measure("UQAR EBVW", font: .record(["size": .double(11.5), "name": .string("Menlo-Regular")]), maxWidth: nil, lineLimit: nil)
         let legacy = TextSystem.shapeAttributedText(NSAttributedString(string: "UQAR EBVW", attributes: [.font: NSFont(name: "Menlo-Regular", size: 11.5)!]), maxWidth: .greatestFiniteMagnitude, alignment: .leading)!
         XCTAssertEqual(measured[0], Double(legacy.size.width), accuracy: 0.01)
-        XCTAssertEqual(LoomTextMeasure.font(.record(["size": .int(13), "name": .string("NoSuchFont-Regular")])), NSFont.systemFont(ofSize: 13))
+        XCTAssertEqual(LoomTextMeasure.font(.record(["size": .int(13), "name": .string("NoSuchFont-Regular")])), LoomFont.systemFont(ofSize: 13))
     }
 
     func testClustersMatchTheGlyphsARenderedTextDraws() throws {

@@ -76,10 +76,10 @@ Source paths below are relative to the repository root.
 | Tiled JSON import (used by the compiler) | `LoomTiledImport` | `Sources/LoomTiledImport` |
 | Asset records and runtime libraries | `LoomCore` | `Sources/LoomCore/GameValues.swift`, `Library.swift` |
 | Asset syntax, physics and scene code generation, file imports | `LoomCompiler` | `Sources/LoomCompiler/GameCodegen.swift`, `Codegen.swift`, `Codegen3D.swift`, `Modules.swift` |
-| 2D game runtime and rigid-body solver | `Loom2D` | `Sources/Loom2D/Game2D.swift`, `GameQueries2D.swift`, `PhysicsPlugin.swift`, `Geometry.swift` |
+| 2D game runtime and rigid-body solver | `Loom2D` | `Sources/Loom2D/Game2D.swift`, `PhysicsPlugin.swift`, `Portable/World.swift`, `Portable/GameQueries2D.swift`, `Portable/Camera2D.swift`, `Portable/Controllers2D.swift`, `Portable/Tiles2D.swift`, `Portable/Geometry.swift` |
 | 3D game runtime and rigid-body solver | `Loom3D`, `Loom3DPhysics` | `Sources/Loom3D/Game3D.swift`, `Physics3D.swift`, `ScenePlugin.swift`, `Sources/Loom3DPhysics` |
 | Game core gallery | `LoomTools` | `Sources/LoomTools/Gallery/GalleryGameCore.swift` |
-| Tests | `LoomGameTests`, `Loom2DTests`, `Loom3DTests` | `Tests/LoomGameTests`, `Tests/Loom2DTests/GameCoreTests.swift`, `Tests/Loom3DTests/GameCore3DTests.swift` |
+| Tests | `LoomGameTests`, `Loom2DPortableTests`, `Loom2DTests`, `Loom3DTests` | `Tests/LoomGameTests`, `Tests/Loom2DTests/GameCoreTests.swift`, `Tests/Loom3DTests/GameCore3DTests.swift` |
 
 ## Game loop
 
@@ -153,14 +153,36 @@ tilemap level(tileset: "tiles", tile: 16, legend: ["#": 0, "=": 2, "/": 4, "^": 
 tilemap castle(tiled: "castle.tmj")
 ```
 
-- `tileset:` names a `pixels` declaration or an image, `tile:` the tile size in pixels, `columns:`, `margin:`, `spacing:` describe an image atlas. `legend:` maps characters to 0-based tile indexes; `.` and space are empty.
+- `tileset:` names a `pixels` declaration or an image, `tile:` the tile size in pixels, `columns:` (1…4096), `margin:` and `spacing:` (0…1024 pixels) describe an image atlas. `legend:` maps characters to 0-based tile indexes; `.` and space are empty, and blank rows count; only a blank last line before the closing quotes is dropped.
 - `collision:` gives tiles `.solid`, `.oneWay` (pass from below, stand on top, drop through with down + jump), `.slopeRight` (rises to the right), `.slopeLeft` or `.none`. `triggers:` makes tiles sensors whose id is the trigger name (`on sensor("spikes", "hero")`). `markers:` are objects, not tiles: `p2d.objects("coin")` lists them as `["x":, "y":, "w":, "h":, "type":, "name":, "id":, "props":]` in container points.
 - `layers: ["back": """…""", "ground": """…"""]` stacks several grids; `collides: ["ground"]` limits colliders to some layers.
-- `tiled:` imports a Tiled JSON map (`.tmj`/`.json` file next to the document, or the JSON inline): orthogonal tile layers (CSV, or base64 data uncompressed or zlib-compressed, flip flags), object layers, embedded tilesets with `collision`/`solid`/`oneWay` properties or a tile `type` (tiles and map objects use `class` when `type` is missing or empty), `trigger` properties and per-tile collision polygons and rectangles. gzip and zstd compression, infinite maps and external `.tsx` tilesets are rejected with an error. Parsing happens in the compiler (for plugins, the host's sandboxed compiler); the runtime only reads the compiled constant.
+- `tiled:` imports a Tiled JSON map (`.tmj`/`.json` file next to the document, or the JSON inline): orthogonal tile layers (CSV, or base64 data uncompressed, zlib- or gzip-compressed, flip flags), object layers, embedded tilesets with `collision`/`solid`/`oneWay` properties or a tile `type` (tiles and map objects use `class` when `type` is missing or empty), `trigger` properties and per-tile collision polygons, rectangles and ellipses (as inscribed octagons). zstd compression, infinite maps and external `.tsx` tilesets are rejected with an error. Parsing happens in the compiler (for plugins, the host's sandboxed compiler); the runtime only reads the compiled constant.
 - `Tilemap("level", scale: 2, layer: "ground", collidesWith: […], friction: 0.6, draw: ["back", "ground"], collide: true)` places the map inside `Physics`. Its frame is the map size × `scale`.
+- Tiled collision polygons use a convex hull by default. To keep notches and cutouts, set the Boolean custom property `preserveConcavity` to `true` on the **tile** in the tileset. Use simple outlines in either winding order, without holes or self-intersections. The importer splits each outline into convex pieces, rotates them around the object origin in pixels and clips them to the tile. It accepts up to 256 input points and 50 corners after removing repeated and straight-through points. The resulting colliders must fit 8 polygons per tile, each with at most 8 vertices; simplify the outline if the compiler reports too many pieces.
 - Colliders: solid tiles merge greedily into rectangles per 16 × 16 chunk, one-way tiles into thin strips, slopes and custom shapes into convex polygons; each chunk is one static body. `p2d.tile(x, y, layer?)` reads the tile under a point (legend index + 1, or the Tiled gid; 0 is empty) and `p2d.setTile(x, y, tile, layer?)` writes one in the same numbering, rebuilding only that chunk's colliders and bitmap.
 - Rendering: each visible 16 × 16 chunk is drawn once into one bitmap layer and cached; chunks outside the camera are culled, with at most 6 new chunks drawn per frame and at most 48 / 160 / 512 cached chunk bitmaps (untrusted / user / app). Unflipped tiles draw directly into their destination rectangles. Tiled flip flags use a per-tile orientation transform.
-- Limits: 4096 tiles per side, 1 M cells over all layers, 16 layers, 32 tilesets, 4096 objects, 8 MB of Tiled JSON.
+- Limits: 4096 tiles per side, 1024 × 1024 pixels and 8 collision shapes per tile, 1 M cells over all layers, 16 layers, 32 tilesets, 4096 objects, 8 MB of Tiled JSON. Tiled atlases have the `columns:`, `margin:` and `spacing:` ranges above.
+
+### External Tiled JSON tilesets in Swift
+
+`LoomTiledImport` can import a map and its tilesets from memory. Pass the map as `String` or `Data`, its path within a virtual resource root, and a dictionary of JSON tileset bytes keyed by normalized paths from that root:
+
+```swift
+import Foundation
+import LoomTiledImport
+
+let level = try LoomTiled.parse(mapData, mapPath: "maps/level.tmj", externalTilesets: [
+    "sets/forest.tsj": forestData
+])
+```
+
+A map entry `{"firstgid":17,"source":"../sets/forest.tsj"}` uses the map's `firstgid` and resolves the source relative to `maps/level.tmj`. If `forest.tsj` declares `"image":"../art/trees.png"`, the resulting `LoomTileset.image` is `art/trees.png`. Embedded atlas paths in this mode are relative to the map. The importer never opens files, fetches URLs or loads images. It does not search by basename.
+
+Use `/` in dictionary keys. References accept `/`, `\`, `.` and `..` within the root. Absolute paths, drive names, URLs, control characters, empty components and directory references are invalid. Both input and resolved paths must fit 256 UTF-8 bytes. The map and all referenced tileset documents together must fit `LoomTiled.maxBytes` (8 MiB); repeated references count each time, unused dictionary entries do not. The 32-tileset limit includes embedded sets.
+
+Supply standalone `.tsj` or `.json` tilesets with `tilewidth` and `tileheight` and, if present, `type` set to `tileset`. The map reference contains only `firstgid` and `source`; the external document cannot supply either. Tileset dimensions, counts and IDs must be integers. Atlas geometry, tile properties and collision objects use the embedded tileset parser. XML `.tsx`, image collections and nested references are not supported.
+
+The original `LoomTiled.parse(_:)` overloads and the `tiled:` compiler path still require embedded tilesets and keep only the atlas basename.
 
 ## Sprites
 
@@ -196,7 +218,7 @@ Sprite("heroSheet").offset(x: 40, y: 100)
 ## Pathfinding
 
 - `p2d.path(x1, y1, x2, y2, diagonal?)` runs A* over the first `Tilemap`'s blocked grid (solid, slope and custom collision tiles block) and returns the smoothed path as `[[x, y], …]` tile centres in container points, or nil. Diagonal moves never cut corners. For a horizontal or vertical visibility check, the smoother scans the matching row or column span, including both endpoints. Once a path query builds the blocked grid, a tile edit refreshes just that cell using the collision layers. The search budget is 65 536 expanded cells for untrusted documents; `LoomGridPathfinder` reuses its buffers, so repeated queries don't allocate.
-- `.navmesh()` on 3D nodes adds their top faces (boxes and planes exactly, other meshes their bounding box top) to the scene's navmesh; faces that share edges or touch within 5 cm connect, steps up to 0.35 units count as connected. `g3d.navPath(x1, y1, z1, x2, y2, z2)` returns the funnel-smoothed corner list, `g3d.navNearest(x, y, z)` the closest point on the mesh, and `g3d.navigate(id, x, y, z, speed?)` walks a `.body3d(.character)` along the path on physics steps and fires `on arrive3d(id)`; `g3d.walk` cancels it. Moving a `.navmesh()` node rebuilds the mesh and its component labels.
+- `.navmesh()` on 3D nodes adds their top faces (boxes and planes exactly, other meshes their bounding box top) to the scene's navmesh; faces that share edges or touch within 5 cm connect, steps up to 0.35 units count as connected. Where the step varies along a shared edge, only the span within that height limit is available for crossing. A single point of contact is not a crossing. `g3d.navPath(x1, y1, z1, x2, y2, z2)` returns the funnel-smoothed corner list, `g3d.navNearest(x, y, z)` the closest point on the mesh, and `g3d.navigate(id, x, y, z, speed?)` walks a `.body3d(.character)` along the path on physics steps and fires `on arrive3d(id)`; `g3d.walk` cancels it. Moving a `.navmesh()` node rebuilds the mesh and its component labels.
 
 ## Write your own physics in Loom
 
@@ -287,6 +309,6 @@ The Loom Demo page Loom3D → Flight puts these together. Tests: `Tests/Loom3DTe
 - Collision needs both directions: each shape's layer must be in the other's `collidesWith`. Up to 29 named layers in 2D and 27 in 3D; names not listed in `layers:` take the next free bit, so list them to keep bit order stable.
 - Character controllers cast only against their `collidesWith` layers; a layer they don't list is walked through.
 - Asset declarations (`pixels`, `tilemap`, `spritesheet`) are top-level constants: they can't depend on state. Edit tiles at run time with `p2d.setTile`.
-- Tiled import accepts orthogonal, finite maps only; gzip- or zstd-compressed layer data and external `.tsx` tilesets are compile errors (zlib is accepted). The `tiled:` file is read from next to the document when it compiles, so a changed map needs a recompile.
-- Asset limits: 4096 tiles per side, 1 M cells over all layers, 16 layers, 32 tilesets, 4096 objects, 8 MB of Tiled JSON, `pixels` up to 512 × 512 and 60 colours. The compiler rejects assets over them; values reaching the runtime are clamped again. Run-time budgets: 65 536 A* expansions for untrusted documents, 32 navmesh agents, at most 6 new tile chunks drawn per frame.
+- Tiled import accepts orthogonal, finite maps only; zstd-compressed layer data and external `.tsx` tilesets are compile errors (zlib and gzip are accepted where zlib is available). A gzip layer must contain one complete member with exactly four bytes per cell after decompression. Optional header fields are skipped within the input bounds, the header checksum (when present), CRC32 and uncompressed size are checked, and trailing data is rejected. The `tiled:` file is read from next to the document when it compiles, so a changed map needs a recompile.
+- Asset limits: 4096 tiles per side, 1024 × 1024 pixels and 8 collision shapes per tile, 1 M cells over all layers, 16 layers, 32 tilesets, 4096 objects, 8 MB of Tiled JSON, `pixels` up to 512 × 512 and 60 colours. The compiler rejects assets over them; values reaching the runtime are clamped again. Run-time budgets: 65 536 A* expansions for untrusted documents, 32 navmesh agents, at most 6 new tile chunks drawn per frame.
 - Coordinates: 2D games use container points with Y down (`p2d.objects`, `p2d.path`, `on tap` get world coordinates when a camera is set); 3D games use world units with Y up.

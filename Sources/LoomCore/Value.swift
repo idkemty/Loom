@@ -49,9 +49,16 @@ public enum Value: Hashable {
         return value
     }
 
+    public var asCoordinate: CGFloat? {
+        guard let value = asDouble, !value.isNaN else { return nil }
+        return CGFloat(max(-LoomRuntimeLimits.coordinate, min(LoomRuntimeLimits.coordinate, value)))
+    }
+
     @inlinable
     public var asFiniteFloat: Float? {
-        asFiniteDouble.map(Float.init)
+        guard let value = asFiniteDouble else { return nil }
+        let narrowed = Float(value)
+        return narrowed.isFinite ? narrowed : nil
     }
 
     @inlinable
@@ -90,7 +97,7 @@ public enum Value: Hashable {
         case let .bool(b): return b ? "true" : "false"
         case let .int(i): return String(i)
         case let .double(d):
-            if d.rounded() == d, abs(d) < 1e15 { return String(Int(d)) }
+            if d.rounded() == d, abs(d) < 9.2e18 { return String(Int(d)) }
             return String(d)
         case let .string(s): return s
         case let .spans(s): return s.string
@@ -262,7 +269,17 @@ public struct SlotSet: Hashable {
             let otherIndex = word - otherFirst + 1
             if otherIndex >= 1 && otherIndex < other.overflowRun.count { out.overflowRun[index] &= ~other.overflowRun[otherIndex] }
         }
+        out.trimOverflowRun()
         return out
+    }
+
+    private mutating func trimOverflowRun() {
+        while overflowRun.count > 1, overflowRun.last == 0 { overflowRun.removeLast() }
+        while overflowRun.count > 1, overflowRun[1] == 0 {
+            overflowRun.remove(at: 1)
+            overflowRun[0] += 1
+        }
+        if overflowRun.count == 1 { overflowRun = [] }
     }
 
     public func isOnly(_ slot: Int) -> Bool {

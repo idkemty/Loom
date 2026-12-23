@@ -44,10 +44,19 @@ state to its renderer. Frame batches contain only changed presentation values.
   samples the previous track at commit time, even after skipped frames.
   Omit timing for an immediate update, including reduced motion.
 - Completion receives `true` on success and `false` on cancellation, invalid
-  input or supersession. Callbacks run after presentation updates and can
-  commit another transaction. Commits made by a synchronous layer observer
-  during rendering run after the current batch returns. Release captures that would keep an active
-  timeline alive indefinitely.
+  input or supersession. Each transaction delivers its changed values, then
+  its completions, before starting the next transaction. This also applies
+  to rejected transactions and changes that need no rendering.
+- A renderer, binding observer or completion can call `commit` or `advance`.
+  The transaction builder runs immediately, but the timeline applies the work
+  in submission order after the current delivery. For example, if rendering
+  queues B and the first completion queues C, the remaining completions still
+  see A's presentation, then B runs before C. The outermost call drains the
+  queue before returning. Do not rely on a nested call updating state inline.
+- `remove` detaches the handle and stops its active tracks immediately, even
+  inside a renderer. Their cancellation callbacks join the same queue as a
+  group. Writes still waiting for that handle fail when applied. Release
+  captures that would keep an active timeline alive indefinitely.
 - Use named timing, cubic Bézier or the same spring curves available through
   `LoomCore.LoomCurve`. Optional keyframes give intermediate scalar values at
   strictly increasing fractions between zero and one. The timing function
@@ -59,6 +68,40 @@ state to its renderer. Frame batches contain only changed presentation values.
   `LoomAnimationTimeline(render: renderer.render)`. The adapter disables implicit
   actions. Existing navigation uses the shared basic transition plan and
   submits native animations once. Avoid mixing the two paths on one property.
+
+## Timing individual intervals
+
+To pause, jump to 20, ease up to 80 and coast back to 60 in one track:
+
+```swift
+let marker = timeline.makeLayer()
+let motion = LoomAnimationTiming(kind: .timing("linear"), duration: 2, delay: 0)
+timeline.commit(at: 1) {
+    $0.set(marker, .positionX, to: 60, timing: motion, keyframes: [
+        .init(time: 0.25, value: 20), .init(time: 0.75, value: 80)
+    ], segments: [.hold, .eased(.easeIn), .linear])
+}
+```
+
+The first interval starts at the presentation sampled at commit time. The
+last ends at `to`. Supply one `StrokeKeyframes.Segment` per interval, so two
+interior keys need three entries and no interior keys need one. Omit
+`segments` for all-linear interpolation. A count mismatch, including an
+explicit empty array, fails the write without replacing a running track.
+
+The track timing maps elapsed time to progress first. A linear track makes
+key times fractions of the duration after the delay. A spring can cross the
+same key repeatedly. Each sample selects its interval from that progress:
+
+- `.hold` keeps the left value until the right key, then takes the right value.
+- `.linear` interpolates proportionally and extrapolates beyond the outer keys.
+- `.eased` applies a `StrokeKeyframes.Easing` to the fraction within the
+  interval. Input outside the interval stops at the endpoint. Bézier output
+  may overshoot; only opacity is constrained to 0...1.
+
+Interruptions use the same sampling rules even if no frame was drawn at the
+interruption time. Reaching the destination during a spring excursion does
+not complete the track early.
 
 ## Reproduce the offscreen comparison
 

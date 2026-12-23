@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 import LoomCore
 import LoomCompiler
@@ -34,7 +33,7 @@ struct Sample {
     }
 }
 
-final class Frames: ObservableObject {
+enum Frames {
     static var count = 0
 }
 
@@ -286,6 +285,7 @@ func hitBench() {
 if args.count >= 2, args[1] == "rows" {
     rowsBench(count: args.count >= 3 ? Int(args[2]) ?? 400 : 400, iterations: args.count >= 4 ? Int(args[3]) ?? 10 : 10, variant: args.count >= 5 ? args[4] : "inline")
 } else if args.count >= 2, args[1] == "create" {
+    NSApplication.shared.setActivationPolicy(.accessory)
     createBench(sections: args.count >= 3 ? Int(args[2]) ?? 200 : 200, iterations: args.count >= 4 ? Int(args[3]) ?? 200 : 200)
 } else if args.count >= 2, args[1] == "hit" {
     hitBench()

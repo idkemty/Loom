@@ -342,6 +342,8 @@ final class Ascii3DTests: XCTestCase {
             ("Scene3D { Mesh(.box) }.ascii(cells: [6, 10])", "unknown .ascii argument cells"),
             ("Scene3D { Mesh(.box) }.ascii(cell: [6])", "[width, height]"),
             ("Scene3D { Mesh(.box) }.ascii(cell: [2, 10])", "4…32"),
+            ("Scene3D { Mesh(.box) }.ascii(cell: [40, 10])", "4…32"),
+            ("Scene3D { Mesh(.box) }.ascii(cell: [8, 4])", "6…48"),
             ("Scene3D { Mesh(.box) }.ascii(ramp: \"\")", "1…24 glyphs"),
             ("Scene3D { Mesh(.box) }.ascii(edgeGlyphs: \"|-\")", "4 glyphs"),
             ("Scene3D { Mesh(.box) }.ascii().ascii()", "one .ascii"),
@@ -359,11 +361,49 @@ final class Ascii3DTests: XCTestCase {
         var config = Ascii3DConfig()
         config.ramp = " .:😀#\u{1FB00}@"
         config.edgeGlyphs = "|😀-\\"
-        let font = AsciiGlyphAtlas.font(size: 12, bold: false)
-        let set = AsciiGlyphAtlas.glyphSet(config, font: font)
+        let face = AsciiGlyphAtlas.face(size: 12, bold: false)
+        let set = AsciiGlyphAtlas.glyphSet(config, face: face)
         XCTAssertEqual(String(set.ramp), " .:#@")
         XCTAssertEqual(set.edges, ["|", " ", "-", "\\"])
         XCTAssertLessThanOrEqual(set.all.count, 64)
+    }
+
+    func testGlyphsAreDrawnInsideTheirSlots() throws {
+        var config = Ascii3DConfig()
+        config.ramp = " .#@"
+        let slot = SIMD2(12, 20)
+        let drawn = try XCTUnwrap(AsciiGlyphAtlas.draw(slot: slot, config: config))
+        let row = slot.x * drawn.glyphs.all.count
+        XCTAssertEqual(drawn.pixels.count, row * slot.y)
+        let ink = drawn.glyphs.all.indices.map { index in
+            (0 ..< slot.y).reduce(0) { sum, y in sum + (0 ..< slot.x).reduce(0) { $0 + Int(drawn.pixels[y * row + index * slot.x + $1]) } }
+        }
+        XCTAssertEqual(ink[0], 0)
+        XCTAssertGreaterThan(ink[1], 0)
+        XCTAssertGreaterThan(ink[2], ink[1])
+        XCTAssertNil(AsciiGlyphAtlas.draw(slot: SIMD2(1, 20), config: config))
+    }
+
+    func testFontsFindMeasureAndReplaceGlyphs() throws {
+        let font = LoomFont.loomMonospaced(ofSize: 20, weight: .medium)
+        let glyph = try XCTUnwrap(font.glyph(for: Array("M".utf16)))
+        XCTAssertGreaterThan(font.advance(of: glyph), 0)
+        XCTAssertEqual(font.scaled(by: 0.5).pointSize, 10, accuracy: 0.001)
+        XCTAssertNil(font.glyph(for: Array("😀".utf16)))
+        XCTAssertNil(font.glyph(for: []))
+        XCTAssertFalse(font.hasColorGlyphs)
+        XCTAssertTrue(font.substitute(for: "😀").hasColorGlyphs)
+    }
+
+    func testMaterialGlyphsAreDrawnInEveryWeight() throws {
+        let slices = try XCTUnwrap(GlyphAtlas3D.draw([0x23, 0x2588, 0x1F600]))
+        XCTAssertEqual(slices.count, 3 * GlyphAtlas3D.weights)
+        XCTAssertTrue(slices.allSatisfy { $0.count == GlyphAtlas3D.slot.x * GlyphAtlas3D.slot.y })
+        for weight in 0 ..< GlyphAtlas3D.weights {
+            XCTAssertTrue(slices[weight * 3].contains { $0 > 0 })
+            XCTAssertTrue(slices[weight * 3 + 1].contains { $0 > 0 })
+            XCTAssertFalse(slices[weight * 3 + 2].contains { $0 > 0 }, "color glyphs stay empty")
+        }
     }
 
     func testGlyphAtlasDrawsInkForVisibleGlyphs() throws {

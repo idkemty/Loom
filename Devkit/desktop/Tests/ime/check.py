@@ -24,6 +24,79 @@ REPLAYS = {
     "preedit-caret": (["--commit", "東京", "--preedit", "にほん@1,1"], '"東京にほん"', 3, 3, 1),
 }
 
+ROWS = "abcd\nabcd\nabcd"
+LINES = {
+    "up": (ROWS, ["up"], 9, 9),
+    "column": ("abcd\n\nabcd", ["up", "up"], 4, 4),
+    "past-first": (ROWS, ["up", "up", "up"], 0, 0),
+    "past-last": (ROWS, ["up", "home", "down", "down"], 14, 14),
+    "home": (ROWS, ["up", "home"], 5, 5),
+    "end": (ROWS, ["up", "home", "end"], 9, 9),
+    "extend": (ROWS, ["shift-up", "shift-home"], 14, 5),
+    "document": (ROWS, ["START"], 0, 0),
+    "page": ("\n".join(["abcd"] * 12), ["pageup"], 34, 34),
+}
+
+if sys.platform == "win32":
+    LINES.update({
+        "paragraph up": (ROWS, ["ctrl-up"], 10, 10),
+        "previous paragraph": (ROWS, ["ctrl-up", "ctrl-up"], 5, 5),
+        "next paragraph": (ROWS, ["START", "ctrl-down"], 5, 5),
+        "extend up": ("раз\nдва\nтри", ["ctrl-shift-up"], 11, 8),
+        "extend down": ("😀a\n\nb", ["START", "ctrl-shift-down"], 0, 4),
+        "empty paragraph": ("a\n\nb", ["START", "ctrl-down", "ctrl-down"], 3, 3),
+        "wrapped paragraph": ("abc\n" + "word " * 40, ["ctrl-up"], 4, 4),
+        "document end": (ROWS, ["START", "ctrl-end"], 14, 14),
+    })
+
+CHOOSE = ["--menu", "54,175", "--key", "down"]
+MENU = {
+    "menu undo": ([*CHOOSE, "--key", "enter"], '""', 0, 0),
+    "menu select all": ([*CHOOSE, "--key", "up", "--key", "enter"], '"hello world"', 0, 11),
+    "menu delete": (["--key", "shift-home", *CHOOSE, *["--key", "down"] * 4, "--key", "enter"], '""', 0, 0),
+    "menu copy and paste": (["--key", "shift-home", *CHOOSE, *["--key", "down"] * 2, "--key", "enter", "--key", "end", *CHOOSE,
+                             "--key", "down", "--key", "enter"], '"hellohello world world"', 16, 16),
+    "menu escape": ([*CHOOSE, "--key", "escape", "--key", "end"], '"hello world"', 11, 11),
+    "menu click": (["--menu", "54,175", "--click", "100,367"], '"hello world"', 0, 11),
+    "menu click outside": (["--menu", "54,175", "--click", "350,500", "--commit", "!"], '"hello! world"', 6, 6),
+}
+
+
+def help_arguments(program, folder, work):
+    prefix = [program, folder / "demo/input.loom", "--verbose", "--size", "420x560", "--scale", "1", "--click", "200,133"]
+    usage = "usage: LoomDesktop"
+    failed = False
+
+    def run(args, image):
+        result = subprocess.run(args + ["--shot", image], capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+        fields = [match for line in result.stderr.splitlines() if (match := FIELD.search(line))]
+        return result, fields
+
+    for option in ("type", "commit"):
+        image = work / f"help-value-{option}.png"
+        result, fields = run([*prefix, f"--{option}", "--help"], image)
+        ok = (result.returncode == 0 and usage not in result.stdout and fields and fields[-1][2] == '"--help"'
+              and image.is_file() and image.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        failed |= not ok
+        print("same" if ok else "DIFFERENT", f"literal --help for --{option}")
+
+    for name, args in (
+        ("standalone", [program, "--help"]),
+        ("after screen", [program, folder / "demo/input.loom", "--verbose", "--help"]),
+        ("after value", [program, "--type", "--type", "--help"]),
+    ):
+        image = work / f"help-flag-{name}.png"
+        result, _ = run(args, image)
+        ok = result.returncode == 0 and usage in result.stdout and not image.exists()
+        failed |= not ok
+        print("same" if ok else "DIFFERENT", f"help flag {name}")
+
+    image = work / "help-unknown.png"
+    result, _ = run([*prefix, "--type", "--help", "--unknown", "value"], image)
+    ok = result.returncode == 1 and "unknown option --unknown" in result.stderr and not image.exists()
+    print("same" if ok else "DIFFERENT", "unknown flag after literal --help")
+    return failed or not ok
+
 
 def replay(app):
     failed = False
@@ -31,10 +104,11 @@ def replay(app):
     program = next(p for p in (folder / "LoomDesktop.exe", folder / "LoomDesktop") if p.exists())
     undo = "cmd-z" if sys.platform == "darwin" else "ctrl-z"
     with tempfile.TemporaryDirectory() as work:
+        failed |= help_arguments(program, folder, pathlib.Path(work))
         trace, image = pathlib.Path(work, "trace.log"), pathlib.Path(work, "shot.png")
 
-        def draw(steps, scale):
-            command = [program, folder / "demo/input.loom", "--verbose", "--size", "420x560", "--scale", str(scale), *steps, "--shot", image]
+        def draw(steps, scale, document=folder / "demo/input.loom"):
+            command = [program, document, "--verbose", "--size", "420x560", "--scale", str(scale), *steps, "--shot", image]
             done = subprocess.run(command, stderr=subprocess.PIPE, timeout=120, check=True)
             trace.write_bytes(done.stderr)
             return [match for match in map(FIELD.search, lines(trace)) if match]
@@ -44,12 +118,62 @@ def replay(app):
             found = (last[2], int(last[3]), int(last[4]), int(last[6]))
             failed |= found != (text, start, end, depth)
             print("same" if found == (text, start, end, depth) else "DIFFERENT", name, *found)
+        steps = ["tab", "ab", "enter", "ab", "enter", "ab", "up", "1", "home", "2", "end", "3", "up", "4", "home", "down", "5", "shift-end", "6"]
+        keys = {"tab", "enter", "up", "down", "home", "end", "shift-end"}
+        found = draw(["--click", "200,133", *[part for step in steps for part in ("--key" if step in keys else "--type", step)]], 1)[-1][2]
+        moved = found == r'"ab4\n56\nab"'
+        failed |= not moved
+        print("same" if moved else "DIFFERENT", "multiline caret keys", found)
+        rows = [step for number in "2345678" for step in ("--key", "enter", "--type", number)]
+        found = draw(["--click", "200,133", "--key", "tab", "--type", "1", *rows, "--key", "up", "--key", "home", "--type", "!"], 1)[-1][2]
+        moved = found == r'"1\n2\n3\n4\n5\n6\n!7\n8"'
+        failed |= not moved
+        print("same" if moved else "DIFFERENT", "caret keys past the line limit", found)
         last = draw(["--click", "200,133", "--preedit", "かな", "--key", "tab", "--key", "tab", "--preedit", "か", "--commit", "ab"], 1)
         blurred = [match[2] for match in last if match[1] == "1"][-1] == '"かな"' and last[-1].group(2, 4) == ("secure", "2")
         failed |= not blurred
         print("same" if blurred else "DIFFERENT", "blur and secure field")
+        start = ["--click", "200,133"]
+        place = ["--commit", "e\u0301W", "--key", "left"]
+        cold = draw(start + place, 1)[-1]
+        warm = draw(start + ["--commit", "\u00e9W", "--key", "backspace", "--key", "backspace", *place], 1)[-1]
+        same = cold.group(2, 3, 4, 7) == warm.group(2, 3, 4, 7)
+        failed |= not same
+        print("same" if same else "DIFFERENT", "caret after retyping equivalent text")
+        note = ["--click", "200,175", "--commit"]
+        start = "cmd-up" if sys.platform == "darwin" else "ctrl-home"
+        for name, (text, keys, anchor, caret_at) in LINES.items():
+            last = draw([*note, text, *(v for key in keys for v in ("--key", start if key == "START" else key))], 1)[-1]
+            found = int(last[3]), int(last[4])
+            failed |= found != (anchor, caret_at)
+            print("same" if found == (anchor, caret_at) else "DIFFERENT", name, *found)
+        wrapped = draw([*note, "word " * 40, "--key", "up", "--key", "home", "--key", "end"], 1)
+        last, up, home, end = [(int(match[4]), float(match[8])) for match in wrapped][-4:]
+        kept = last[0] == 200 and up[1] == end[1] == home[1] < last[1] and 0 < home[0] < up[0] <= end[0] < 200
+        failed |= not kept
+        print("same" if kept else "DIFFERENT", "wrapped line", last, up, home, end)
+        menu_field = ["--click", "200,175", "--commit", "hello world"]
+        fifth_character = draw([*menu_field, "--key", "home", *(["--key", "right"] * 5)], 1)[-1]
+        menu_point = f"{fifth_character[7]},{float(fifth_character[8]) + float(fifth_character[10]) / 2}"
+        for name, (steps, text, anchor, caret_at) in MENU.items():
+            if name in ("menu copy and paste", "menu click outside"):
+                steps = [menu_point if step == "54,175" else step for step in steps]
+            last = draw([*menu_field, *steps], 1)[-1]
+            found = last[2], int(last[3]), int(last[4])
+            failed |= found != (text, anchor, caret_at)
+            print("same" if found == (text, anchor, caret_at) else "DIFFERENT", name, *found)
+        composer = pathlib.Path(work, "composer.loom")
+        composer.write_text('state note = ""\nVStack { TextField(text: $note).lineLimit(5).onTap { note = "" } }\n', encoding="utf-8")
+        steps = ["--key", "tab", "--type", "a", "--key", "shift-enter", "--type", "b", "--key", "alt-enter", "--type", "c", "--key", "enter", "--type", "d"]
+        typed = [match[2] for match in draw(steps, 1, composer)]
+        sent = r'"a\nb\nc"' in typed and typed[-1] == '"d"'
+        failed |= not sent
+        print("same" if sent else "DIFFERENT", "new line and send", typed[-1])
         for scale in (1, 1.25, 1.5, 2):
-            for steps in (["--click", "200,133", "--commit", "東京", "--preedit", "にほん@1,1"],
+            for keys in ([], ["up"] * 11, ["up"] * 11 + ["down"] * 7):
+                draw([*note, "\n".join(["abcd"] * 12), *(v for key in keys for v in ("--key", key))], scale)
+                failed |= caret(trace, image, scale)
+            for steps in (["--click", "200,133", "--wait", "0.25", "--commit", "東京", "--preedit", "にほん@1,1"],
                           ["--click", "200,175", "--commit", "one", "--key", "enter", "--preedit", "に"]):
                 draw(steps, scale)
                 failed |= caret(trace, image, scale)
@@ -77,6 +201,10 @@ def steps(path):
 def compare(first, second):
     a, b = steps(first), steps(second)
     failed = False
+    for path, states in ((first, a), (second, b)):
+        if not states:
+            print(f"{path}: no field states without marked text", file=sys.stderr)
+            failed = True
     for name in dict.fromkeys([*a, *b]):
         left, right = a.get(name, [None])[-1], b.get(name, [None])[-1]
         failed |= left != right

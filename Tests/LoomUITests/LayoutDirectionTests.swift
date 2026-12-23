@@ -115,6 +115,39 @@ final class LayoutDirectionTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(rtl.element(id: "plain")?.renderObject as? CALayer).transform.m11, 1)
     }
 
+    func testFlippedViewsMirrorInsideListRows() throws {
+        let source = """
+        List {
+            HStack {
+                Rect().fill("blue").frame(width: 20, height: 10).flipsForRightToLeft().id("f")
+            }
+        }
+        """
+        let rtl = try view(source, rtl: true)
+        XCTAssertEqual(try XCTUnwrap(rtl.element(id: "f")?.renderObject as? CALayer).transform.m11, -1)
+    }
+
+    func testNamedAnchorsMirrorInRightToLeft() throws {
+        let source = """
+        state kept = false
+        VStack(alignment: .leading, spacing: 0) {
+            Rect().fill("red").frame(width: 40, height: 10).anchor(.leading).scale(x: 0.5).id("leading")
+            Rect().fill("blue").frame(width: 40, height: 10).anchor(.topTrailing).scale(x: 0.5).id("trailing")
+            Rect().fill("green").frame(width: 40, height: 10).anchor(x: 0, y: 0.5).id("point")
+        }.frame(width: 100).layoutDirection(kept ? .leftToRight : .rightToLeft)
+        """
+        let live = try view(source, rtl: true)
+        for kept in [false, true, false] {
+            live.runtime.set("kept", .bool(kept))
+            live.updateNow()
+            for (id, expected) in [("leading", CGFloat(kept ? 0 : 1)), ("trailing", kept ? 1 : 0), ("point", 0)] {
+                let layer = try XCTUnwrap(live.element(id: id)?.renderObject as? CALayer)
+                XCTAssertEqual(layer.anchorPoint.x, expected, "\(id), kept \(kept)")
+                XCTAssertEqual(layer.position.x - layer.anchorPoint.x * layer.bounds.width, kept ? 0 : 60, "\(id), kept \(kept)")
+            }
+        }
+    }
+
     func testPaddedLeafContentKeepsItsInsetOnTheLeadingSide() throws {
         let source = """
         VStack(alignment: .leading, spacing: 0) {
@@ -134,6 +167,25 @@ final class LayoutDirectionTests: XCTestCase {
         XCTAssertEqual(divider.style.logicalPadding, Insets(trailing: 10))
     }
 
+    func testPerSideBordersKeepTheirLeadingAndTrailingSides() throws {
+        let source = """
+        VStack(alignment: .leading, spacing: 0) {
+            Rect().frame(width: 30, height: 10).border(.red, leading: 2).id("q")
+            Rect().frame(width: 30, height: 10).border(.red, leading: 2).flipsForRightToLeft().id("f")
+        }
+        """
+        func bar(_ view: LoomView, _ id: String) throws -> CGRect {
+            let layer = try XCTUnwrap(view.element(id: id)?.renderObject as? CALayer)
+            let border = try XCTUnwrap(layer.sublayers?.compactMap { $0 as? LoomBorderLayer }.first)
+            return try XCTUnwrap(border.path).boundingBoxOfPath
+        }
+        let ltr = try view(source, rtl: false)
+        XCTAssertEqual(try bar(ltr, "q"), CGRect(x: 0, y: 0, width: 2, height: 10))
+        let rtl = try view(source, rtl: true)
+        XCTAssertEqual(try bar(rtl, "q"), CGRect(x: 28, y: 0, width: 2, height: 10))
+        XCTAssertEqual(try bar(rtl, "f"), CGRect(x: 0, y: 0, width: 2, height: 10))
+    }
+
     func testTogglesMirrorTheirKnobInRightToLeft() throws {
         let source = """
         VStack(alignment: .leading, spacing: 0) {
@@ -146,6 +198,23 @@ final class LayoutDirectionTests: XCTestCase {
         let rtl = try view(source, rtl: true)
         XCTAssertEqual(try XCTUnwrap(rtl.element(id: "t")?.renderObject as? CALayer).transform.m11, -1)
         XCTAssertEqual(try XCTUnwrap(rtl.element(id: "kept")?.renderObject as? CALayer).transform.m11, 1)
+    }
+
+    func testNamedCornersKeepTheirLeadingAndTrailingSides() throws {
+        let source = """
+        VStack(alignment: .leading, spacing: 0) {
+            Rect().fill("blue").frame(width: 30, height: 20).cornerRadius(bottomLeading: 4).id("c")
+            Rect().fill("blue").frame(width: 30, height: 20).cornerRadius(bottomLeading: 4).flipsForRightToLeft().id("f")
+        }
+        """
+        func corners(_ view: LoomView, _ id: String) throws -> CACornerMask {
+            try XCTUnwrap(view.element(id: id)?.renderObject as? CALayer).maskedCorners
+        }
+        let ltr = try view(source, rtl: false)
+        XCTAssertEqual(try corners(ltr, "c"), .layerMinXMaxYCorner)
+        let rtl = try view(source, rtl: true)
+        XCTAssertEqual(try corners(rtl, "c"), .layerMaxXMaxYCorner)
+        XCTAssertEqual(try corners(rtl, "f"), .layerMinXMaxYCorner)
     }
 
     func testDocumentsReadTheDirection() throws {
@@ -174,6 +243,47 @@ final class LayoutDirectionTests: XCTestCase {
         XCTAssertEqual(scroll.contentSize.width, 300)
         XCTAssertEqual(scroll.scrollOffset.x, 200)
         XCTAssertEqual(try XCTUnwrap(rtl.element(id: "first")).frame.minX, 200)
+    }
+
+    func testHorizontalScrollOffsetsAndEdgesFollowTheLeadingEdge() throws {
+        let source = """
+        import scroll
+        state y = -1
+        state g = null
+        ScrollView(.horizontal, offset: $y) {
+            HStack(spacing: 0) {
+                Rect().fill("red").frame(width: 100, height: 10).id("first")
+                Rect().fill("blue").frame(width: 40, height: 10).id("second")
+                Rect().fill("red").frame(width: 160, height: 10)
+            }
+        }.frame(width: 100, height: 10).geometry($g).id("s")
+        on edge(name) { scroll.to("s", name, false) }
+        on item(name) { scroll.to("second", name, false) }
+        on by(points) { scroll.by("s", points, false) }
+        """
+        for rtl in [false, true] {
+            let view = try view(source, rtl: rtl)
+            let scroll = try XCTUnwrap(view.element(id: "s"))
+            func check(_ leading: CGFloat, _ message: String, line: UInt = #line) {
+                view.updateNow()
+                XCTAssertEqual(scroll.scrollOffset.x, rtl ? 200 - leading : leading, "\(message), rtl \(rtl)", line: line)
+                XCTAssertEqual(view.runtime.value(of: "y")?.asDouble, Double(leading), "\(message), rtl \(rtl)", line: line)
+                guard case let .record(geometry)? = view.runtime.value(of: "g") else { return XCTFail("no geometry", line: line) }
+                XCTAssertEqual(geometry["x"]?.asDouble, Double(leading), "\(message), rtl \(rtl)", line: line)
+                XCTAssertEqual(geometry["fromTrailing"]?.asDouble, Double(200 - leading), "\(message), rtl \(rtl)", line: line)
+            }
+            check(0, "at rest")
+            view.handle("edge", [.string("trailing")])
+            check(200, "trailing edge")
+            view.handle("by", [.int(-50)])
+            check(150, "back by 50")
+            view.handle("edge", [.string("leading")])
+            check(0, "leading edge")
+            view.handle("item", [.string("leading")])
+            check(100, "leading item")
+            view.handle("item", [.string("trailing")])
+            check(40, "trailing item")
+        }
     }
 
     func testInterfaceDirectionSwitchesLiveViewsAndBack() throws {

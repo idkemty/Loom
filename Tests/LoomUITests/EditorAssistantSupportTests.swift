@@ -48,6 +48,19 @@ final class EditorAssistantSupportTests: XCTestCase {
         XCTAssertEqual(changes.count, count, "an invalidated observation stops reporting")
     }
 
+    func testAChosenThemeAppliesWhileAScenarioIsSelected() throws {
+        let (editor, window) = makeEditor {
+            $0.themes = [("Night", .dark), ("Day", .light)]
+            $0.scenarioFile = LoomScenarioFile()
+        }
+        defer { window.close() }
+        editor.selectScenario("default")
+        editor.selectTheme(0)
+        XCTAssertEqual(try XCTUnwrap(editor.preview).theme.isDark, true)
+        editor.selectTheme(1)
+        XCTAssertEqual(try XCTUnwrap(editor.preview).theme.isDark, false)
+    }
+
     func testToolbarChecksUseTheRequestedCompilation() throws {
         let (editor, window) = makeEditor()
         defer { window.close() }
@@ -80,6 +93,25 @@ final class EditorAssistantSupportTests: XCTestCase {
         wait(for: [done], timeout: 5)
         XCTAssertTrue(editor.compiledCurrentSource)
         XCTAssertTrue(editor.testResults.isEmpty)
+    }
+
+    func testRunningSiblingTestsUsesTheEditorText() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let screen = directory.appendingPathComponent("screen.loom")
+        try source.write(to: screen, atomically: true, encoding: .utf8)
+        try #"test "title" { expect(element("title").text == "Title") }"#
+            .write(to: directory.appendingPathComponent("screen.test.loom"), atomically: true, encoding: .utf8)
+        let (editor, window) = makeEditor { $0.sourceID = screen.path }
+        defer { window.close() }
+        editor.runTests()
+        XCTAssertEqual(editor.testResults.map(\.passed), [true])
+        for draft in [source.replacingOccurrences(of: "\"Title\"", with: "\"Draft\""), "Txt(\"x\")"] {
+            editor.setSource(draft)
+            editor.runTests()
+            XCTAssertEqual(editor.testResults.map(\.passed), [false], draft)
+        }
     }
 
     func testDiagnosticsAreStructured() {
@@ -138,6 +170,25 @@ final class EditorAssistantSupportTests: XCTestCase {
         XCTAssertNil(panel.superview)
     }
 
+    func testReconfiguringDropsTheScenarioOfThePreviousDocument() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data(#"{"scenarios": {"full": {"state": {"count": 5}}}}"#.utf8).write(to: folder.appendingPathComponent("first.mock.json"))
+        let scenarios = try LoomScenarioFile.load(beside: folder.appendingPathComponent("first.loom"))
+        let (editor, window) = makeEditor {
+            $0.source = "state count = 0\nText(str(count))"
+            $0.scenarioFile = scenarios
+        }
+        defer { window.close() }
+        editor.selectScenario("full")
+        XCTAssertEqual(editor.preview?.runtime.value(of: "count"), .int(5))
+        let second = "state name = \"second\"\nText(name)"
+        editor.reconfigure(LoomEditorConfiguration(title: "second", source: second, context: LoomUIContext(theme: .light, localize: { $0 })), source: second)
+        XCTAssertNil(editor.errorText)
+        XCTAssertEqual(editor.preview?.runtime.value(of: "name"), .string("second"))
+    }
+
     func testStrictValidationPreventsRenderingAndPlainModeClearsPreview() {
         let (editor, window) = makeEditor()
         defer { window.close() }
@@ -189,5 +240,54 @@ final class EditorAssistantSupportTests: XCTestCase {
         XCTAssertTrue(itemCell.isShowingSecondaryText)
         itemCell.setState(selected: false, hovered: false, dark: true)
         XCTAssertFalse(itemCell.isShowingSecondaryText)
+    }
+
+    func testBrowserReopensAnUnsavedDraftAsUnsaved() throws {
+        var stored = source
+        let items = [
+            LoomEditorBrowserItem(title: "Alpha", subtitle: "alpha.loom", section: "First") {
+                LoomEditorConfiguration(title: "Alpha", source: stored, context: LoomUIContext(theme: .light, localize: { $0 }), save: { stored = $0 })
+            },
+        ]
+        let browser = LoomEditorBrowserView(items: items)
+        defer { browser.releaseAllEditors() }
+        func reopen() throws -> LoomEditorView {
+            browser.closeTab(at: 0)
+            browser.select(0)
+            let editor = try XCTUnwrap(browser.editor)
+            let deadline = Date().addingTimeInterval(10)
+            while editor.compilation == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            return editor
+        }
+        let first = try XCTUnwrap(browser.editor)
+        first.codeView.insertText("// draft\n", replacementRange: NSRange(location: 0, length: 0))
+
+        let unsaved = try reopen()
+        XCTAssertTrue(unsaved.source.hasPrefix("// draft"))
+        XCTAssertTrue(unsaved.statusLineText.hasSuffix("edited, ⌘S applies"), unsaved.statusLineText)
+
+        unsaved.save()
+        let saved = try reopen()
+        XCTAssertTrue(saved.statusLineText.hasSuffix("· applied"), saved.statusLineText)
+    }
+
+    func testBrowserReopensASavedDocumentWithItsStoredSource() throws {
+        var stored = source
+        let items = [
+            LoomEditorBrowserItem(title: "Alpha", subtitle: "alpha.loom", section: "First") {
+                LoomEditorConfiguration(title: "Alpha", source: stored, context: LoomUIContext(theme: .light, localize: { $0 }), save: { stored = $0 })
+            },
+        ]
+        let browser = LoomEditorBrowserView(items: items)
+        defer { browser.releaseAllEditors() }
+        let first = try XCTUnwrap(browser.editor)
+        first.replaceSource(in: NSRange(location: 0, length: 0), with: "// saved\n")
+        first.save()
+        XCTAssertTrue(stored.hasPrefix("// saved"))
+
+        stored = "// changed elsewhere\n" + source
+        browser.closeTab(at: 0)
+        browser.select(0)
+        XCTAssertEqual(browser.editor?.source, stored)
     }
 }

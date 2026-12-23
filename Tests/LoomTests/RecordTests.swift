@@ -22,6 +22,37 @@ final class RecordTests: XCTestCase {
         XCTAssertEqual(Value.record(["x": 1, "x2": 2]), ["x2": 2, "x": 1])
     }
 
+    func testShapeReuseKeepsEachRecordsKeySpelling() {
+        let short = "é.pdf"
+        let long = "e\u{301}.pdf"
+        for (old, new) in [(short, long), (long, short)] {
+            let first = LoomRecord([old: 1])
+            let second = LoomRecord([new: 1])
+            XCTAssertEqual(Array(first.keys[0].utf8), Array(old.utf8))
+            XCTAssertEqual(Array(second.keys[0].utf8), Array(new.utf8))
+            XCTAssertEqual(second[old], 1)
+            XCTAssertEqual(Set([first, second]).count, 1)
+            XCTAssertTrue(LoomShape.of([new]) === second.shape)
+
+            _ = LoomShape.of(["other"])
+            let literal = LoomShape.builder([new]).record([1])
+            XCTAssertEqual(Array(literal.keys[0].utf8), Array(new.utf8))
+        }
+    }
+
+    func testRecentPairOrdersPreserveEquivalentKeySpellings() {
+        for count in [1, 2, 5] {
+            let fields = (1..<count).map { ("field\($0)", Value.int($0)) }
+            let old = fields + [("z\u{323}\u{301}", .int(0))]
+            let key = "z\u{301}\u{323}"
+            let first = LoomRecord(pairs: old)
+            _ = LoomRecord(pairs: old)
+            let second = LoomRecord(pairs: fields + [(key, .int(0))])
+            XCTAssertEqual(Array(second.keys[count - 1].utf8), Array(key.utf8))
+            XCTAssertEqual(first, second)
+        }
+    }
+
     func testDuplicateLiteralKeysKeepTheLastValue() {
         let v: Value = ["a": 1, "a": 2]
         XCTAssertEqual(v, .record(["a": 2]))
@@ -162,6 +193,26 @@ final class RecordTests: XCTestCase {
         XCTAssertEqual(site.read(left), "left")
         XCTAssertEqual(site.read(value: .record(right)), "right")
         XCTAssertEqual(site.read(left), "left")
+    }
+
+    func testEqualityRejectsDistinctDetachedShapes() {
+        let a = LoomRecord(shape: .detached(sorted: ["x"]), values: [.int(1)])
+        let b = LoomRecord(shape: .detached(sorted: ["y"]), values: [.int(1)])
+        let c = LoomRecord(shape: .detached(sorted: ["x"]), values: [.int(1)])
+        XCTAssertNotEqual(a, b)
+        XCTAssertEqual(a, c)
+    }
+
+    func testKernelFieldCacheIgnoresDetachedShapes() {
+        let first = LoomRecord(shape: .detached(sorted: ["id", "name"]), values: [.int(1), .string("right")])
+        let second = LoomRecord(shape: .detached(sorted: ["name", "title"]), values: [.string("left"), .string("t")])
+        var cache: UInt64 = 0
+        XCTAssertEqual(KMath.field(.record(first), &cache, ["name"], 0), .string("right"))
+        XCTAssertEqual(KMath.field(.record(second), &cache, ["name"], 0), .string("left"))
+        var missingCache: UInt64 = 0
+        XCTAssertEqual(KMath.field(.record(first), &missingCache, ["missing"], 0), .null)
+        let third = LoomRecord(shape: .detached(sorted: ["missing"]), values: [.string("found")])
+        XCTAssertEqual(KMath.field(.record(third), &missingCache, ["missing"], 0), .string("found"))
     }
 
     func testIdentityChecksPreserveValueRepresentation() {

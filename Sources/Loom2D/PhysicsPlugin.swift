@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCore
 import LoomDeformables
 import LoomSIMD
@@ -115,6 +115,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         var spec: Value
         var size: CGSize
         var layoutCenter: CGPoint
+        var layoutStart = CGPoint.zero
         var dynamic: Bool
         var drag: Bool
         var shown: Bool
@@ -156,7 +157,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         var joints: [Int32]
         var links: [Int32] = []
         var linkHalf: Float = 0
-        var rope: CAShapeLayer?
+        var rope: LoomRopeShape?
         var localA: V2 = .zero
         var base: V2 = .zero
         var breakImpulse: Float = 0
@@ -226,6 +227,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
     var brokenBodies: [ObjectIdentifier: Value] = [:]
     var pendingPhysicsNotes: [(String, [Value])] = []
     var stopFrames: (() -> Void)?
+    var stopChunkFrames: (() -> Void)?
     var accumulator: Double = 0
     var mouseJoint: Int32 = -1
     var pressed: (element: Element, start: CGPoint, moved: Bool)?
@@ -319,15 +321,17 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         if config.pauseAnimations { view.loomPauseAnimationsWhenHidden(in: nil) }
         stopFrames?()
         stopFrames = nil
+        endChunkFrames()
         dropFocusObservers()
         endAllLetters()
         releaseParticles()
-        for r in records { r.rope?.removeFromSuperlayer() }
+        for r in records { r.rope?.remove() }
         while !deformables.isEmpty { removeDeformable(deformables.count - 1) }
     }
 
     deinit {
         stopFrames?()
+        stopChunkFrames?()
         focusObservers.forEach { NotificationCenter.default.removeObserver($0) }
         for set in letterSets { set.letters.end() }
     }
@@ -414,10 +418,11 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
             if pausedAnimations && !config.pauseAnimations { view.loomPauseAnimationsWhenHidden(in: nil) }
         }
         if config.continuous, live.paused != nil, stopFrames == nil, !config.paused { startIfNeeded() }
-        if config.pauseAnimations { view.loomPauseAnimationsWhenHidden(in: c.renderObject as? CALayer) }
+        if config.pauseAnimations { view.loomPauseAnimationsWhenHidden(in: c.renderObject as? LoomPluginLayer) }
         movesHostedViews = view.pluginHasHostedViews(in: c)
         if c.frame.size != containerSize {
             containerSize = c.frame.size
+            resizeCamera()
             wakeDeformables()
             rebuildBounds()
         }
@@ -454,7 +459,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
                         }
                         if brokenBodies[key] == child.style.body {
                             brokenSeen[key] = child.style.body
-                            (child.renderObject as? CALayer)?.opacity = 0
+                            hideBrokenBody(child)
                             continue
                         }
                         if let i = existing { remove(at: i) }
@@ -474,10 +479,9 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
             for i in deformables.indices.reversed() {
                 guard let e = deformables[i].element, deformableSeen.contains(ObjectIdentifier(e)) else { removeDeformable(i); continue }
             }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
+            LoomLayerTransaction.begin(animated: false)
             renderDeformables(alpha: 1)
-            CATransaction.commit()
+            LoomLayerTransaction.commit()
         }
         brokenBodies = brokenSeen
         if seen.count != bodies.count {
@@ -493,10 +497,10 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         if !letterSets.isEmpty { syncLetters() }
         if changed || ((ticking || game.wantsClock) && stopFrames == nil) { startIfNeeded() }
         if game.camera != nil && stopFrames == nil {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
+            LoomLayerTransaction.begin(animated: false)
             applyCamera(1)
-            CATransaction.commit()
+            cullTilemaps()
+            LoomLayerTransaction.commit()
         }
     }
 
@@ -574,12 +578,19 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         let rescale = c.scale != config.scale
         if c.displayHz != config.displayHz { stop() }
         let oldWorld = game.worldSize
+        let oldBounds = config.bounds
         config = c
         if case let .record(r) = v { applyGameConfig(r) } else { applyGameConfig(nil) }
-        if oldWorld != game.worldSize && containerSize != .zero { rebuildBounds() }
+        if (oldWorld != game.worldSize || oldBounds != c.bounds) && containerSize != .zero { rebuildBounds() }
         rng = c.seed
         world.gravity = c.gravity / c.scale
-        if rescale { rebuildAll() }
+        if rescale {
+            for i in game.tilemaps.indices {
+                game.tilemaps[i].spec = .null
+                game.tilemaps[i].scale = 0
+            }
+            rebuildAll()
+        }
         for b in bodies where b.dynamic { world.wake(b.id) }
         wakeDeformables()
         if !c.paused {
@@ -629,13 +640,17 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         }
         if bodies[i].layoutCenter != layout, bodies[i].joint != .null { followLayout(bodies[i].id, start) }
         bodies[i].layoutCenter = layout
-        if !bodies[i].dynamic {
-            let p = V2(Float(start.x), Float(start.y)) / config.scale
-            if world.position(bodies[i].id) != p {
-                world.setTransform(bodies[i].id, position: p, angle: world.angle(bodies[i].id))
-                wakeDeformables()
-            }
-        }
+        let type = world.bodyType(bodies[i].id)
+        let p = V2(Float(start.x), Float(start.y)) / config.scale
+        let moved = type == .static ? world.position(bodies[i].id) != p : type == .kinematic && bodies[i].layoutStart != start && game.controllerIndex(bodies[i].id) == nil
+        bodies[i].layoutStart = start
+        guard moved else { return }
+        world.setTransform(bodies[i].id, position: p, angle: world.angle(bodies[i].id))
+        wakeDeformables()
+        LoomLayerTransaction.begin(animated: false)
+        view?.refreshTransform(e)
+        LoomLayerTransaction.commit()
+        startIfNeeded()
     }
 
     private func addBody(_ e: Element, origin: CGPoint, spec r: LoomRecord) -> Bool {
@@ -683,7 +698,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         }
         if platformer { addController(body: id, element: e, spec: r, size: e.frame.size) }
         let i = bodies.count
-        bodies.append(Body(id: id, element: e, spec: e.style.body, size: e.frame.size, layoutCenter: layout, dynamic: type != .static, drag: r["drag"]?.isTruthy ?? false, shown: false, joint: e.style.joint, jointsBuilt: e.style.joint == .null, plain: !(view?.hasLocalTransform(e) ?? false),
+        bodies.append(Body(id: id, element: e, spec: e.style.body, size: e.frame.size, layoutCenter: layout, layoutStart: start, dynamic: type != .static, drag: r["drag"]?.isTruthy ?? false, shown: false, joint: e.style.joint, jointsBuilt: e.style.joint == .null, plain: !(view?.hasLocalTransform(e) ?? false),
                            category: sd.categoryBits, mask: sd.maskBits, gravityScale: d.gravityScale,
                            breakImpulse: clamp(r["breakImpulse"], typeName == "breakable" ? 1 : 0, 0...1_000_000),
                            awakeLast: world.isAwake(id)))
@@ -693,6 +708,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         if e.style.joint != .null { pendingJoints = true }
         index[key] = i
         byBody[id] = i
+        if let l = e.renderObject as? LoomPluginLayer, l.opacity == 0 { l.opacity = Float(e.style.opacity) }
         return true
     }
 
@@ -739,6 +755,10 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         return moving ? movingTotal < game.movingBodies : total - movingTotal < game.staticBodies
     }
 
+    func hideBrokenBody(_ element: Element) {
+        (element.renderObject as? LoomPluginLayer)?.opacity = 0
+    }
+
     func remove(at i: Int) {
         let b = bodies[i]
         if b.drive != nil { driveCount -= 1 }
@@ -747,14 +767,17 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         stats.movingBodies = movingCount
         if !records.isEmpty { dropJoints(touching: b.id) }
         if !game.controllers.isEmpty { game.removeController(b.id) }
+        if mouseJoint >= 0, pressed?.element === b.element {
+            world.destroyJoint(mouseJoint)
+            mouseJoint = -1
+        }
         world.destroyBody(b.id)
         index[ObjectIdentifier(b.element)] = nil
         byBody[b.id] = nil
-        if let l = b.element.renderObject as? CALayer, b.shown {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            l.transform = view?.localTransform(b.element) ?? CATransform3DIdentity
-            CATransaction.commit()
+        if let l = b.element.renderObject as? LoomPluginLayer, b.shown {
+            LoomLayerTransaction.begin(animated: false)
+            l.transform = view?.localTransform(b.element) ?? LoomPluginLayerPose.identity
+            LoomLayerTransaction.commit()
         }
         let last = bodies.count - 1
         if i != last {
@@ -771,6 +794,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         while !deformables.isEmpty { removeDeformable(deformables.count - 1) }
         brokenBodies.removeAll()
         stop()
+        endChunkFrames()
     }
 
     func rebuildAll() {
@@ -781,13 +805,13 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
 
     // MARK: rendering
 
-    public func transform(for element: Element) -> CATransform3D? {
+    public func transform(for element: Element) -> LoomPluginTransform? {
         if let t = transformHere(for: element) { return t }
         for w in secondaries { if let t = w.transformHere(for: element) { return t } }
         return nil
     }
 
-    public func hitTransform(for element: Element) -> CATransform3D? {
+    public func hitTransform(for element: Element) -> LoomPluginTransform? {
         if let t = hitTransformHere(for: element) { return t }
         for w in secondaries { if let t = w.hitTransformHere(for: element) { return t } }
         return nil
@@ -799,7 +823,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         return nil
     }
 
-    func transformHere(for element: Element) -> CATransform3D? {
+    func transformHere(for element: Element) -> LoomPluginTransform? {
         if !deformables.isEmpty, let model = deformables.first(where: { $0.element === element }) { return deformableTransform(model) }
         guard let i = index[ObjectIdentifier(element)] else { return nil }
         bodies[i].shown = true
@@ -807,19 +831,19 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         return transform(bodies[i], alpha: 1)
     }
 
-    func hitTransformHere(for element: Element) -> CATransform3D? {
+    func hitTransformHere(for element: Element) -> LoomPluginTransform? {
         if !deformables.isEmpty, let model = deformables.first(where: { $0.element === element }) { return deformableTransform(model) }
         guard let i = index[ObjectIdentifier(element)], bodies[i].shown else { return nil }
         return transform(bodies[i], alpha: 1)
     }
 
-    @inline(__always) func transform(_ b: Body, alpha: Float) -> CATransform3D {
+    @inline(__always) func transform(_ b: Body, alpha: Float) -> LoomPluginTransform {
         let xf = world.interpolatedTransform(b.id, alpha: alpha)
         let s = CGFloat(config.scale)
         let dx = CGFloat(xf.p.x) * s - b.layoutCenter.x
         let dy = CGFloat(xf.p.y) * s - b.layoutCenter.y
         let c = CGFloat(xf.q.x), sn = CGFloat(xf.q.y)
-        var t = CATransform3DIdentity
+        var t = LoomPluginLayerPose.identity
         t.m11 = c; t.m12 = sn
         t.m21 = -sn; t.m22 = c
         t.m41 = dx; t.m42 = dy
@@ -836,6 +860,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         accumulator = 0
         deformableTime = 0
         stats.running = true
+        endChunkFrames()
         stopFrames = view.loomFrames(maxFps: config.displayHz) { [weak self] dt in self?.tick(dt) }
     }
 
@@ -843,6 +868,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         stopFrames?()
         stopFrames = nil
         stats.running = false
+        startChunkFramesIfNeeded()
     }
 
     var userActions: UInt64 { (view?.userActions ?? 0) &+ pointerActions }
@@ -883,7 +909,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
     }
 
     static func focused(_ view: LoomView) -> Bool {
-        guard NSApp?.isActive == true, let window = view.window else { return false }
+        guard LoomApplicationFocus.isActive, let window = view.window else { return false }
         return window.isKeyWindow
     }
 
@@ -934,10 +960,8 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
             guard let self, let view = self.view, view.window != nil, self.config.continuous, self.stopFrames != nil, !self.isFocused(view) else { return }
             self.pauseContinuous(.focus)
         }
-        focusObservers.append(center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main, using: wake))
-        focusObservers.append(center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main, using: sleep))
-        focusObservers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main, using: wake))
-        focusObservers.append(center.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main, using: sleep))
+        for name in LoomApplicationFocus.gained { focusObservers.append(center.addObserver(forName: name, object: nil, queue: .main, using: wake)) }
+        for name in LoomApplicationFocus.lost { focusObservers.append(center.addObserver(forName: name, object: nil, queue: .main, using: sleep)) }
     }
 
     func dropFocusObservers() {
@@ -1040,8 +1064,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         if let p = particles, p.count > 0 { stepParticles(p, Float(min(scaled, 0.05))) }
         let sleeping = world.isSleeping && mouseJoint < 0 && (particles?.count ?? 0) == 0 && letterSets.isEmpty && driveCount == 0 && steerCount == 0 && !deformablesAwake
         let settling = sleeping && (wasAwake || !ticking)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        LoomLayerTransaction.begin(animated: false)
         var awake = 0
         if steps > 0 || settling {
             let extras = view.composesExtras
@@ -1050,7 +1073,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
                 let isAwake = world.isAwake(b.id)
                 guard isAwake || !b.shown || settling else { continue }
                 if isAwake { awake += 1 }
-                guard let l = b.element.renderObject as? CALayer else { continue }
+                guard let l = b.element.renderObject as? LoomPluginLayer else { continue }
                 let t = transform(b, alpha: settling ? 1 : alpha)
                 l.transform = b.plain && !extras ? t : view.composedTransform(b.element, from: self, t)
                 bodies[i].shown = true
@@ -1060,7 +1083,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         if !letterSets.isEmpty { awake += stepLetters(alpha: alpha) }
         if !deformables.isEmpty { renderDeformables(alpha: deformation.alpha) }
         if usesGame || game.camera != nil { renderGame(alpha) }
-        CATransaction.commit()
+        LoomLayerTransaction.commit()
         if movesHostedViews && (awake > 0 || settling) { view.pluginMovedLayers() }
         stats.frames += 1
         stats.steps += steps
@@ -1103,6 +1126,23 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         for id in arrivals { _ = view.handle("arrive", [.string(id)]) }
     }
 
+    @discardableResult
+    func endGlide(_ i: Int) -> Bool {
+        guard bodies[i].drive != nil else { return false }
+        bodies[i].drive = nil
+        driveCount -= 1
+        return true
+    }
+
+    @discardableResult
+    func endSteering(_ i: Int) -> Bool {
+        guard bodies[i].steering != nil else { return false }
+        bodies[i].steering = nil
+        bodies[i].walking = false
+        steerCount -= 1
+        return true
+    }
+
     func stepDrives() {
         for i in bodies.indices {
             guard var drive = bodies[i].drive else { continue }
@@ -1115,8 +1155,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
                 if world.position(body) != drive.destination {
                     world.setTransform(body, position: drive.destination, angle: world.angle(body))
                 }
-                bodies[i].drive = nil
-                driveCount -= 1
+                endGlide(i)
                 if handlers.contains("arrive") { arrivals.append(bodies[i].element.style.id) }
             }
         }
@@ -1135,9 +1174,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
             let distance = length(delta)
             if distance <= arrival {
                 world.setLinearVelocity(b, V2(0, horizontal ? v.y : 0))
-                bodies[i].steering = nil
-                bodies[i].walking = false
-                steerCount -= 1
+                endSteering(i)
                 if handlers.contains("arrive") { arrivals.append(bodies[i].element.style.id) }
                 continue
             }
@@ -1182,7 +1219,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
     // MARK: particles
 
     func emit(_ n: Int, colors: [UInt32] = [], _ make: (Int) -> (x: Float, y: Float, vx: Float, vy: Float)) {
-        guard let view, let c = container, let host = c.renderObject as? CALayer else { return }
+        guard let view, let c = container, let host = c.renderObject as? LoomPluginLayer else { return }
         if view.effectBudget != nil, !admitRun(view) { return }
         let limit = min(Loom2D.maxParticles[view.trust] ?? 300, view.effectBudget?.particles ?? .max)
         var room = n
@@ -1199,11 +1236,10 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
             stats.metalParticles = r is P2MetalParticleRenderer
         }
         if let r = particleRenderer, r.layer.superlayer !== host {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
+            LoomLayerTransaction.begin(animated: false)
             r.layer.frame = host.bounds
             host.addSublayer(r.layer)
-            CATransaction.commit()
+            LoomLayerTransaction.commit()
         }
         p.spawn(room, colors: colors, random: { self.random() }, make)
         stats.particles = p.count
@@ -1213,11 +1249,9 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
     func pieceColors(_ value: Value) -> [UInt32] {
         guard let view, let list = value.asList else { return [] }
         let theme = view.theme
-        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         return list.prefix(8).compactMap { item in
             guard let ref = ColorRef(item), let color = theme.colorOrNil(ref),
-                  let rgb = color.converted(to: space, intent: .defaultIntent, options: nil)?.components,
-                  rgb.count >= 3 else { return nil }
+                  let rgb = LoomPhysicsColor.components(of: color) else { return nil }
             func byte(_ c: CGFloat) -> UInt32 { UInt32(max(0, min(255, (c * 255).rounded()))) }
             return byte(rgb[0]) << 16 | byte(rgb[1]) << 8 | byte(rgb[2])
         }
@@ -1236,23 +1270,22 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         particles?.clear()
         stats.particles = 0
         guard let r = particleRenderer else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        LoomLayerTransaction.begin(animated: false)
         r.layer.removeFromSuperlayer()
-        CATransaction.commit()
+        LoomLayerTransaction.commit()
         particleRenderer = nil
     }
 
     // MARK: input
 
     func local(_ p: CGPoint, _ view: LoomView) -> CGPoint? {
-        guard let c = container, let l = c.renderObject as? CALayer else { return nil }
+        guard let c = container, let l = c.renderObject as? LoomPluginLayer else { return nil }
         let q = l.convert(p, from: view.contentLayer)
         guard l.bounds.contains(q) else { return nil }
         return contentPoint(CGPoint(x: q.x - l.bounds.minX, y: q.y - l.bounds.minY))
     }
 
-    public func mouseDown(_ view: LoomView, at p: CGPoint, event: NSEvent) -> Bool {
+    public func mouseDown(_ view: LoomView, at p: CGPoint, event: LoomInputEvent) -> Bool {
         pressedWorld = nil
         guard !secondaries.isEmpty else { return mouseDownHere(view, at: p, event: event) }
         for w in orderedWorlds.reversed() where w.local(p, view) != nil {
@@ -1278,12 +1311,12 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         return mouseUpHere(view, at: p)
     }
 
-    func mouseDownHere(_ view: LoomView, at p: CGPoint, event: NSEvent) -> Bool {
+    func mouseDownHere(_ view: LoomView, at p: CGPoint, event: LoomInputEvent) -> Bool {
         guard let q = local(p, view) else { return false }
         if handlers.contains("key") || handlers.contains("keyUp") || drivesKeys, view.window?.firstResponder !== view { view.window?.makeFirstResponder(view) }
         let wp = V2(Float(q.x), Float(q.y)) / config.scale
         pointerActions &+= 1
-        dragSamples = (q, CACurrentMediaTime(), q, CACurrentMediaTime())
+        dragSamples = (q, LoomTraceClock.uptime(), q, LoomTraceClock.uptime())
         let point = SIMD3(Float(q.x), Float(q.y), 0)
         if let model = hitDeformable(point), model.drag, let e = model.element {
             let wasSleeping = model.body.sleeping
@@ -1328,11 +1361,11 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
 
     func mouseDraggedHere(_ view: LoomView, at p: CGPoint) -> Bool {
         guard let press = pressed else { return false }
-        guard let c = container, let l = c.renderObject as? CALayer else { return true }
+        guard let c = container, let l = c.renderObject as? LoomPluginLayer else { return true }
         let q = contentPoint(l.convert(p, from: view.contentLayer))
         if hypot(q.x - press.start.x, q.y - press.start.y) > 4 { pressed?.moved = true }
         pointerActions &+= 1
-        if let s = dragSamples { dragSamples = (s.2, s.3, q, CACurrentMediaTime()) }
+        if let s = dragSamples { dragSamples = (s.2, s.3, q, LoomTraceClock.uptime()) }
         if let grab = grabbedDeformable { grab.model.body.updateGrab(SIMD3(Float(q.x), Float(q.y), 0) + grab.offset) }
         if mouseJoint >= 0 {
             world.setJointTarget(mouseJoint, V2(Float(q.x), Float(q.y)) / config.scale)
@@ -1350,7 +1383,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
         pointerActions &+= 1
         grabbedDeformable?.model.body.updateGrab(nil)
         grabbedDeformable = nil
-        if handlers.contains("drop"), press.moved, let c = container, let l = c.renderObject as? CALayer {
+        if handlers.contains("drop"), press.moved, let c = container, let l = c.renderObject as? LoomPluginLayer {
             let q = contentPoint(l.convert(p, from: view.contentLayer))
             var v = CGPoint.zero
             if let i = index[ObjectIdentifier(press.element)] {
@@ -1411,7 +1444,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
     public func perform(_ name: String, _ args: [Value]) {
         guard owner == nil, !secondaries.isEmpty else { return performHere(name, args) }
         if LoomPhysicsPlugin.everyWorld.contains(name) {
-            for w in worlds { w.performHere(name, args) }
+            for w in worlds.reversed() { w.performHere(name, args) }
             return
         }
         world(for: name, args).performHere(name, args)
@@ -1428,6 +1461,10 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
             if let k = letterSet(id) { return letterSets[k].snap == nil ? letterSets[k].ids : [] }
             return target().map { [$0] } ?? []
         }
+        func takenOver() -> [Int32] {
+            if let i = args.first?.asString.flatMap({ body(named: $0) }) { endGlide(i) }
+            return targets()
+        }
         switch name {
         case "p2d.force":
             guard let b = target(), let fx = num(1), let fy = num(2) else { return }
@@ -1440,10 +1477,10 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
             startIfNeeded()
         case "p2d.push":
             guard let dx = num(1), let dy = num(2) else { return }
-            for b in targets() { world.setLinearVelocity(b, world.linearVelocity(b) + V2(dx, dy) / s) }
+            for b in takenOver() { world.setLinearVelocity(b, world.linearVelocity(b) + V2(dx, dy) / s) }
         case "p2d.velocity":
             guard let vx = num(1), let vy = num(2) else { return }
-            for b in targets() { world.setLinearVelocity(b, V2(vx, vy) / s) }
+            for b in takenOver() { world.setLinearVelocity(b, V2(vx, vy) / s) }
         case "p2d.glide":
             guard let id = args.first?.asString, let i = body(named: id),
                   case let .record(spec) = bodies[i].spec, spec["type"]?.asString == "kinematic",
@@ -1455,18 +1492,17 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
             let duration = max(min(seconds, 60), length(delta) * s / 20_000)
             guard let count = Int(exactly: (duration * config.hz).rounded(.up)) else { return }
             let steps = max(1, count)
+            endSteering(i)
             if bodies[i].drive == nil { driveCount += 1 }
             bodies[i].drive = Drive(destination: destination, steps: steps)
             world.setLinearVelocity(b, delta * (config.hz / Float(steps)))
         case "p2d.steer":
-            guard let id = args.first?.asString, let i = body(named: id), bodies[i].dynamic, let x = num(1), abs(x) <= 100_000 else { return }
+            guard let id = args.first?.asString, let i = body(named: id), world.bodyType(bodies[i].id) != .static, let x = num(1), abs(x) <= 100_000 else { return }
             let y = num(2).map { min(max($0, -100_000), 100_000) }
             let speed = min(max(num(3) ?? 0, 0), 2000)
+            if endGlide(i) { world.setLinearVelocity(bodies[i].id, .zero) }
             guard speed > 0 else {
-                if bodies[i].steering != nil {
-                    bodies[i].steering = nil
-                    steerCount -= 1
-                    bodies[i].walking = false
+                if endSteering(i) {
                     let v = world.linearVelocity(bodies[i].id)
                     world.setLinearVelocity(bodies[i].id, V2(0, y == nil ? v.y : 0))
                 }
@@ -1482,7 +1518,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
             for b in targets() { world.setAngularVelocity(b, world.angularVelocity(b) + w * .pi / 180) }
         case "p2d.jump":
             let power = max(0, min(num(1) ?? 520, 5000)), spin = max(0, min(num(2) ?? 540, 7200))
-            for b in targets() {
+            for b in takenOver() {
                 world.setLinearVelocity(b, world.linearVelocity(b) + V2((random() - 0.5) * 0.4 * power, -(0.55 + 0.45 * random()) * power) / s)
                 world.setAngularVelocity(b, world.angularVelocity(b) + (random() - 0.5) * 2 * spin * .pi / 180)
             }
@@ -1491,7 +1527,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
             let a = num(3).map { $0 * .pi / 180 } ?? world.angle(b)
             world.setTransform(b, position: V2(x, y) / s, angle: a)
         case "p2d.toss":
-            for b in targets() {
+            for b in takenOver() {
                 world.setLinearVelocity(b, V2((random() - 0.5) * 600, -700 - random() * 400) / s)
                 world.setAngularVelocity(b, (random() - 0.5) * 12)
             }
@@ -1547,10 +1583,7 @@ public final class LoomPhysicsPlugin: LoomViewPlugin {
 extension LoomPhysicsPlugin {
     // MARK: joints
 
-    func vec(_ v: Value?) -> V2? {
-        guard let l = v?.asList, l.count == 2, let x = l[0].asDouble, let y = l[1].asDouble, x.isFinite, y.isFinite else { return nil }
-        return V2(Float(max(-20_000, min(20_000, x))), Float(max(-20_000, min(20_000, y))))
-    }
+    func vec(_ v: Value?) -> V2? { P2Spec.vec(v) }
 
     var jointLimit: Int {
         min(Loom2D.maxJointsPerWorld[view?.trust ?? .untrusted] ?? 100, view?.effectBudget?.joints ?? .max)
@@ -1570,26 +1603,32 @@ extension LoomPhysicsPlugin {
         pendingJoints = false
         var byId: [String: Int32] = [:]
         for b in bodies where !b.element.style.id.isEmpty { byId[b.element.style.id] = b.id }
+        var existing: [Int32: Set<Int>] = [:]
+        for r in records { existing[r.owner, default: []].insert(r.slot) }
         let limit = jointLimit
         var built = false
         for i in bodies.indices where !bodies[i].jointsBuilt {
             guard case let .list(items) = bodies[i].joint else { bodies[i].jointsBuilt = true; continue }
             var targets: [Int: (Int32, String)] = [:]
-            var ready = true
+            var complete = true
             for (slot, item) in items.prefix(16).enumerated() where !bodies[i].brokenJoints.contains(slot) {
                 guard case let .record(r) = item else { continue }
                 let to = r["to"]?.asString ?? ""
                 if to.isEmpty { targets[slot] = (-1, "") }
                 else if let t = byId[to], t != bodies[i].id { targets[slot] = (t, "") }
                 else if anchors[to] != nil { targets[slot] = (-1, to) }
-                else { ready = false; break }
+                else { complete = false }
             }
-            guard ready else { pendingJoints = true; continue }
-            bodies[i].jointsBuilt = true
+            bodies[i].jointsBuilt = complete
+            if !complete { pendingJoints = true }
             for (slot, item) in items.prefix(16).enumerated() {
                 guard stats.joints < limit else { break }
-                guard case let .record(r) = item, let (target, anchorId) = targets[slot] else { continue }
-                if build(owner: bodies[i], r, target: target, anchorId: anchorId, slot: slot) { built = true }
+                guard case let .record(r) = item, let (target, anchorId) = targets[slot],
+                      existing[bodies[i].id]?.contains(slot) != true else { continue }
+                if build(owner: bodies[i], r, target: target, anchorId: anchorId, slot: slot) {
+                    built = true
+                    existing[bodies[i].id, default: []].insert(slot)
+                }
             }
         }
         return built
@@ -1604,18 +1643,21 @@ extension LoomPhysicsPlugin {
     }
 
     func dropJoints(touching body: Int32) {
-        var owners: Set<Int32> = [body]
-        for r in records where r.target == body { owners.insert(r.owner) }
+        var rebuild = Set<Int32>()
         var k = records.count - 1
         while k >= 0 {
-            if owners.contains(records[k].owner) { destroy(at: k) }
+            let r = records[k]
+            if r.owner == body || r.target == body {
+                if r.owner != body { rebuild.insert(r.owner) }
+                destroy(at: k)
+            }
             k -= 1
         }
-        guard owners.count > 1 else { return }
-        for i in bodies.indices where bodies[i].id != body && owners.contains(bodies[i].id) {
+        guard !rebuild.isEmpty else { return }
+        for i in bodies.indices where rebuild.contains(bodies[i].id) {
             bodies[i].jointsBuilt = false
-            pendingJoints = true
         }
+        pendingJoints = true
     }
 
     func anchorJoints(_ r: JointRecord) -> ArraySlice<Int32> { r.joints.prefix(r.links.isEmpty ? 1 : 2) }
@@ -1625,10 +1667,9 @@ extension LoomPhysicsPlugin {
         for j in r.joints { world.destroyJoint(j) }
         for l in r.links { world.destroyBody(l) }
         if let rope = r.rope {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            rope.removeFromSuperlayer()
-            CATransaction.commit()
+            LoomLayerTransaction.begin(animated: false)
+            rope.remove()
+            LoomLayerTransaction.commit()
         }
         stats.joints -= r.count
         records.remove(at: k)
@@ -1853,38 +1894,19 @@ extension LoomPhysicsPlugin {
         let rj = world.createJoint(rope)
         if rj >= 0 { rec.joints.insert(rj, at: 0) }
         rec.linkHalf = half
-        guard let host = container?.renderObject as? CALayer else { return }
-        let layer = CAShapeLayer()
-        layer.fillColor = nil
-        layer.lineWidth = CGFloat(width * s)
-        layer.lineCap = .round
-        layer.lineJoin = .round
+        guard let host = container?.renderObject as? LoomPluginLayer else { return }
         let color = r["color"].flatMap(ColorRef.init).flatMap { view?.theme.colorOrNil($0) }
-        layer.strokeColor = color ?? view?.theme.colorOrNil(.token("secondaryText")) ?? CGColor(gray: 0.5, alpha: 1)
-        layer.frame = host.bounds
-        layer.zPosition = -1
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        host.insertSublayer(layer, at: 0)
-        CATransaction.commit()
-        rec.rope = layer
+        rec.rope = LoomRopeShape(width: CGFloat(width * s), color: color ?? view?.theme.colorOrNil(.token("secondaryText")), in: host)
     }
 
     func drawRopes(alpha: Float) {
         let s = CGFloat(config.scale)
         for r in records {
-            guard let layer = r.rope, !r.links.isEmpty else { continue }
-            guard r.links.contains(where: { world.isAwake($0) }) || layer.path == nil else { continue }
-            let path = CGMutablePath()
+            guard let rope = r.rope, !r.links.isEmpty else { continue }
+            guard r.links.contains(where: { world.isAwake($0) }) || !rope.isDrawn else { continue }
             let first = world.interpolatedTransform(r.target >= 0 ? r.target : world.groundBody, alpha: alpha).apply(r.localA)
-            path.move(to: CGPoint(x: CGFloat(first.x) * s, y: CGFloat(first.y) * s))
-            for l in r.links {
-                let xf = world.interpolatedTransform(l, alpha: alpha)
-                let e = xf.apply(V2(r.linkHalf, 0))
-                path.addLine(to: CGPoint(x: CGFloat(e.x) * s, y: CGFloat(e.y) * s))
-            }
-            if let host = layer.superlayer, layer.frame != host.bounds { layer.frame = host.bounds }
-            layer.path = path
+            let ends = r.links.map { world.interpolatedTransform($0, alpha: alpha).apply(V2(r.linkHalf, 0)) }
+            rope.draw(([first] + ends).map { CGPoint(x: CGFloat($0.x) * s, y: CGFloat($0.y) * s) })
         }
     }
 
@@ -1915,7 +1937,7 @@ extension LoomPhysicsPlugin {
 
     // MARK: keys
 
-    static func keyName(_ event: NSEvent) -> String {
+    static func keyName(_ event: LoomInputEvent) -> String {
         LoomPlugins.keyName(event)
     }
 
@@ -1929,7 +1951,7 @@ extension LoomPhysicsPlugin {
         return isAttached(c, root)
     }
 
-    public func keyDown(_ view: LoomView, event: NSEvent) -> Bool {
+    public func keyDown(_ view: LoomView, event: LoomInputEvent) -> Bool {
         let shown = worlds.filter { $0.containerOnScreen }
         guard !shown.isEmpty else { return false }
         if !event.isARepeat { heldKeyNames[event.keyCode] = LoomPhysicsPlugin.keyName(event) }
@@ -1954,7 +1976,7 @@ extension LoomPhysicsPlugin {
         return taken || driving
     }
 
-    public func keyUp(_ view: LoomView, event: NSEvent) -> Bool {
+    public func keyUp(_ view: LoomView, event: LoomInputEvent) -> Bool {
         heldKeyNames[event.keyCode] = nil
         guard keysDown.remove(event.keyCode) != nil else { return false }
         let name = LoomPhysicsPlugin.keyName(event)
@@ -1996,11 +2018,12 @@ extension LoomPhysicsPlugin {
             guard let x1 = num(0), let y1 = num(1), let x2 = num(2), let y2 = num(3) else { return .null }
             let a = V2(x1, y1) / s, b = V2(x2, y2) / s
             guard length(b - a) > 0 else { return .null }
-            let rigid = world.rayCastClosest(from: a, to: b, mask: layerMask(args, 4))
+            let mask = layerMask(args, 4)
+            let rigid = world.rayCastClosest(from: a, to: b, mask: mask)
             var nearest = rigid?.fraction ?? 1
             var normal = rigid?.normal ?? .zero
             var id = rigid.map { eventID($0.body) } ?? ""
-            for model in deformables {
+            for model in deformables where model.body.category & mask != 0 {
                 if let hit = model.body.raycast(from: SIMD3(x1, y1, 0), to: SIMD3(x2, y2, 0)), hit.fraction < nearest {
                     (nearest, normal, id) = (hit.fraction, V2(hit.normal.x, hit.normal.y), model.element?.style.id ?? "")
                 }
@@ -2095,6 +2118,222 @@ extension LoomPhysicsPlugin {
             if let v = value(for: w) {
                 stats.readBacks += 1
                 w.emit(v)
+            }
+        }
+    }
+}
+
+extension LoomPhysicsPlugin {
+    func renderDeformables(alpha: Float) {
+        guard let host = container?.renderObject as? LoomPluginLayer else { return }
+        for model in deformables where model.dirty {
+            guard let element = model.element, let layer = element.renderObject as? LoomPluginLayer else { continue }
+            let state = model.body
+            let fraction: Float = state.sleeping ? 1 : alpha
+            let positions = state.positions.indices.map { state.sample($0, alpha: fraction) }
+            let center = positions.reduce(.zero, +) / Float(positions.count)
+            model.displayedCenter = center
+            func point(_ p: SIMD3<Float>) -> CGPoint { CGPoint(x: CGFloat(p.x), y: CGFloat(p.y)) }
+            switch state.kind {
+            case .soft:
+                let inset = SIMD3(Float(layer.bounds.midX), Float(layer.bounds.midY), 0)
+                let transform = deformableTransform(model)
+                model.shape.drawBody(positions.map(point), clip: positions.map { point($0 - center + inset) },
+                                     transform: view?.composedTransform(element, from: self, transform) ?? transform, of: layer)
+            case .rope, .chain, .cloth:
+                model.shape.drawEdges(state.edges.filter(\.intact).map { (point(positions[$0.a]), point(positions[$0.b])) },
+                                      width: state.kind == .cloth ? 2 : CGFloat(state.radius * 2), of: layer)
+            case .fluid, .particles:
+                model.shape.drawParticles(positions.map(point), radius: CGFloat(state.radius * (state.kind == .fluid ? 1.45 : 1)), of: layer)
+            }
+            model.shape.show(in: host, opacity: Float(element.style.opacity))
+            model.dirty = false
+        }
+    }
+
+    func deformableTransform(_ model: P2Deformable) -> LoomPluginTransform {
+        var t = LoomPluginLayerPose.identity
+        t.m41 = CGFloat(model.displayedCenter.x) - model.layout.x
+        t.m42 = CGFloat(model.displayedCenter.y) - model.layout.y
+        return t
+    }
+}
+
+protocol P2ParticleRenderer: AnyObject {
+    var layer: CALayer { get }
+    var drawableWaitMs: Double { get }
+    func draw(_ particles: P2Particles, size: CGSize, scale: CGFloat)
+}
+
+final class P2MetalParticleRenderer: P2ParticleRenderer {
+    static let textureMemoryCap = 24 << 20
+    static let framesInFlight = 3
+
+    struct Shared {
+        let device: MTLDevice
+        let queue: MTLCommandQueue
+        let pipeline: MTLRenderPipelineState
+    }
+
+    static var sharedState: Shared?
+    static var failed = false
+
+    static func shared() -> Shared? {
+        if let s = sharedState { return s }
+        if failed { return nil }
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
+              let library = try? device.makeLibrary(source: shaderSource, options: nil),
+              let vertex = library.makeFunction(name: "loom2dParticleVertex"), let fragment = library.makeFunction(name: "loom2dParticleFragment") else {
+            failed = true
+            return nil
+        }
+        let d = MTLRenderPipelineDescriptor()
+        d.vertexFunction = vertex
+        d.fragmentFunction = fragment
+        let a = d.colorAttachments[0]!
+        a.pixelFormat = .bgra8Unorm
+        a.isBlendingEnabled = true
+        a.sourceRGBBlendFactor = .one
+        a.sourceAlphaBlendFactor = .one
+        a.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        a.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        guard let pipeline = try? device.makeRenderPipelineState(descriptor: d) else {
+            failed = true
+            return nil
+        }
+        let s = Shared(device: device, queue: queue, pipeline: pipeline)
+        sharedState = s
+        return s
+    }
+
+    static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct Instance { float2 pos; float2 ax; float2 ay; uint color; uint shape; };
+    struct VOut { float4 position [[position]]; float2 uv; float4 color; uint shape [[flat]]; };
+    vertex VOut loom2dParticleVertex(uint vid [[vertex_id]], uint iid [[instance_id]], const device Instance *instances [[buffer(0)]], constant float2 &viewport [[buffer(1)]]) {
+        Instance i = instances[iid];
+        float2 c = float2((vid & 1) ? 1.0 : -1.0, (vid & 2) ? 1.0 : -1.0);
+        float2 p = i.pos + i.ax * c.x + i.ay * c.y;
+        VOut o;
+        o.position = float4(p.x / viewport.x * 2.0 - 1.0, 1.0 - p.y / viewport.y * 2.0, 0.0, 1.0);
+        o.uv = c;
+        o.color = unpack_unorm4x8_to_float(i.color);
+        o.shape = i.shape;
+        return o;
+    }
+    fragment float4 loom2dParticleFragment(VOut in [[stage_in]]) {
+        float d = in.shape == 1 ? length(in.uv) : max(abs(in.uv.x), abs(in.uv.y));
+        float w = max(fwidth(d), 0.001);
+        float a = 1.0 - smoothstep(1.0 - w, 1.0, d);
+        return in.color * a;
+    }
+    """
+
+    let shared: Shared
+    let metalLayer = CAMetalLayer()
+    var layer: CALayer { metalLayer }
+    var drawableWaitMs: Double = 0
+    let inFlight = DispatchSemaphore(value: P2MetalParticleRenderer.framesInFlight)
+
+    init?() {
+        guard let s = P2MetalParticleRenderer.shared() else { return nil }
+        shared = s
+        metalLayer.device = s.device
+        metalLayer.pixelFormat = .bgra8Unorm
+        metalLayer.isOpaque = false
+        metalLayer.framebufferOnly = true
+        if #available(macOS 10.13.2, *) { metalLayer.maximumDrawableCount = P2MetalParticleRenderer.framesInFlight }
+        metalLayer.allowsNextDrawableTimeout = true
+        metalLayer.zPosition = 1000
+    }
+
+    func draw(_ particles: P2Particles, size: CGSize, scale: CGFloat) {
+        drawableWaitMs = 0
+        guard (1...16_384).contains(size.width), (1...16_384).contains(size.height) else { return }
+        var s = scale.isFinite ? min(max(1, scale), 8) : 1
+        let perScale = Double(size.width * size.height) * 4 * Double(P2MetalParticleRenderer.framesInFlight)
+        if perScale * Double(s * s) > Double(P2MetalParticleRenderer.textureMemoryCap) {
+            s = max(0.5, CGFloat((Double(P2MetalParticleRenderer.textureMemoryCap) / perScale).squareRoot()))
+        }
+        let drawable = CGSize(width: min(16_384, max(1, floor(size.width * s))),
+                              height: min(16_384, max(1, floor(size.height * s))))
+        if metalLayer.contentsScale != s { metalLayer.contentsScale = s }
+        if metalLayer.drawableSize != drawable { metalLayer.drawableSize = drawable }
+        let n = particles.count
+        guard inFlight.wait(timeout: .now()) == .success else { return }
+        let waitStart = DispatchTime.now().uptimeNanoseconds
+        let next = metalLayer.nextDrawable()
+        drawableWaitMs = Double(DispatchTime.now().uptimeNanoseconds - waitStart) / 1e6
+        guard let target = next, let commands = shared.queue.makeCommandBuffer() else {
+            inFlight.signal()
+            return
+        }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target.texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        pass.colorAttachments[0].storeAction = .store
+        let instances = (0..<n).map(particles.instance)
+        if n > 0, let buffer = shared.device.makeBuffer(bytes: instances, length: n * MemoryLayout<P2ParticleInstance>.stride, options: .storageModeShared),
+           let encoder = commands.makeRenderCommandEncoder(descriptor: pass) {
+            var viewport = SIMD2<Float>(Float(size.width), Float(size.height))
+            encoder.setRenderPipelineState(shared.pipeline)
+            encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+            encoder.setVertexBytes(&viewport, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: n)
+            encoder.endEncoding()
+        } else if let encoder = commands.makeRenderCommandEncoder(descriptor: pass) {
+            encoder.endEncoding()
+        }
+        let semaphore = inFlight
+        commands.addCompletedHandler { _ in semaphore.signal() }
+        commands.present(target)
+        commands.commit()
+    }
+}
+
+final class P2LayerParticleRenderer: P2ParticleRenderer {
+    static let maxLayers = 300
+    let layer = CALayer()
+    let drawableWaitMs: Double = 0
+    private struct LayerSlot {
+        let layer: CALayer
+        var shownColor: UInt32?
+    }
+
+    private var pool: [LayerSlot] = []
+
+    init() {
+        layer.zPosition = 1000
+    }
+
+    func draw(_ particles: P2Particles, size: CGSize, scale: CGFloat) {
+        let n = min(particles.count, P2LayerParticleRenderer.maxLayers)
+        while pool.count < n {
+            let l = CALayer()
+            l.actions = ["position": NSNull(), "bounds": NSNull(), "transform": NSNull(), "backgroundColor": NSNull(), "opacity": NSNull(), "hidden": NSNull()]
+            layer.addSublayer(l)
+            pool.append(LayerSlot(layer: l))
+        }
+        for i in 0..<pool.count {
+            let l = pool[i].layer
+            guard i < n else {
+                l.isHidden = true
+                continue
+            }
+            let p = particles.instance(i)
+            let hw = CGFloat(hypot(p.axx, p.axy)), hh = CGFloat(hypot(p.ayx, p.ayy))
+            l.isHidden = false
+            l.bounds = CGRect(x: 0, y: 0, width: hw * 2, height: max(hh * 2, 0.5))
+            l.position = CGPoint(x: CGFloat(p.px), y: CGFloat(p.py))
+            l.transform = CATransform3DMakeRotation(CGFloat(atan2(p.axy, p.axx)), 0, 0, 1)
+            l.cornerRadius = particles.shape[i] == 1 ? hw : 0
+            if pool[i].shownColor != p.color {
+                let a = CGFloat(p.color >> 24) / 255
+                let scale: CGFloat = a > 0 ? 1 / (a * 255) : 0
+                l.backgroundColor = CGColor.loomSRGB(red: CGFloat(p.color & 0xFF) * scale, green: CGFloat(p.color >> 8 & 0xFF) * scale, blue: CGFloat(p.color >> 16 & 0xFF) * scale, alpha: a)
+                pool[i].shownColor = p.color
             }
         }
     }

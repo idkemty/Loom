@@ -104,6 +104,17 @@ final class LimitsTests: XCTestCase {
         XCTAssertEqual(Value.double(42.9).asInt, 42)
     }
 
+    func testCoordinatesOfADocumentAreNumbersInsideTheLimit() {
+        XCTAssertNil(Value.double(.nan).asCoordinate)
+        XCTAssertNil(Value.string("nan").asCoordinate)
+        XCTAssertNil(Value.null.asCoordinate)
+        XCTAssertEqual(Value.double(.infinity).asCoordinate, 1e7)
+        XCTAssertEqual(Value.string("-infinity").asCoordinate, -1e7)
+        XCTAssertEqual(Value.double(1e300).asCoordinate, 1e7)
+        XCTAssertEqual(Value.string("-3.5").asCoordinate, -3.5)
+        XCTAssertEqual(Value.int(12).asCoordinate, 12)
+    }
+
     func testNestedEagerForEachStopsAtTheElementBudget() throws {
         let source = "VStack { for i in range(2000) { VStack { for j in range(2000) { Text(\"x\") } } } }"
         var r: LoomRuntime!
@@ -111,6 +122,17 @@ final class LimitsTests: XCTestCase {
         XCTAssertNotNil(r.exceeded)
         XCTAssertLessThan(r.liveElements, LoomRuntimeLimits.elements + 10_000)
         XCTAssertLessThan(t, 30)
+    }
+
+    func testAnEagerListUpdateUnderTheElementBudgetKeepsEveryRow() throws {
+        let document = try Document(data: LoomCompiler.compile("state items = []\nVStack { for item in items { Text(\"\\(item)\") } }").encoded())
+        let r = LoomRuntime(document: document, initialState: ["items": .list((0..<30).map(Value.int))], trust: .untrusted, maximumElements: 100)
+        _ = r.flush()
+        let built = r.liveElements
+        r.set("items", .list((0..<31).map(Value.int)))
+        _ = r.flush()
+        XCTAssertNil(r.exceeded)
+        XCTAssertEqual(r.liveElements, built + 2)
     }
 
     func testSteadyCheapWorkIsNeverCut() throws {
@@ -189,6 +211,22 @@ final class LimitsTests: XCTestCase {
         let t = try elapsed { r = try runtime("state s = \"\"\nstate t = \"\"\nVStack { for i in range(2000) { Text(s.upper == t) } }", state: ["s": bigString()]) }
         XCTAssertEqual(r.exceeded.map { $0.hasPrefix("evaluation ran longer") || $0 == "frame instruction limit" }, true)
         XCTAssertLessThan(t, LoomRuntimeLimits.evaluationSeconds + 2)
+    }
+
+    func testAMoveRunsAfterAnActionThatStoppedAtALimit() throws {
+        let r = try runtime("""
+        state items = ["a", "b"]
+        state moved = 0
+        state delay = 1000
+        on late() { after(delay) { moved = 0 } }
+        VStack { for item in items { Text(item) }.onMove { moved = to } }
+        """, trust: .user)
+        r.handle("late")
+        XCTAssertEqual(r.lastActionError, "timer limit")
+        var loop: Element?
+        r.root.forEachDescendant { if $0.kind == .forEach { loop = $0 } }
+        r.performMove(try XCTUnwrap(loop), from: 0, to: 1)
+        XCTAssertEqual(r.value(of: "moved"), .int(1))
     }
 
     func testBitmapLimits() {

@@ -70,7 +70,7 @@ final class PagerTests: XCTestCase {
     func element(_ view: LoomView, _ id: String) throws -> Element { try XCTUnwrap(view.element(id: id)) }
     func double(_ view: LoomView, _ name: String) -> Double { view.runtime.value(of: name)?.asDouble ?? .nan }
     func int(_ view: LoomView, _ name: String) -> Int { view.runtime.value(of: name)?.asInt ?? -1 }
-    func spring(_ pager: Element) -> CASpringAnimation? { (pager.renderObject as? ScrollLayer)?.content.animation(forKey: LoomView.revealKey) as? CASpringAnimation }
+    func spring(_ pager: Element) -> CASpringAnimation? { (pager.renderObject as? ScrollLayer)?.content.animation(forKey: LoomRevealMotion.key) as? CASpringAnimation }
     func waitUntil(_ condition: () -> Bool, timeout: Double = 5, file: StaticString = #filePath, line: UInt = #line) {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() && Date() < deadline {
@@ -92,6 +92,18 @@ final class PagerTests: XCTestCase {
         XCTAssertNil(p1.renderObject)
         XCTAssertNil(p2.renderObject)
         XCTAssertFalse(view.pagerBlocksSwipeBack)
+    }
+
+    func testScrollKeysActOnTheSelectedPage() throws {
+        let view = try make()
+        view.runtime.set("page", .int(1))
+        view.updateNow()
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: try XCTUnwrap(window).windowNumber, context: nil, characters: " ", charactersIgnoringModifiers: " ",
+            isARepeat: true, keyCode: 49))
+        view.keyDown(with: event)
+        XCTAssertGreaterThan(try element(view, "p1").scrollOffset.y, 0)
+        XCTAssertEqual(try element(view, "p0").scrollOffset.y, 0)
     }
 
     func testKeyboardFocusStaysOnTheSelectedPage() throws {
@@ -496,51 +508,53 @@ final class PagerTests: XCTestCase {
         return out
     }
 
-    func testALiveResizeLaysOutOnlyTheShownPageAndTheOtherOneWhenItEnds() throws {
+    func testALiveResizeLaysOutOnlyTheShownPageAndTheOtherOneWhenItShows() throws {
         let view = try make(source: PagerTests.framedSource)
         let p0 = try element(view, "p0"), p1 = try element(view, "p1")
         XCTAssertEqual(p0.frame, CGRect(x: 0, y: 0, width: 400, height: 330))
         XCTAssertEqual(p1.frame, CGRect(x: 400, y: 0, width: 400, height: 330))
-        var detached: [(Element, CGSize?)] = []
-        p1.forEachDescendant { if $0 !== p1, !$0.kind.isTransparent { detached.append(($0, $0.measuredFor)) } }
-        XCTAssertEqual(texts(p1).count, 24)
-        XCTAssertTrue(detached.allSatisfy { $0.1 != nil })
+        let hidden = texts(p1)
+        XCTAssertEqual(hidden.count, 24)
+        XCTAssertTrue(hidden.allSatisfy { $0.measuredFor == nil }, "a page is laid out when it shows")
 
         view.viewWillStartLiveResize()
         for w in stride(from: CGFloat(398), through: 340, by: -2) {
             view.setFrameSize(NSSize(width: w, height: 330))
         }
         XCTAssertEqual(p0.frame, CGRect(x: 0, y: 0, width: 340, height: 330))
-        XCTAssertLessThanOrEqual(texts(p0).filter { $0.frame.minY < 330 }.map(\.frame.maxX).max() ?? .infinity, 340)
-        XCTAssertEqual(p1.frame.minX, 340, "the detached page waits in its slot")
-        XCTAssertEqual(p1.frame.width, 400, "with the layout it had before the resize")
-        for (e, measured) in detached {
-            XCTAssertEqual(e.measuredFor, measured, "nothing on the detached page is measured while the resize runs")
-        }
-        XCTAssertTrue(view.layoutEngine.hasDeferredResize)
+        XCTAssertLessThanOrEqual(visible(p0).map(\.maxX).max() ?? .infinity, 340)
+        XCTAssertEqual(p1.frame, CGRect(x: 340, y: 0, width: 340, height: 330), "the detached page waits in its slot")
+        XCTAssertTrue(hidden.allSatisfy { $0.measuredFor == nil }, "nothing on the detached page is measured while the resize runs")
 
         view.viewDidEndLiveResize()
         XCTAssertFalse(view.layoutEngine.hasDeferredResize)
         XCTAssertLessThanOrEqual(texts(p0).map(\.frame.maxX).max() ?? .infinity, 340)
-        XCTAssertEqual(p1.frame, CGRect(x: 340, y: 0, width: 340, height: 330))
-        XCTAssertEqual(texts(p1).map(\.frame), texts(p0).map(\.frame), "the detached page settles exactly like the shown one")
+        XCTAssertTrue(hidden.allSatisfy { $0.measuredFor == nil })
+        let settled = texts(p0).map(\.frame)
 
+        view.runtime.set("page", .int(1))
+        view.updateNow()
+        XCTAssertEqual(texts(p1).map(\.frame), settled, "the page settles exactly like the one that was shown")
         view.setFrameSize(NSSize(width: 360, height: 330))
-        XCTAssertEqual(p1.frame, CGRect(x: 360, y: 0, width: 360, height: 330), "outside a live resize both pages follow the width")
-        XCTAssertEqual(texts(p1).map(\.frame), texts(p0).map(\.frame))
+        view.runtime.set("page", .int(0))
+        view.updateNow()
+        XCTAssertEqual(p0.frame.size, CGSize(width: 360, height: 330))
+        XCTAssertEqual(texts(p0).map(\.frame), texts(p1).map(\.frame), "a page that was shown before follows the new width when it returns")
     }
+
+    private func visible(_ page: Element) -> [CGRect] { texts(page).map(\.frame).filter { $0.minY < 330 } }
 
     func testASwipeDuringALiveResizeLaysOutTheNeighbourAtTheNewWidthBeforeItShows() throws {
         let view = try make(source: PagerTests.framedSource)
         let p0 = try element(view, "p0"), p1 = try element(view, "p1")
         view.viewWillStartLiveResize()
         view.setFrameSize(NSSize(width: 360, height: 330))
-        XCTAssertEqual(p1.frame.width, 400)
+        XCTAssertTrue(texts(p1).allSatisfy { $0.measuredFor == nil })
         XCTAssertNil(p1.renderObject)
         drag(view, [(0, PagerTests.began, 0), (-30, PagerTests.changed, 16)])
         XCTAssertTrue(p1.rendered)
         XCTAssertEqual(p1.frame, CGRect(x: 360, y: 0, width: 360, height: 330))
-        XCTAssertEqual(texts(p1).map(\.frame), texts(p0).map(\.frame))
+        XCTAssertEqual(visible(p1), visible(p0))
         drag(view, [(-60, PagerTests.changed, 32), (-60, PagerTests.changed, 48), (-60, PagerTests.changed, 64), (0, PagerTests.ended, 600)])
         XCTAssertEqual(int(view, "page"), 1)
         view.setFrameSize(NSSize(width: 350, height: 330))
@@ -548,7 +562,181 @@ final class PagerTests: XCTestCase {
         view.viewDidEndLiveResize()
         XCTAssertFalse(view.layoutEngine.hasDeferredResize)
         XCTAssertEqual(p0.frame, CGRect(x: 0, y: 0, width: 350, height: 330))
-        XCTAssertEqual(texts(p1).map(\.frame), texts(p0).map(\.frame))
+        let settled = texts(p1).map(\.frame)
+        view.runtime.set("page", .int(0))
+        view.updateNow()
+        XCTAssertEqual(texts(p0).map(\.frame), settled)
+    }
+
+    static let listsSource = """
+    state page = 0
+    state pos = 0.0
+    state first = []
+    state second = []
+    state third = []
+    component Rows(rows) {
+        ScrollView { List(spacing: 0) { for r in rows key r.id {
+            VStack(spacing: 2, alignment: .leading) {
+                HStack { Text(r.title).lineLimit(1); Spacer(); if r.count > 0 { Text("\\(r.count)") } }
+                Text(r.text)
+            }.padding(h: 12, v: 8).fillWidth()
+        } } }.fillWidth().fillHeight()
+    }
+    VStack(spacing: 0) {
+        Text("header").frame(height: 30)
+        Pager(selection: $page) {
+            ZStack { Rows(rows: first) }.id("p0")
+            ZStack { Rows(rows: second) }.id("p1")
+            ZStack { Rows(rows: third) }.id("p2")
+        }.onPage { pos = position }.fillWidth().fillHeight().id("pager")
+    }
+    on key(name) { if name == "tab" { page = (page + 1) % 3 } }
+    """
+
+    static func rows(_ name: String, long: Int = 0) -> Value {
+        .list((0..<20).map { i in
+            let text = i < long ? "\(name) \(i) grew into a much longer text that wraps over several lines in a narrow column of four hundred points or fewer" : "\(name) \(i)"
+            return .record(["id": .int(i), "title": .string("\(name) \(i)"), "count": .int(i < long ? i + 1 : 0), "text": .string(text)])
+        })
+    }
+
+    private func listsView() throws -> LoomView {
+        let view = try make(source: PagerTests.listsSource)
+        for name in ["first", "second", "third"] { view.runtime.set(name, PagerTests.rows(name)) }
+        view.updateNow()
+        return view
+    }
+
+    private func change(_ view: LoomView, _ name: String, row: Int, _ text: String) {
+        _ = view.runtime.applyListOps(name, [.patch(key: .int(row), fields: ["text": .string(text), "count": .int(row + 1)], at: row)])
+        view.updateNow()
+    }
+
+    private func assertLaidOut(_ view: LoomView, _ id: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        let page = try element(view, id)
+        func shot() -> [String] {
+            let origin = view.rect(of: page).origin
+            return texts(page).map { "\($0.style.text) \(view.rect(of: $0).offsetBy(dx: -origin.x, dy: -origin.y))" }
+        }
+        let shown = shot()
+        XCTAssertTrue(page.rendered, file: file, line: line)
+        XCTAssertFalse(shown.isEmpty, file: file, line: line)
+        view.runtime.invalidateAllLayout()
+        view.updateNow()
+        XCTAssertEqual(shown, shot(), file: file, line: line)
+    }
+
+    private let grown = "changed while hidden into a much longer text that wraps over several lines in a narrow column of four hundred points or fewer"
+
+    func testChangesOnAHiddenPageAreLaidOutWhenADragAttachesIt() throws {
+        let view = try listsView()
+        let pager = try element(view, "pager"), p1 = try element(view, "p1")
+        for row in 0..<4 { change(view, "second", row: row, grown) }
+        XCTAssertTrue(texts(p1).allSatisfy { $0.measuredFor == nil }, "nothing on the hidden page is measured")
+        drag(view, [(0, PagerTests.began, 0), (-30, PagerTests.changed, 16)])
+        XCTAssertTrue(p1.rendered)
+        XCTAssertEqual(pager.scrollOffset.x, 0)
+        XCTAssertFalse(view.layoutEngine.holdsLayout(in: p1))
+        XCTAssertTrue(texts(p1).contains { $0.measuredFor != nil })
+        let attached = view.layoutEngine.measureCount
+        drag(view, [(-30, PagerTests.changed, 32), (-30, PagerTests.changed, 48)])
+        XCTAssertEqual(view.layoutEngine.measureCount, attached, "dragging measures nothing")
+        XCTAssertEqual(pager.scrollOffset.x, 90)
+        XCTAssertEqual(double(view, "pos"), 0.225, accuracy: 0.0001)
+        change(view, "third", row: 0, grown)
+        XCTAssertTrue(texts(try element(view, "p2")).allSatisfy { $0.measuredFor == nil })
+        try assertLaidOut(view, "p1")
+    }
+
+    func testAChangedHiddenPageIsLaidOutHoweverItIsReached() throws {
+        let ways: [(LoomView) throws -> Void] = [
+            { view in XCTAssertTrue(view.handle("key", [.string("tab")])); XCTAssertTrue(view.handle("key", [.string("tab")])) },
+            { view in view.runtime.set("page", .int(2)); view.updateNow() },
+            { view in
+                view.runtime.set("third", PagerTests.rows("third", long: 9))
+                view.runtime.set("page", .int(2))
+                view.updateNow()
+            },
+            { view in
+                for start in [UInt64(1000), 1100] {
+                    self.drag(view, [(0, PagerTests.began, start), (-60, PagerTests.changed, start + 8), (-60, PagerTests.changed, start + 16), (-60, PagerTests.changed, start + 24), (0, PagerTests.ended, start + 32)])
+                }
+            },
+        ]
+        for (i, reach) in ways.enumerated() {
+            let view = try listsView()
+            for row in 0..<4 {
+                change(view, "second", row: row, grown)
+                change(view, "third", row: row, grown)
+            }
+            try reach(view)
+            XCTAssertEqual(int(view, "page"), 2, "way \(i)")
+            try assertLaidOut(view, "p2")
+        }
+    }
+
+    func testAHiddenPageKeepsUpWithResizeThemeAndRowChanges() throws {
+        let changes: [(LoomView) -> Void] = [
+            { $0.setFrameSize(NSSize(width: 300, height: 330)) },
+            { $0.theme = .dark },
+            { view in view.runtime.set("second", PagerTests.rows("second", long: 7)); view.updateNow() },
+            { view in _ = view.runtime.applyListOps("second", [.remove(key: .int(2), at: 2)]); view.updateNow() },
+            { view in view.viewWillStartLiveResize(); view.setFrameSize(NSSize(width: 280, height: 330)) },
+        ]
+        for (i, apply) in changes.enumerated() {
+            for swipes in [false, true] {
+                let view = try listsView()
+                for row in 0..<4 { change(view, "second", row: row, grown) }
+                apply(view)
+                change(view, "second", row: 1, "short again")
+                if swipes {
+                    drag(view, [(0, PagerTests.began, 0), (-30, PagerTests.changed, 16)])
+                } else {
+                    view.runtime.set("page", .int(1))
+                    view.updateNow()
+                }
+                if i == 4 { view.viewDidEndLiveResize() }
+                try assertLaidOut(view, "p1")
+            }
+        }
+    }
+
+    func testAHiddenPageShowsTheColorsOfAThemeSetWhileHidden() throws {
+        let source = """
+        state page = 0
+        Pager(selection: $page) {
+            Text("first").id("p0")
+            VStack { Text(spans: [["text": "Name: ", "color": "text"], ["text": "message"]]) }.id("p1")
+        }
+        """
+        func pixels(_ prepare: (LoomView) -> Void) throws -> Data {
+            let view = try make(source: source)
+            prepare(view)
+            view.updateNow()
+            CATransaction.flush()
+            let context = try XCTUnwrap(CGContext(data: nil, width: 800, height: 660, bitsPerComponent: 8, bytesPerRow: 3200, space: XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)), bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue))
+            context.scaleBy(x: 2, y: 2)
+            view.layer?.render(in: context)
+            return Data(bytes: try XCTUnwrap(context.data), count: 3200 * 660)
+        }
+        let dark = try pixels { $0.theme = .dark; $0.updateNow(); $0.runtime.set("page", .int(1)) }
+        let expected = try pixels { $0.runtime.set("page", .int(1)); $0.updateNow(); $0.theme = .dark }
+        let light = try pixels { $0.runtime.set("page", .int(1)) }
+        XCTAssertNotEqual(expected, light)
+        XCTAssertEqual(dark, expected)
+    }
+
+    func testScrollingAHiddenPageUsesItsChangedLayout() throws {
+        let view = try listsView()
+        let p1 = try element(view, "p1")
+        let scroll = try XCTUnwrap(p1.layoutChildren.first)
+        let before = scroll.contentSize.height
+        for row in 0..<4 { change(view, "second", row: row, grown) }
+        XCTAssertEqual(scroll.contentSize.height, before)
+        view.requestScroll(LoomScrollRequest(id: "p1", target: .reveal(gap: 0), animated: false))
+        view.updateNow()
+        XCTAssertGreaterThan(scroll.contentSize.height, before)
+        XCTAssertFalse(view.layoutEngine.holdsLayout(in: p1))
     }
 
     func testTheSegmentsPillFollowsThePositionAndSpringsOnTheSettle() throws {

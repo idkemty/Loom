@@ -74,8 +74,6 @@ public struct ElementStyle {
     public var rowSpacing: CGFloat? { element.storedStyle.rowSpacing }
     public var minCellWidth: CGFloat { element.storedStyle.minCellWidth }
     public var cellHeight: CGFloat { element.storedStyle.cellHeight }
-    public var peaks: Value { element.storedStyle.peaks }
-    public var bars: Value { element.storedStyle.bars }
     public var storyRing: Value { element.storedStyle.storyRing }
     public var glassWave: Value { element.storedStyle.glassWave }
     public var glassGroup: CGFloat { element.storedStyle.glassGroup }
@@ -161,6 +159,29 @@ public struct ElementStyle {
     public var replicate: Value { element.storedStyle.replicate }
     public var transform: Value { element.storedStyle.transform }
     public var anchor: Value { element.storedStyle.anchor }
+    public var transformAnchor: CGPoint {
+        if element.kind.isScroll { return CGPoint(x: 0.5, y: 0.5) }
+        switch anchor {
+        case let .record(r):
+            return CGPoint(x: r["x"]?.asCoordinate ?? 0.5, y: r["y"]?.asCoordinate ?? 0.5)
+        case let .string(s):
+            let leading: CGFloat = element.rightToLeft ? 1 : 0
+            let trailing = 1 - leading
+            switch s {
+            case "leading": return CGPoint(x: leading, y: 0.5)
+            case "trailing": return CGPoint(x: trailing, y: 0.5)
+            case "top": return CGPoint(x: 0.5, y: 0)
+            case "bottom": return CGPoint(x: 0.5, y: 1)
+            case "topLeading": return CGPoint(x: leading, y: 0)
+            case "topTrailing": return CGPoint(x: trailing, y: 0)
+            case "bottomLeading": return CGPoint(x: leading, y: 1)
+            case "bottomTrailing": return CGPoint(x: trailing, y: 1)
+            default: return CGPoint(x: 0.5, y: 0.5)
+            }
+        default:
+            return CGPoint(x: 0.5, y: 0.5)
+        }
+    }
     public var blend: String { element.storedStyle.blend }
     public var sampling: String { element.storedStyle.sampling }
     public var backdrop: Value { element.storedStyle.backdrop }
@@ -184,6 +205,7 @@ public struct ElementStyle {
     public var belowNatives: Bool { element.storedStyle.belowNatives }
     public var scrollIndicators: Bool { element.storedStyle.scrollIndicators }
     public var bendsBottom: Bool { element.storedStyle.bendsBottom }
+    public var rowPin: Value { element.storedStyle.rowPin }
     public var yieldsToControls: Bool { element.storedStyle.yieldsToControls }
     public var declinesFocus: Bool { element.storedStyle.declinesFocus }
     public var dragThreshold: CGFloat? { element.storedStyle.dragThreshold }
@@ -213,12 +235,24 @@ public struct ElementStyle {
     public var controlled: Bool { element.storedStyle.controlled }
     public var overlapping: Bool { element.storedStyle.overlapping }
     public var fit: Bool { element.storedStyle.fit }
+    public var glassSize: String { element.storedStyle.glassSize }
     public var compact: Bool { element.storedStyle.compact }
     public var margin: Insets? { element.storedStyle.margin }
     public var widthPercent: CGFloat? { element.storedStyle.widthPercent }
     public var heightPercent: CGFloat? { element.storedStyle.heightPercent }
-    public var corners: Value { element.storedStyle.corners }
-    public var borderSides: Value { element.storedStyle.borderSides }
+    public var corners: Value {
+        let corners = element.storedStyle.corners
+        guard element.storedDirection & Element.directionRTL != 0, !flipsForRightToLeft, case var .record(r) = corners else { return corners }
+        (r["topLeading"], r["topTrailing"]) = (r["topTrailing"], r["topLeading"])
+        (r["bottomLeading"], r["bottomTrailing"]) = (r["bottomTrailing"], r["bottomLeading"])
+        return .record(r)
+    }
+    public var borderSides: Value {
+        let sides = element.storedStyle.borderSides
+        guard element.storedDirection & Element.directionRTL != 0, !flipsForRightToLeft, case var .record(r) = sides else { return sides }
+        (r["leading"], r["trailing"]) = (r["trailing"], r["leading"])
+        return .record(r)
+    }
     public var contentInsets: Value { element.storedStyle.contentInsets }
     public var scrollerInsets: Value { element.storedStyle.scrollerInsets }
     public var alignSelf: Value { element.storedStyle.alignSelf }
@@ -279,6 +313,7 @@ public struct ElementStyle {
     public var allow: String { element.storedStyle.allow }
     public var prefix: String { element.storedStyle.prefix }
     public var suffix: String { element.storedStyle.suffix }
+    public var contentType: String { element.storedStyle.contentType }
     public var rawText: String { element.storedStyle.rawText }
     public var text: String {
         let raw = element.storedStyle.rawText
@@ -319,4 +354,27 @@ public struct ElementStyle {
     public var hidden: Bool { element.storedStyle.hidden }
     public var clip: Bool { element.storedStyle.clip }
     public var disabled: Bool { element.storedStyle.disabled }
+    package var hasMarkup: Bool { !markdown.isEmpty || !spans.isNull }
+}
+
+package struct PointerCensus: OptionSet {
+    package let rawValue: UInt8
+    package init(rawValue: UInt8) { self.rawValue = rawValue }
+    package static let hoverColor = PointerCensus(rawValue: 1)
+    package static let cursor = PointerCensus(rawValue: 2)
+    package static let markupText = PointerCensus(rawValue: 4)
+    package static let selectableText = PointerCensus(rawValue: 8)
+    package static let textActions = PointerCensus(rawValue: 16)
+
+    init(of e: LoomCore.Element) {
+        let style = e.style
+        self = []
+        if style.hoverColor != nil { insert(.hoverColor) }
+        if !style.cursor.isEmpty || e.kind == .stepSlider { insert(.cursor) }
+        if style.onTextAction != nil { insert(.textActions) }
+        if e.kind == .text {
+            if style.hasMarkup { insert(.markupText) }
+            if style.selectable { insert(.selectableText) }
+        }
+    }
 }

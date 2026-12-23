@@ -90,17 +90,53 @@ final class VectorTests: XCTestCase {
         }
     }
 
+    func testLayeredSvgRefitsWhenLogicalSizeChangesAtTheSamePixelSize() throws {
+        let svg = ##"<svg viewBox="0 0 2 1"><rect width="2" height="1" fill="#ff0000"/></svg>"##
+        let runtime = LoomRuntime(document: try LoomCompiler.compile("Svg(\"\"\"\(svg)\"\"\")"))
+        let renderer = Renderer(theme: .light, root: CALayer())
+        let layer = LoomLayer()
+        for scale: CGFloat in [1, 2, 1] {
+            renderer.scale = scale
+            layer.bounds = CGRect(x: 0, y: 0, width: 100 / scale, height: 50 / scale)
+            renderer.applyVector(layer, runtime.root)
+            let host = try XCTUnwrap(layer.sublayers?.first as? LoomVectorLayer)
+            let shape = try XCTUnwrap(host.sublayers?.first as? CAShapeLayer)
+            XCTAssertEqual(try XCTUnwrap(shape.path).boundingBoxOfPath, layer.bounds)
+        }
+    }
+
     func testSmallIconsAreShapeLayersThatFollowTheForeground() throws {
         let (view, window) = try render("VStack { Svg(\"\"\"\(VectorTests.icon)\"\"\").frame(width: 48, height: 48).color(.accent).id(\"icon\") }")
         let h = try host(view, id: "icon")
         XCTAssertTrue(h.builtLayers)
         XCTAssertNil(h.contents)
+        XCTAssertFalse(h.masksToBounds)
         let shapes = h.sublayers?.compactMap { $0 as? CAShapeLayer } ?? []
         XCTAssertEqual(shapes.count, 2)
         XCTAssertEqual(shapes[0].strokeColor, LoomTheme.light.colors["accent"])
         XCTAssertEqual(shapes[0].lineWidth, 4, accuracy: 0.001)
         XCTAssertEqual(shapes[1].path?.boundingBoxOfPath.width ?? 0, 12, accuracy: 0.01)
         _ = window
+    }
+
+    func testDrawingsAreClippedToTheirFrameInBothRenderingModes() throws {
+        let drawings = [
+            ##"<svg viewBox="0 0 10 10"><path d="M0 5H20" fill="none" stroke="#ff0000" stroke-width="4"/></svg>"##,
+            ##"<svg viewBox="0 0 20 10" preserveAspectRatio="xMinYMid slice"><rect width="20" height="10" fill="#ff0000"/></svg>"##,
+        ]
+        for svg in drawings {
+            for rasterize in [false, true] {
+                let (view, window) = try render("VStack { Svg(\"\"\"\(svg)\"\"\").frame(width: 40, height: 40).rasterize(\(rasterize)).id(\"icon\") }")
+                let icon = try host(view, id: "icon")
+                XCTAssertEqual(icon.builtLayers, !rasterize)
+                let context = try XCTUnwrap(LoomRasterSpace.context(width: 80, height: 40))
+                icon.render(in: context)
+                let image = try XCTUnwrap(context.makeImage())
+                XCTAssertEqual(pixel(image, 30, 20)[3], 255)
+                XCTAssertEqual(pixel(image, 50, 20)[3], 0)
+                _ = window
+            }
+        }
     }
 
     func testStrokeModifierDrawsEveryStroke() throws {
@@ -113,6 +149,39 @@ final class VectorTests: XCTestCase {
         XCTAssertEqual(h.strokeLayers[0].strokeEnd, 1, accuracy: 0.001)
         XCTAssertNotNil(h.strokeLayers[0].animation(forKey: "strokeEnd"))
         _ = window
+    }
+
+    func testClearingAStrokeRestoresTheWholePathOnTheSameLayer() throws {
+        let (view, window) = try render("state p = 0.25\nVStack { Svg(\"\"\"\(VectorTests.icon)\"\"\").frame(width: 24, height: 24).lineCap(\"round\").stroke(p).id(\"icon\") }")
+        let h = try host(view, id: "icon")
+        let stroke = try XCTUnwrap(h.strokeLayers.first)
+        XCTAssertEqual(stroke.strokeEnd, 0.25, accuracy: 0.001)
+        view.runtime.set("p", .null)
+        view.updateNow()
+        XCTAssertTrue(h.strokeLayers.first === stroke)
+        XCTAssertEqual(stroke.strokeStart, 0)
+        XCTAssertEqual(stroke.strokeEnd, 1)
+        _ = window
+    }
+
+    func testGradientStrokeCoversOverriddenCapsAndJoins() throws {
+        let gradient = ##"<defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="4" y1="4" x2="20" y2="20"><stop stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></linearGradient></defs>"##
+        let line = ##"<svg viewBox="0 0 24 24">\##(gradient)<path d="M4 12H20" fill="none" stroke="url(#g)" stroke-width="4"/></svg>"##
+        let corner = ##"<svg viewBox="0 0 24 24">\##(gradient)<path d="M10 20L12 10L14 20" fill="none" stroke="url(#g)" stroke-width="2" stroke-linejoin="bevel" stroke-miterlimit="10"/></svg>"##
+        let drawings: [(svg: String, modifier: String, stroke: CGRect)] = [
+            (line, "lineCap(\"round\")", CGRect(x: 20, y: 100, width: 200, height: 40)),
+            (line, "lineCap(\"square\")", CGRect(x: 20, y: 100, width: 200, height: 40)),
+            (corner, "lineJoin(\"miter\")", CGRect(x: 100, y: 50, width: 40, height: 150))
+        ]
+        for drawing in drawings {
+            let (view, window) = try render("VStack { Svg(\"\"\"\(drawing.svg)\"\"\").frame(width: 240, height: 240).\(drawing.modifier).id(\"stroke\") }")
+            let h = try host(view, id: "stroke")
+            XCTAssertTrue(h.builtLayers)
+            let paint = try XCTUnwrap(h.sublayers?.first?.sublayers?.first as? VectorGradientLayer)
+            let covered = paint.convert(paint.bounds, to: h)
+            XCTAssertTrue(covered.contains(drawing.stroke), "\(drawing.modifier) paints \(covered)")
+            _ = window
+        }
     }
 
     func testRasterModeIsExactAndShared() throws {
@@ -135,6 +204,25 @@ final class VectorTests: XCTestCase {
         _ = window
     }
 
+    func testRepeatedGradientHoldsItsEdgeStopsWithinEachPeriod() throws {
+        let gradients = [
+            ##"<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" x2="20" spreadMethod="repeat"><stop offset=".25" stop-color="#ff0000"/><stop offset=".5" stop-color="#0000ff"/></linearGradient>"##,
+            ##"<radialGradient id="g" gradientUnits="userSpaceOnUse" cx="0" cy="5" r="20" spreadMethod="repeat"><stop offset=".25" stop-color="#ff0000"/><stop offset=".5" stop-color="#0000ff"/></radialGradient>"##
+        ]
+        for gradient in gradients {
+            let svg = "<svg width=\"60\" height=\"10\" viewBox=\"0 0 60 10\"><defs>\(gradient)</defs><rect width=\"60\" height=\"10\" fill=\"url(#g)\"/></svg>"
+            let v = try LoomSVG.compile(svg).vector
+            let image = try XCTUnwrap(LoomVectorRender.render(v, VectorPrepared(v.content), width: 60, height: 10, size: v.size, current: LoomTheme.rgb(0), tint: nil))
+            for start in [0, 20, 40] {
+                let red = pixel(image, start + 2, 5), blue = pixel(image, start + 17, 5)
+                XCTAssertGreaterThan(red[0], 240, "red at \(start + 2): \(red)")
+                XCTAssertLessThan(red[2], 15, "red at \(start + 2): \(red)")
+                XCTAssertGreaterThan(blue[2], 240, "blue at \(start + 17): \(blue)")
+                XCTAssertLessThan(blue[0], 15, "blue at \(start + 17): \(blue)")
+            }
+        }
+    }
+
     func testTintAndThemeChangeRedraw() throws {
         let svg = ##"<svg viewBox="0 0 4 4"><rect width="4" height="4" fill="#00ff00"/></svg>"##
         let (view, window) = try render("VStack { Svg(\"\"\"\(svg)\"\"\").frame(width: 20, height: 20).tint(.red).rasterize(true).id(\"t\") }")
@@ -148,6 +236,22 @@ final class VectorTests: XCTestCase {
         let dark = try XCTUnwrap(try host(view, id: "t").contents as! CGImage?)
         XCTAssertFalse(dark === image)
         _ = window
+    }
+
+    func testTintKeepsTheAlphaOfEveryPaintInBothRenderingModes() throws {
+        let svg = ##"<svg viewBox="0 0 40 10"><defs><linearGradient id="g"><stop stop-color="#000000" stop-opacity="0.6"/><stop offset="1" stop-color="#000000" stop-opacity="0.6"/></linearGradient></defs><rect width="10" height="10" fill="transparent"/><rect x="10" width="10" height="10" fill="#0000004D"/><rect x="20" width="10" height="10" fill="url(#g)"/><rect x="30" width="10" height="10" fill="#000000"/></svg>"##
+        for rasterize in [false, true] {
+            let (view, window) = try render("VStack { Svg(\"\"\"\(svg)\"\"\").frame(width: 40, height: 10).tint(.red).rasterize(\(rasterize)).id(\"icon\") }")
+            let icon = try host(view, id: "icon")
+            XCTAssertEqual(icon.builtLayers, !rasterize)
+            let context = try XCTUnwrap(LoomRasterSpace.context(width: 40, height: 10))
+            icon.render(in: context)
+            let image = try XCTUnwrap(context.makeImage())
+            for (x, alpha) in [(5, 0), (15, 77), (25, 153), (35, 255)] {
+                XCTAssertEqual(Int(pixel(image, x, 5)[3]), alpha, accuracy: 3, "rasterize \(rasterize) at \(x)")
+            }
+            _ = window
+        }
     }
 
     func testSvgInAFlattenedRowDrawsIntoTheRowBitmap() throws {

@@ -73,6 +73,8 @@ final class LoomRegexTests: XCTestCase {
         XCTAssertNil(LoomRegex.extract("order #1234", pattern: "#(\\d+)", group: 2))
         XCTAssertNil(LoomRegex.extract("order #1234", pattern: "#(\\d+)", group: -1))
         XCTAssertNil(LoomRegex.extract("order #1234", pattern: "#(\\d+)", group: 9))
+        XCTAssertNil(LoomRegex.extract("y1 x2", pattern: "(x)|(y)", group: 1))
+        XCTAssertEqual(LoomRegex.extract("y1 x2", pattern: "(x)|(y)", group: 2), "y")
 
         XCTAssertEqual(LoomRegex.findAll("a1 b22 c333", pattern: "[a-z](\\d+)", group: 0), ["a1", "b22", "c333"])
         XCTAssertEqual(LoomRegex.findAll("a1 b22 c333", pattern: "[a-z](\\d+)", group: 1), ["1", "22", "333"])
@@ -96,6 +98,29 @@ final class LoomRegexTests: XCTestCase {
         XCTAssertNil(LoomRegex.extract("abcdefghi", pattern: nineGroups, group: 9))
         XCTAssertEqual(LoomRegex.findAll("hello world", pattern: "^hello", limit: 10), ["hello"])
         XCTAssertEqual(LoomRegex.findAll("hello world", pattern: "world$", limit: 10), ["world"])
+    }
+
+    func testExtractionFindsEveryMatchThatFitsTheDocumentedLimits() {
+        let cases = [
+            ("(a|b|c|d)+!", String(repeating: "abcd", count: 1_000) + "!"),
+            ("a?a?a?a?a?a?a?b$", String(repeating: "a", count: 3_800) + "b"),
+            ("((.|\\n)*)z", String(repeating: "y", count: 4_000) + "z"),
+            (String(repeating: "(a|b)*", count: 21), String(repeating: "ab", count: 250)),
+        ]
+        for (pattern, input) in cases {
+            XCTAssertEqual(LoomRegex.matches(input, pattern: pattern), true, pattern)
+            let found = LoomRegex.extract(input, pattern: pattern)
+            XCTAssertEqual(found.map(input.hasSuffix), true, pattern)
+            XCTAssertEqual(LoomRegex.findAll(input, pattern: pattern, limit: 1), found.map { [$0] }, pattern)
+        }
+    }
+
+    func testCapturesSurviveAdjacentRepetitions() {
+        let prefix = String(repeating: "a", count: 2500)
+        let pattern = "(" + String(repeating: "a*", count: 8) + ")(b)"
+        let input = prefix + "b"
+        XCTAssertEqual(LoomRegex.extract(input, pattern: pattern, group: 1), prefix)
+        XCTAssertEqual(LoomRegex.findAll(input, pattern: pattern, group: 2), ["b"])
     }
 
     func testAnchoredMatchesKeepLiveAlternativesAndEndChecks() {

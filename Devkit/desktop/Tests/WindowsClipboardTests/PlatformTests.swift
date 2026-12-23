@@ -12,7 +12,8 @@ final class PlatformTests: XCTestCase {
         Platform.install(WindowsPlatform(owner))
         let host = Platform.current
         let general = host.pasteboard
-        XCTAssertTrue(host.workspace === saved.workspace)
+        let helper = IsolatedHelper(name: "helper", operations: [.echo])
+        XCTAssertTrue(host.isolatedService(helper) === host.isolatedService(helper))
         XCTAssertTrue(general.copy("system 👋"))
         XCTAssertFalse(WindowsPlatform.copy("bad\0value"))
         XCTAssertEqual(general.string(forType: .string), "system 👋")
@@ -26,6 +27,33 @@ final class PlatformTests: XCTestCase {
         XCTAssertEqual(general.changeCount, count)
         XCTAssertEqual(general.string(forType: .string), "system 👋")
         XCTAssertEqual(Clipboard(owner).text, "system 👋")
+    }
+
+    func testServicesWithoutAWindowsVersionComeFromTheInstalledPlatform() {
+        let base = Platform.current
+        let platform = WindowsPlatform(FakeOwner())
+        XCTAssertTrue(platform.userVerification === base.userVerification)
+        XCTAssertTrue(platform.mapSnapshots === base.mapSnapshots)
+        XCTAssertTrue(platform.formulaFonts === base.formulaFonts)
+        XCTAssertEqual(platform.biometricsAvailable, base.biometricsAvailable)
+        XCTAssertEqual(platform.distanceString(meters: 1_500), base.distanceString(meters: 1_500))
+    }
+
+    func testIdleTimeComesFromTheReadings() {
+        let input = WindowsPlatform(FakeOwner(), idle: { 90 }).input
+        XCTAssertEqual(input.idleTime, 90)
+        XCTAssertEqual(input.interactionIdleTime, 90)
+    }
+
+    func testDrivePathDoesNotAdvertiseURL() {
+        let owner = FakeOwner()
+        let board = WindowsPlatform(owner).pasteboard
+        let path = #"C:\Users\A\report.txt"#
+        XCTAssertTrue(Clipboard(owner).copy(path))
+        XCTAssertEqual(board.types, [.string])
+        XCTAssertEqual(board.availableType(from: [.url, .string]), .string)
+        XCTAssertNil(board.string(forType: .url))
+        XCTAssertEqual(board.string(forType: .string), path)
     }
 
     func testFormatPriorityAndOwnershipChange() throws {

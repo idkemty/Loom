@@ -196,7 +196,8 @@ public enum LoomCompletion {
     public static func complete(_ source: String, cursor: Int, data: LoomCompletionData) -> (range: NSRange, items: [LoomCompletionItem]) {
         let ns = source as NSString
         let cursor = max(0, min(cursor, ns.length))
-        let inString = isInsideString(ns, cursor)
+        let context = cursorContext(ns, cursor)
+        let inString = context == .string
         var start = cursor
         while start > 0, let scalar = Unicode.Scalar(ns.character(at: start - 1)),
               isIdentScalar(scalar) || (scalar == "." && inString) {
@@ -206,7 +207,7 @@ public enum LoomCompletion {
         let range = NSRange(location: start, length: cursor - start)
         let before = start > 0 ? Character(Unicode.Scalar(ns.character(at: start - 1)) ?? " ") : " "
 
-        if isInsideComment(ns, cursor) { return (range, []) }
+        if context == .comment { return (range, []) }
 
         if inString {
             let strStart = stringStartBefore(ns, cursor)
@@ -347,7 +348,8 @@ public enum LoomCompletion {
 
     private static func dotCompletions(source: String, ns: NSString, range: NSRange, partial: String, scope: DocumentSymbols.CursorScope, afterAwait: Bool, symbols: DocumentSymbols, index: LoomCompletionIndex, data: LoomCompletionData) -> [LoomCompletionItem] {
         let dotPos = range.location - 1
-        let chain = dottedChainBefore(ns, dotPos)
+        let receiverEnd = isOptionalMemberDot(ns, dotPos) ? dotPos - 1 : dotPos
+        let chain = dottedChainBefore(ns, receiverEnd)
 
         if let root = chain.first {
             if let lib = index.librariesByName[root] {
@@ -377,8 +379,10 @@ public enum LoomCompletion {
             }
         }
 
-        if let prev = previousNonSpace(ns, dotPos), ["(", ":", ",", "=", "?", "[", "{"].contains(prev) {
-            return leadingDotCompletions(ns: ns, dotPos: dotPos, partial: partial, symbols: symbols, index: index)
+        if let prev = previousNonSpace(ns, receiverEnd), ["(", ":", ",", "=", "?", "[", "{"].contains(prev) {
+            return leadingDotCompletions(ns: ns, dotPos: dotPos, partial: partial, symbols: symbols, index: index) {
+                typedMembers(source, replacing: range, data: data, tokens: symbols.tokens)
+            }
         }
 
         if let typed = typedMembers(source, replacing: range, data: data, tokens: symbols.tokens) {
@@ -395,8 +399,8 @@ public enum LoomCompletion {
             return valueDotCompletions(partial: partial, scope: scope, index: index)
         }
 
-        if let prev = previousNonSpace(ns, dotPos), prev == "}" || prev == ")" {
-            if let callName = receiverCallName(ns, closingAt: dotPos - 1) {
+        if let prev = previousNonSpace(ns, receiverEnd), prev == "}" || prev == ")" {
+            if let callName = receiverCallName(ns, closingAt: receiverEnd - 1) {
                 if callName == "for" || callName == "ForEach" {
                     let onMove = index.modifiers.filter { $0.item.label == "onMove" }
                     return LoomCompletionIndex.rank(onMove, partial: partial)
@@ -404,7 +408,7 @@ public enum LoomCompletion {
                 if callName == "Span" {
                     return LoomCompletionIndex.rank(index.spanModifiers, partial: partial)
                 }
-                if ["Mesh", "Light", "Voxels", "Terrain", "Model", "GlyphGrass", "NavGrid", "Particles3D", "Panel3D"].contains(callName) || scope == .scene3D {
+                if ["Mesh", "Light", "Voxels", "Terrain", "Model", "GlyphGrass", "NavGrid", "Particles3D", "Emitter3D", "Panel3D"].contains(callName) || scope == .scene3D {
                     return LoomCompletionIndex.rank(index.modifiers3D, partial: partial)
                 }
                 if callName.first?.isLowercase == true && index.modifierDocs[callName] == nil && (Builtin.named(callName) != nil || EachOp.named(callName) != nil) {
@@ -494,14 +498,17 @@ public enum LoomCompletion {
         return LoomCompletionIndex.rank(pool, partial: partial)
     }
 
-    private static func leadingDotCompletions(ns: NSString, dotPos: Int, partial: String, symbols: DocumentSymbols, index: LoomCompletionIndex) -> [LoomCompletionItem] {
+    private static func leadingDotCompletions(ns: NSString, dotPos: Int, partial: String, symbols: DocumentSymbols, index: LoomCompletionIndex, typed: () -> [LoomCompletionItem]?) -> [LoomCompletionItem] {
         if let expectedEnum = symbols.expectedEnumName(beforeDotAt: dotPos), let cases = symbols.enums[expectedEnum]?.cases {
-            let pool = cases.map { c -> LoomCompletionIndex.IndexedItem in
+            let bare = typed().map { Set($0.map(\.label)) }
+            let pool = cases.filter { bare?.contains($0) ?? true }.map { c -> LoomCompletionIndex.IndexedItem in
                 let entry = LoomDocEntry(name: c, qualifiedName: "\(expectedEnum).\(c)", category: "Enum · \(expectedEnum)", kind: .enumCase, signature: ".\(c)", summary: "Case .\(c) of enum \(expectedEnum).")
                 return .init(LoomCompletionItem(label: c, insert: c, detail: expectedEnum, kind: .enumCase, signature: ".\(c)", summary: entry.summary, doc: entry))
             }
             return LoomCompletionIndex.rank(pool, partial: partial)
         }
+        let isComparison = symbols.isComparison(beforeDotAt: dotPos)
+        if isComparison, let cases = typed() { return rankLegacy(cases, partial) }
         let context = enclosingCallInfo(ns, dotPos)
         let call = context?.callee
         let fieldCall = call == nil ? enclosingCallInfo(ns, dotPos, throughList: true)?.callee : nil
@@ -528,6 +535,16 @@ public enum LoomCompletion {
                 return .init(LoomCompletionItem(label: w, insert: w, detail: "font weight", kind: .token, signature: ".\(w)", summary: e.summary, doc: e))
             }
             return LoomCompletionIndex.rank(index.fontStyles + weights, partial: partial)
+        } else if call == "weight" || call == "fontWeight" || (call == "symbol" && context?.activeLabel == "weight") {
+            return rankValues(weightValues, detail: "font weight", partial: partial)
+        } else if call == "frame", ["maxWidth", "maxHeight"].contains(context?.activeLabel) {
+            return rankValues(["infinity"], detail: "size", partial: partial)
+        } else if call == "layoutDirection" {
+            return rankValues(["leftToRight", "rightToLeft"], detail: "layout direction", partial: partial)
+        } else if call == "ZStack" {
+            return rankValues(anchorValues, detail: "alignment", partial: partial)
+        } else if call == "ScrollView", context?.activeLabel == "anchor" {
+            return rankValues(["bottom"], detail: "scroll anchor", partial: partial)
         } else if call == "fontDesign" {
             return rankValues(fontDesignValues, detail: "font design", partial: partial)
         } else if call == "justify" {
@@ -571,10 +588,11 @@ public enum LoomCompletion {
             return rankValues(["horizontal", "vertical"], detail: "axis", partial: partial)
         } else if call == "Chart" || call == "ChartPreview" || call == "ChartLegend" {
             return rankValues(["line", "area", "stackedArea", "bars", "stackedBars", "percent", "step", "pie", "glass", "classic", "glassFill", "auto", "day", "hour", "minutes5", "timeOfDay"], detail: "chart", partial: partial)
-        } else if let call, ["align", "alignment", "alignSelf", "textAlign", "VStack", "HStack", "ZStack"].contains(call) {
+        } else if let call, ["align", "alignment", "alignSelf", "textAlign", "VStack", "HStack"].contains(call) {
             let list = alignValues + (call == "textAlign" ? ["natural"] : []) + (call == "HStack" || call == "align" || call == "alignment" ? ["firstBaseline"] : [])
             return rankValues(list, detail: "alignment", partial: partial)
         }
+        if !isComparison, let cases = typed() { return rankLegacy(cases, partial) }
         var fallback = index.colorTokens
         for a in alignValues {
             let e = LoomDocEntry(name: a, qualifiedName: ".\(a)", category: "Alignment", kind: .value, signature: ".\(a)", summary: "Alignment value .\(a).")
@@ -639,12 +657,16 @@ public enum LoomCompletion {
                 let hasUsable = lib.functions.contains { ($0.function.kind == .action || $0.function.kind == .pure || $0.function.kind == .async) && data.allows($0.function, permission: $0.permission) }
                 if hasUsable { pool.append(lib.bareItem) }
             }
+            pool.append(contentsOf: moduleAliasItems(symbols))
             for enumName in symbols.enums.keys.sorted() {
                 if let entry = symbols.enumDoc(enumName) {
                     pool.append(.init(LoomCompletionItem(label: enumName, insert: enumName, detail: entry.summary, kind: .type, signature: entry.signature, summary: entry.summary, doc: entry)))
                 }
             }
             pool.append(contentsOf: index.actionKeywords)
+            for item in unaliasedModuleItems(symbols, data: data) where item.kind != .component {
+                pool.append(.init(item))
+            }
             pool.append(contentsOf: index.stdlib)
         } else {
             for comp in symbols.components {
@@ -666,10 +688,7 @@ public enum LoomCompletion {
                 }
                 if hasUsable { pool.append(lib.bareItem) }
             }
-            for alias in symbols.moduleAliases.keys.sorted() {
-                let entry = LoomDocEntry(name: alias, qualifiedName: alias, category: "Module", kind: .library, signature: "import \(alias) from \"\(symbols.moduleAliases[alias] ?? "")\"", summary: "Imported module \(alias).")
-                pool.append(.init(LoomCompletionItem(label: alias, insert: alias + ".", detail: entry.summary, kind: .library, signature: entry.signature, summary: entry.summary, doc: entry, retriggerCompletion: true)))
-            }
+            pool.append(contentsOf: moduleAliasItems(symbols))
             for enumName in symbols.enums.keys.sorted() {
                 if let entry = symbols.enumDoc(enumName) {
                     pool.append(.init(LoomCompletionItem(label: enumName, insert: enumName, detail: entry.summary, kind: .type, signature: entry.signature, summary: entry.summary, doc: entry)))
@@ -682,6 +701,13 @@ public enum LoomCompletion {
         var seen = Set<String>()
         pool = pool.filter { seen.insert($0.item.label).inserted }
         return LoomCompletionIndex.rank(pool, partial: partial)
+    }
+
+    private static func moduleAliasItems(_ symbols: DocumentSymbols) -> [LoomCompletionIndex.IndexedItem] {
+        symbols.moduleAliases.keys.sorted().map { alias in
+            let entry = LoomDocEntry(name: alias, qualifiedName: alias, category: "Module", kind: .library, signature: "import \(alias) from \"\(symbols.moduleAliases[alias] ?? "")\"", summary: "Imported module \(alias).")
+            return .init(LoomCompletionItem(label: alias, insert: alias + ".", detail: entry.summary, kind: .library, signature: entry.signature, summary: entry.summary, doc: entry, retriggerCompletion: true))
+        }
     }
 
     private static func rankValues(_ values: [String], detail: String, partial: String) -> [LoomCompletionItem] {
@@ -704,6 +730,11 @@ public enum LoomCompletion {
         var s = dot
         while s > 0, let scalar = Unicode.Scalar(ns.character(at: s - 1)), isIdentScalar(scalar) { s -= 1 }
         return ns.substring(with: NSRange(location: s, length: max(0, dot - s)))
+    }
+
+    private static func isOptionalMemberDot(_ ns: NSString, _ dot: Int) -> Bool {
+        guard dot >= 2, ns.character(at: dot - 1) == 63, let scalar = Unicode.Scalar(ns.character(at: dot - 2)) else { return false }
+        return isIdentScalar(scalar) || scalar == ")" || scalar == "]"
     }
 
     static func dottedChainBefore(_ ns: NSString, _ dot: Int) -> [String] {
@@ -785,67 +816,127 @@ public enum LoomCompletion {
         return nil
     }
 
-    static func isInsideString(_ ns: NSString, _ cursor: Int) -> Bool {
-        var lineStart = cursor
-        while lineStart > 0 && ns.character(at: lineStart - 1) != 10 { lineStart -= 1 }
-        var inString = false
-        var interpolationStack: [Int] = []
-        var i = lineStart
-        while i < cursor {
+    private enum ScanRegion {
+        case code
+        case interpolation(Int)
+        case quotedString
+        case rawString
+        case lineComment
+        case blockComment
+
+        var endsAtLineBreak: Bool {
+            switch self {
+            case .rawString, .blockComment: return false
+            case .code, .interpolation, .quotedString, .lineComment: return true
+            }
+        }
+    }
+
+    private enum CursorContext {
+        case code
+        case string
+        case comment
+    }
+
+    private static func cursorContext(_ ns: NSString, _ cursor: Int) -> CursorContext {
+        let limit = max(0, min(cursor, ns.length))
+        var stack: [ScanRegion] = [.code]
+        var i = 0
+        while i < limit {
             let c = ns.character(at: i)
-            if inString {
-                if c == 92 && i + 1 < cursor {
-                    let next = ns.character(at: i + 1)
-                    if next == 40 {
-                        interpolationStack.append(1)
-                        inString = false
-                        i += 2
-                        continue
-                    }
+            let next: unichar = i + 1 < limit ? ns.character(at: i + 1) : 0
+            if c == 10, stack[stack.count - 1].endsAtLineBreak {
+                stack = [.code]
+                i += 1
+                continue
+            }
+            switch stack[stack.count - 1] {
+            case .code:
+                if c == 47 && next == 47 {
+                    stack.append(.lineComment)
                     i += 2
                     continue
                 }
-                if c == 34 { inString = false }
-            } else {
-                if !interpolationStack.isEmpty {
-                    if c == 40 {
-                        interpolationStack[interpolationStack.count - 1] += 1
-                    } else if c == 41 {
-                        interpolationStack[interpolationStack.count - 1] -= 1
-                        if interpolationStack.last == 0 {
-                            interpolationStack.removeLast()
-                            inString = true
-                        }
-                    } else if c == 34 {
-                        inString = true
+                if c == 47 && next == 42 {
+                    stack.append(.blockComment)
+                    i += 2
+                    continue
+                }
+                if c == 34 {
+                    if i + 2 < limit && next == 34 && ns.character(at: i + 2) == 34 {
+                        stack.append(.rawString)
+                        i += 3
+                        continue
                     }
-                } else {
-                    if c == 47 && i + 1 < cursor && ns.character(at: i + 1) == 47 { return false }
-                    if c == 34 { inString = true }
+                    stack.append(.quotedString)
+                }
+            case let .interpolation(depth):
+                if c == 47 && next == 47 {
+                    stack.append(.lineComment)
+                    i += 2
+                    continue
+                }
+                if c == 47 && next == 42 {
+                    stack.append(.blockComment)
+                    i += 2
+                    continue
+                }
+                if c == 34 {
+                    if i + 2 < limit && next == 34 && ns.character(at: i + 2) == 34 {
+                        stack.append(.rawString)
+                        i += 3
+                        continue
+                    }
+                    stack.append(.quotedString)
+                } else if c == 40 {
+                    stack[stack.count - 1] = .interpolation(depth + 1)
+                } else if c == 41 {
+                    if depth > 1 {
+                        stack[stack.count - 1] = .interpolation(depth - 1)
+                    } else {
+                        stack.removeLast()
+                    }
+                }
+            case .quotedString:
+                if c == 92 {
+                    if i + 1 < limit {
+                        if next == 40 { stack.append(.interpolation(1)) }
+                        i += next == 10 ? 1 : 2
+                        continue
+                    }
+                } else if c == 34 {
+                    stack.removeLast()
+                }
+            case .rawString:
+                if c == 34 && i + 2 < limit && next == 34 && ns.character(at: i + 2) == 34 {
+                    stack.removeLast()
+                    i += 3
+                    continue
+                }
+            case .lineComment:
+                break
+            case .blockComment:
+                if c == 42 && next == 47 {
+                    stack.removeLast()
+                    i += 2
+                    continue
                 }
             }
             i += 1
         }
-        return inString
+        switch stack[stack.count - 1] {
+        case .quotedString, .rawString: return .string
+        case .lineComment, .blockComment: return .comment
+        case .code, .interpolation: return .code
+        }
+    }
+
+    static func isInsideString(_ ns: NSString, _ cursor: Int) -> Bool {
+        cursorContext(ns, cursor) == .string
     }
 
     static func isInsideComment(_ ns: NSString, _ cursor: Int) -> Bool {
-        var lineStart = cursor
-        while lineStart > 0 && ns.character(at: lineStart - 1) != 10 { lineStart -= 1 }
-        var inString = false
-        var i = lineStart
-        while i < cursor {
-            let c = ns.character(at: i)
-            if inString {
-                if c == 92 { i += 2; continue }
-                if c == 34 { inString = false }
-            } else {
-                if c == 34 { inString = true }
-                else if c == 47 && i + 1 < cursor && ns.character(at: i + 1) == 47 { return true }
-            }
-            i += 1
-        }
-        return false
+        cursorContext(ns, cursor) == .comment
     }
 
     static func stringStartBefore(_ ns: NSString, _ cursor: Int) -> Int {
@@ -1091,6 +1182,14 @@ extension LoomCompletion {
                 }
             }
 
+            func typedMember() -> LoomDocEntry? {
+                typedMembers(source, replacing: wordRange, data: data, tokens: symbols.tokens)?.first { $0.label == word }?.doc
+            }
+            if readsValue(ns, dotAt: wordStart - 1, chain: prefixChain, symbols: symbols, index: index) {
+                if let field = typedMember() { return (wordRange, field) }
+                if word == "cancel" { return (wordRange, LoomDocCatalog.cancelTimerEntry) }
+                return index.doc(named: word).flatMap { $0.kind == .stdlib ? (wordRange, $0) : nil }
+            }
             if let call = enclosingCallInfo(ns, wordStart - 1)?.callee {
                 if colorModifiers.contains(call), let tok = index.colorTokens.first(where: { $0.item.label == word })?.item.doc {
                     return (wordRange, tok)
@@ -1108,25 +1207,36 @@ extension LoomCompletion {
             if let stdDoc = index.doc(named: word), stdDoc.kind == .stdlib {
                 return (wordRange, stdDoc)
             }
+            return typedMember().map { (wordRange, $0) }
         }
 
+        if let declared = symbols.locals.first(where: { $0.range == wordRange }) {
+            return (wordRange, symbols.localDoc(declared))
+        }
+        if isLabel(ns, wordRange) {
+            guard let call = signatureHelp(source, cursor: wordStart, data: data) else { return nil }
+            guard let parameter = call.parameters.first(where: { $0.name == word }) else { return index.doc(named: word).map { (wordRange, $0) } }
+            let doc = LoomDocEntry(name: word, qualifiedName: word, category: call.name, kind: .field, signature: parameter.displayLabel, returnType: parameter.type, summary: parameter.summary ?? "Parameter \(word) of \(call.name).", sourceLocation: call.doc?.sourceLocation)
+            return (wordRange, doc)
+        }
         if let docComp = symbols.components.first(where: { $0.name == word }) {
             return (wordRange, symbols.componentDoc(docComp))
         }
         if let docFn = symbols.functions.first(where: { $0.name == word }) {
             return (wordRange, symbols.functionDoc(docFn))
         }
+        let namedType = symbols.typeDoc(word) ?? symbols.enumDoc(word)
+        if let namedType, symbols.scope(at: wordStart) == .typeAnnotation {
+            return (wordRange, namedType)
+        }
+        if let local = symbols.localForDocumentation(named: word, at: wordStart) {
+            return (wordRange, symbols.localDoc(local))
+        }
         if let docState = symbols.states.first(where: { $0.name == word }) {
             return (wordRange, symbols.stateDoc(docState))
         }
-        if let typeDoc = symbols.typeDoc(word) {
-            return (wordRange, typeDoc)
-        }
-        if let enumDoc = symbols.enumDoc(word) {
-            return (wordRange, enumDoc)
-        }
-        if let local = symbols.localsInScope(at: wordStart).first(where: { $0.name == word }) {
-            return (wordRange, symbols.localDoc(local))
+        if let namedType {
+            return (wordRange, namedType)
         }
         if let handler = symbols.handlers.first(where: { $0.name == word }) {
             return (wordRange, symbols.handlerDoc(handler))
@@ -1146,12 +1256,36 @@ extension LoomCompletion {
         return nil
     }
 
+    private static func readsValue(_ ns: NSString, dotAt dotPos: Int, chain: [String], symbols: DocumentSymbols, index: LoomCompletionIndex) -> Bool {
+        if let root = chain.first { return root.first?.isUppercase != true }
+        guard dotPos > 0 else { return false }
+        switch ns.character(at: dotPos - 1) {
+        case 63, 93: return true
+        case 41:
+            guard let call = receiverCallName(ns, closingAt: dotPos - 1), index.modifierDocs[call] == nil else { return false }
+            return Builtin.named(call) != nil || EachOp.named(call) != nil || symbols.functions.contains { $0.name == call }
+        default: return false
+        }
+    }
+
+    private static func isLabel(_ ns: NSString, _ word: NSRange) -> Bool {
+        var next = NSMaxRange(word)
+        while next < ns.length, ns.character(at: next) == 32 { next += 1 }
+        guard next < ns.length, ns.character(at: next) == 58, let previous = previousNonSpace(ns, word.location) else { return false }
+        return ["(", ",", "[", "{"].contains(previous)
+    }
+
     public static func browserSections(source: String, data: LoomCompletionData, query: String = "", filter: LoomBrowserFilter = .all) -> [LoomBrowserSection] {
+        var search = LoomBrowserSearch()
+        return browserSections(source: source, data: data, query: query, filter: filter, search: &search)
+    }
+
+    package static func browserSections(source: String, data: LoomCompletionData, query: String, filter: LoomBrowserFilter, search: inout LoomBrowserSearch) -> [LoomBrowserSection] {
         let index = LoomCompletionIndex.shared(for: data)
         let symbols = data.documentSymbols(for: source)
         let documentEntries = filter == .all ? symbols.allDocEntries() : []
         let moduleEntries = filter == .all ? browserModuleEntries(symbols, data: data) : []
-        return index.browserSections(trust: data.trust, importedLibraries: symbols.importedLibraries, documentEntries: documentEntries, moduleEntries: moduleEntries, pluginExtensionPoints: data.pluginExtensionPoints, query: query, filter: filter)
+        return index.browserSections(trust: data.trust, importedLibraries: symbols.importedLibraries, documentEntries: documentEntries, moduleEntries: moduleEntries, pluginExtensionPoints: data.pluginExtensionPoints, query: query, filter: filter, search: &search)
     }
 
     private static func libraryEntry(_ library: LoomCompletionIndex.IndexedLibrary, name: String, afterAwait: Bool, data: LoomCompletionData) -> LoomDocEntry? {
@@ -1198,6 +1332,7 @@ extension LoomCompletion {
         "colorAnimation": ".colorAnimation(duration: s, curve: \"easeOut\", delay: d)",
         "contentTransition": ".contentTransition(\"push\"|\"pushUp\"|\"pushNumeric\"|\"fade\"|\"textMorph\"|\"stream\")",
         "placeholderLines": ".placeholderLines(0)",
+        "contentType": ".contentType(\"password\")",
         "allow": ".allow(\"[0-9.,]\")",
         "rich": ".rich([\"entities\": [], \"transforms\": true])",
         "scale": ".scale(s) · .scale(x: sx, y: sy)",
@@ -1235,9 +1370,13 @@ extension LoomCompletionData {
         let range = NSRange(location: prefix.location, length: name.end - prefix.location)
         let next = tail.dropFirst().first
         if item.insert == item.label { return (range, item.insert) }
-        if item.insert.hasPrefix(item.label + "(") {
-            return (range, next?.kind == .symbol("(") ? item.label : item.insert)
+        let block = " {  }", hasBlock = next?.kind == .symbol("{") && [.view, .component, .modifier, .timer, .keyword].contains(item.kind)
+        if hasBlock, identifier == item.label { return (range, item.label) }
+        if item.insert.hasPrefix(item.label + "(") || item.insert.hasPrefix(item.label + block) {
+            if next?.kind == .symbol("(") { return (range, item.label) }
+            return (range, hasBlock && item.insert.hasSuffix(block) ? String(item.insert.dropLast(block.count)) : item.insert)
         }
+        if item.insert == item.label + " " { return (range, ns.substring(from: name.end).hasPrefix(" ") ? item.label : item.insert) }
         if item.insert == item.label + ": ", next?.kind == .symbol(":") { return (range, item.label) }
         if item.retriggerCompletion, item.insert == item.label + ".", identifier == item.label,
            next?.kind == .symbol("."), next?.loc.offset == name.end {
