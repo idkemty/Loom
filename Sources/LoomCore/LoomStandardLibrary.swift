@@ -296,6 +296,7 @@ public enum LoomStandardLibrary {
         let f = NumberFormatter()
         f.locale = LoomEnvironmentDefaults.locale
         f.numberStyle = .decimal
+        LoomLocaleFormatters.useLocaleGrouping(f, locale: LoomEnvironmentDefaults.locale)
         return f
     }()
 

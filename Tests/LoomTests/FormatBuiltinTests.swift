@@ -148,6 +148,13 @@ final class FormatBuiltinTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(try eval("formatDate(1735516800, \"Yw\")").asString).contains("2025"))
     }
 
+    func testNumbersUseTheGroupSizesOfTheLocale() throws {
+        XCTAssertEqual(try eval("formatNumber(1234567.5, 2)", locale: "hi_IN"), .string("12,34,567.5"))
+        XCTAssertEqual(try eval("formatCurrency(1234567.5, \"INR\")", locale: "hi_IN"), .string("\u{20B9}12,34,567.50"))
+        XCTAssertEqual(try eval("formatPercent(12345.67, 0)", locale: "hi_IN"), .string("12,34,567%"))
+        XCTAssertEqual(try eval("formatNumber(1234567.5, 2)", locale: "en_US"), .string("1,234,567.5"))
+    }
+
     private struct MessageListReference {
         let locale: Locale
         let zone: TimeZone

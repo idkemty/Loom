@@ -150,6 +150,13 @@ public enum LoomLocaleFormatters {
         }
     }
 
+    static func useLocaleGrouping(_ formatter: NumberFormatter, locale: Locale) {
+        #if !canImport(Darwin)
+        let groups = 1_234_567.formatted(.number.locale(locale)).split { !$0.isNumber }
+        if groups.count == 3, groups[1].count == 2 { formatter.secondaryGroupingSize = 2 }
+        #endif
+    }
+
     private static func calendarYearPattern(_ template: String, locale: Locale) -> String {
         let template = template.contains("w") ? template : template.replacingOccurrences(of: "Y", with: "y")
         return DateFormatter.dateFormat(fromTemplate: template, options: 0, locale: locale) ?? template
@@ -243,6 +250,7 @@ public enum LoomLocaleFormatters {
             let f = NumberFormatter()
             f.locale = locale
             f.numberStyle = .percent
+            useLocaleGrouping(f, locale: locale)
             if let maxFractionDigits { f.maximumFractionDigits = maxFractionDigits }
             return f
         }

@@ -762,6 +762,7 @@ enum LoomFormatters {
                 f.numberStyle = .decimal
                 if let maxFractionDigits { f.maximumFractionDigits = maxFractionDigits }
             }
+            LoomLocaleFormatters.useLocaleGrouping(f, locale: locale)
             return f
         }
         return formatter.string(from: number)
