@@ -135,10 +135,17 @@ final class FormatBuiltinTests: XCTestCase {
         XCTAssertEqual(try eval("uses12HourClock()", locale: "ru"), .bool(false))
         XCTAssertEqual(try eval("uses12HourClock()", locale: "de"), .bool(false))
         XCTAssertEqual(try eval("uses12HourClock(\"en_US\")", locale: "ru"), .bool(true))
-        XCTAssertEqual(try eval("datePattern(\"MdY\")", locale: "en_US"), .string(DateFormatter.dateFormat(fromTemplate: "MdY", options: 0, locale: Locale(identifier: "en_US")) ?? ""))
-        XCTAssertEqual(try eval("datePattern(\"MdY\", \"ru\")", locale: "en_US"), .string(DateFormatter.dateFormat(fromTemplate: "MdY", options: 0, locale: Locale(identifier: "ru")) ?? ""))
+        XCTAssertEqual(try eval("datePattern(\"MdY\")", locale: "en_US"), .string(DateFormatter.dateFormat(fromTemplate: "Mdy", options: 0, locale: Locale(identifier: "en_US")) ?? ""))
+        XCTAssertEqual(try eval("datePattern(\"MdY\", \"ru\")", locale: "en_US"), .string(DateFormatter.dateFormat(fromTemplate: "Mdy", options: 0, locale: Locale(identifier: "ru")) ?? ""))
         XCTAssertTrue(try XCTUnwrap(try eval("datePattern(\"MdY\")", locale: "en_US").asString).hasPrefix("M/d"))
         XCTAssertEqual(try eval("datePattern(\"M;d\")"), .null)
+    }
+
+    func testDateTemplatesWriteTheCalendarYear() throws {
+        XCTAssertEqual(try eval("formatDate(1735516800, \"MdY\")"), .string("12/30/2024"))
+        XCTAssertEqual(try eval("formatDate(1672531200, \"dMMMY\")"), .string("Jan 1, 2023"))
+        XCTAssertEqual(try eval("datePattern(\"MdY\")"), .string("M/d/y"))
+        XCTAssertTrue(try XCTUnwrap(try eval("formatDate(1735516800, \"Yw\")").asString).contains("2025"))
     }
 
     private struct MessageListReference {
