@@ -899,41 +899,29 @@ extension Renderer {
     private func applyMask(_ l: LoomLayer, _ s: ElementStyle) {
         let bounds = l is TextLayer ? l.bounds.insetBy(dx: -TextLayer.outset.width, dy: -TextLayer.outset.height) : l.bounds
         if s.preventsCapture {
-            if let capture = l.mask as? LoomCaptureMask {
-                let frame = l.animating ? bounds.union(l.presentation()?.bounds ?? bounds) : bounds
-                if capture.frame != frame { capture.frame = frame }
-                let local = CGRect(origin: CGPoint(x: bounds.minX - frame.minX, y: bounds.minY - frame.minY), size: bounds.size)
-                applyMask(capture, bounds: local, shimmerBounds: local, s)
+            let capture = l.mask as? LoomCaptureMask
+            if capture == nil, let direct = l.slicedImageMask, direct.frame != l.bounds { direct.frame = l.bounds }
+            let pending = capture == nil ? LoomCaptureMask.request(on: l) : nil
+            switch LoomCaptureMaskStep.next(hasMask: capture != nil, isPending: pending != nil, hasSpare: !captureMasks.isEmpty,
+                                            isAvailable: LoomCaptureMask.isAvailable) {
+            case .place:
+                guard let capture else { return }
+                let placement = LoomCaptureMaskPlacement(bounds: bounds, shown: l.animating ? l.presentation()?.bounds : nil)
+                if capture.frame != placement.frame { capture.frame = placement.frame }
+                applyMask(capture, bounds: placement.content, shimmerBounds: placement.content, s)
                 return
-            }
-            let direct = l.slicedImageMask
-            if let direct, direct.frame != l.bounds { direct.frame = l.bounds }
-            if let pending = LoomCaptureMask.request(on: l) {
-                pending.element = s.element
+            case .wait:
+                pending?.element = s.element
                 return
-            }
-            if let mask = captureMasks.popLast() {
-                l.mask = mask
+            case .reuse:
+                l.mask = captureMasks.removeLast()
                 applyMask(l, s)
                 return
-            }
-            if LoomCaptureMask.isAvailable {
-                let request = LoomCaptureMask.Request(element: s.element)
-                LoomCaptureMask.setRequest(request, on: l)
-                if l.presentation() == nil {
-                    let placeholder = LoomCaptureMask.Placeholder()
-                    placeholder.frame = bounds
-                    l.mask = placeholder
-                }
-                LoomCaptureMask.make { [weak self, weak l, weak request] mask in
-                    guard let self, let l, let request, LoomCaptureMask.request(on: l) === request, let e = request.element else { return }
-                    LoomCaptureMask.setRequest(nil, on: l)
-                    l.mask = mask
-                    self.applyMask(l, e.style)
-                    self.applyBox(l, e, LoomEffectSublayers(l), e.style)
-                    if let host = l.surface?.maskHost { LoomCaptureMask.install(host, on: l) }
-                }
+            case .request:
+                requestCaptureMask(l, s.element, bounds: bounds)
                 return
+            case .none:
+                break
             }
         }
         LoomCaptureMask.setRequest(nil, on: l)
@@ -1037,8 +1025,26 @@ extension Renderer {
         l.mask = m
     }
 
+    private func requestCaptureMask(_ l: LoomLayer, _ element: Element, bounds: CGRect) {
+        let request = LoomCaptureMask.Request(element: element)
+        LoomCaptureMask.setRequest(request, on: l)
+        if l.presentation() == nil {
+            let placeholder = LoomCaptureMask.Placeholder()
+            placeholder.frame = bounds
+            l.mask = placeholder
+        }
+        LoomCaptureMask.make { [weak self, weak l, weak request] mask in
+            guard let self, let l, let request, LoomCaptureMask.request(on: l) === request, let e = request.element else { return }
+            LoomCaptureMask.setRequest(nil, on: l)
+            l.mask = mask
+            self.applyMask(l, e.style)
+            self.applyBox(l, e, LoomEffectSublayers(l), e.style)
+            if let host = l.surface?.maskHost { LoomCaptureMask.install(host, on: l) }
+        }
+    }
+
     func recycleCaptureMask(_ l: CALayer) {
-        if let mask = l.mask as? LoomCaptureMask, captureMasks.count < 32 {
+        if let mask = l.mask as? LoomCaptureMask, captureMasks.count < LoomCaptureMaskPlacement.spareLimit {
             let nested = mask.mask as? LoomSlicedImageMask
             mask.mask = nil
             if let nested { spareSlicedMask(nested) }
@@ -1133,4 +1139,113 @@ extension LoomView {
         renderer.gradientSpaces.resample(in: renderer.root, only: name)
         CATransaction.commit()
     }
+}
+
+public typealias LoomSampleBuffer = CMSampleBuffer
+
+final class LoomCaptureMask: AVSampleBufferDisplayLayer {
+    final class Request {
+        weak var element: Element?
+        init(element: Element) { self.element = element }
+    }
+
+    final class Placeholder: CALayer {
+        override func action(forKey event: String) -> CAAction? {
+            NSNull()
+        }
+    }
+
+    private static let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "loom.capture-mask"
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 4
+        return q
+    }()
+    private static var requestKey = 0
+
+    static var isAvailable: Bool {
+        if #available(macOS 10.15, *) { return opaqueSample != nil }
+        return false
+    }
+
+    static func make(_ done: @escaping (LoomCaptureMask) -> Void) {
+        queue.addOperation {
+            guard #available(macOS 10.15, *), let sample = opaqueSample else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let mask = LoomCaptureMask()
+            mask.preventsCapture = true
+            mask.videoGravity = .resize
+            if let timebase = stoppedTimebase { mask.controlTimebase = timebase }
+            CATransaction.commit()
+            if #available(macOS 14.0, *) {
+                mask.sampleBufferRenderer.enqueue(sample)
+            } else {
+                mask.enqueue(sample)
+            }
+            LoomImagePipeline.onMain { done(mask) }
+        }
+    }
+
+    static func drainForTesting() {
+        queue.waitUntilAllOperationsAreFinished()
+    }
+
+    static func request(on layer: CALayer) -> Request? {
+        objc_getAssociatedObject(layer, &requestKey) as? Request
+    }
+
+    static func setRequest(_ request: Request?, on layer: CALayer) {
+        if request == nil, objc_getAssociatedObject(layer, &requestKey) == nil { return }
+        objc_setAssociatedObject(layer, &requestKey, request, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+
+    static func host(of layer: CALayer) -> CALayer { (layer.mask as? LoomCaptureMask) ?? layer }
+
+    static func install(_ mask: CALayer, on layer: CALayer) {
+        let host = host(of: layer)
+        mask.frame = LoomCaptureMaskPlacement.nested(in: layer.bounds, host: host === layer ? nil : host.frame)
+        if !(host.mask is Placeholder), host.mask !== mask { host.mask = mask }
+    }
+
+    override func action(forKey event: String) -> CAAction? {
+        NSNull()
+    }
+
+    private static let stoppedTimebase: CMTimebase? = {
+        guard let timebase = hostClockTimebase() else { return nil }
+        CMTimebaseSetRate(timebase, rate: 0)
+        return timebase
+    }()
+
+    private static func hostClockTimebase() -> CMTimebase? {
+        if #available(macOS 12.0, *) {
+            return try? CMTimebase(sourceClock: CMClockGetHostTimeClock())
+        }
+        if #available(macOS 10.15, *) {
+            return try? CMTimebase(masterClock: CMClockGetHostTimeClock())
+        }
+        return nil
+    }
+
+    private static let opaqueSample: CMSampleBuffer? = {
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+        var pixelBuffer: CVPixelBuffer?
+        guard CVPixelBufferCreate(nil, 16, 16, kCVPixelFormatType_32BGRA, attributes, &pixelBuffer) == kCVReturnSuccess, let pixelBuffer else { return nil }
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else { return nil }
+        if let pixels = CVPixelBufferGetBaseAddress(pixelBuffer) {
+            memset(pixels, 255, CVPixelBufferGetDataSize(pixelBuffer))
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+        var format: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pixelBuffer, formatDescriptionOut: &format) == noErr, let format else { return nil }
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pixelBuffer, formatDescription: format, sampleTiming: &timing, sampleBufferOut: &sample) == noErr, let sample else { return nil }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary], let attachment = attachments.first {
+            attachment[kCMSampleAttachmentKey_DisplayImmediately] = true
+        }
+        return sample
+    }()
 }
