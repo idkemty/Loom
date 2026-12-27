@@ -414,6 +414,11 @@ pub(crate) struct Tabs {
 }
 
 impl Tabs {
+    #[inline]
+    pub(super) fn has_group(&self) -> bool {
+        self.group.is_some()
+    }
+
     pub fn is_stale(&self) -> bool {
         self.group.as_ref().is_some_and(|tabs| tabs.is_stale)
     }
@@ -468,6 +473,7 @@ impl Tabs {
         Some(tabs.items[index])
     }
 
+    #[inline]
     pub(super) fn shows(&self, e: u32) -> bool {
         self.group
             .as_ref()

@@ -1706,7 +1706,8 @@ impl Traversal<'_> {
         };
         let face = side.flatten();
         let pose = if face.is_some() { None } else { pose };
-        let pose = if is_alone || face.is_some() { pose } else { self.tab_pose(e, frame, pose) };
+        let has_tabs = !is_alone && self.tabs.has_group();
+        let pose = if has_tabs && face.is_none() { self.tab_pose(e, frame, pose) } else { pose };
         let pose = match entrance {
             Some(p) if p.scale != 1. || p.offset.x != 0. || p.offset.y != 0. => {
                 let scale = self.turned(e, Turn { scale: [p.scale; 2], ..Turn::STILL }, frame);
@@ -1716,7 +1717,7 @@ impl Traversal<'_> {
             _ => pose,
         };
         let pose = row_flight.map(|r| Affine::moved(r.offset(),0.)).map_or(pose,|shift|Some(pose.map_or(shift,|t|t.then(shift))));
-        let pose = if is_alone { pose } else { self.tab_press(e, frame, pose) };
+        let pose = if has_tabs { self.tab_press(e, frame, pose) } else { pose };
         let mirrored = self.layout.tree.n(e).has(bit::RTL);
         let unit = effects.and_then(|fx| fx.anchor).map_or([0.5; 2], |a| a.unit(mirrored));
         let anchor = [frame.x + unit[0] * frame.width, frame.y + unit[1] * frame.height];
@@ -2257,8 +2258,11 @@ impl Traversal<'_> {
         let below = pin.as_ref().map(|(views, _)| Scope { pinned: views, ..*scope });
         let inner = below.as_ref().unwrap_or(scope);
         let pages = if scope.presenting { self.layout.tree.attached_slides(e) } else { None };
-        self.mark_inside(e, scope.origin, into);
-        let picked = self.tabs.picked();
+        let has_tabs = self.tabs.has_group();
+        if has_tabs {
+            self.mark_inside(e, scope.origin, into);
+        }
+        let picked = if has_tabs { self.tabs.picked() } else { None };
         let first = into.order.len();
         let copied = pages.is_some() || self.is_layered(e);
         let count = if copied {
@@ -2272,7 +2276,9 @@ impl Traversal<'_> {
                 if copied { into.order[first + at] } else { self.layout.tree.children(e)[at] };
             if picked != Some(child) && !self.paints[child as usize].masks && !inner.pinned.contains(&child) && scope.chosen.is_none_or(|chosen| self.holds(child, chosen)) {
                 let ink = if copied { self.inherited_ink(child, e, inner.ink) } else { inner.ink };
-                self.mark_below(child, scope.origin, into);
+                if has_tabs {
+                    self.mark_below(child, scope.origin, into);
+                }
                 if ink == inner.ink {
                     self.follow(child, inner, grid, into);
                 } else {
