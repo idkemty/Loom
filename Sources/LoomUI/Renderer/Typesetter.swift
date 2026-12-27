@@ -410,7 +410,7 @@ public final class TextBlock {
     func selectionRects(_ range: Range<Int>, lineHeight: CGFloat, origin: (Int) -> CGPoint) -> [CGRect] {
         (0..<lines).flatMap { line -> [CGRect] in
             let at = origin(line), last = end(line)
-            let band = LoomSelectionShapeModel.band(baseline: at.y + CGFloat(baselines[line]), lineHeight: lineHeight, metrics: lineMetrics[line])
+            let band = LoomSelectionShapeModel.band(baseline: at.y + CGFloat(baselines[line]), lineHeight: lineHeight, below: ceil(lineMetrics[line].descent - lineMetrics[line].leading))
             var parts = extents(line, range.lowerBound, range.upperBound)
             if parts.isEmpty, range.lowerBound <= last, range.upperBound > last, start(line + 1) > last {
                 parts = [x(line, last)...x(line, last)]
