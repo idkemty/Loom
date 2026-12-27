@@ -1,0 +1,1 @@
+{"name": "storySearch", "summary": "The story search behind stories.search_results. Its host holds the search list and the venue lookup.", "binding": "StoriesUI.StorySearch", "functions": [{"name": "storySearch.open", "parameters": ["id"], "kind": "action", "access": "app", "summary": "Opens a found story in the viewer.", "optional": 0}]}

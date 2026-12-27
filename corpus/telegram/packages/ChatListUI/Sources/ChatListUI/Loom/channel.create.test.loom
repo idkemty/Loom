@@ -1,0 +1,99 @@
+test "a new channel counts as unsaved until it is created" {
+    scenario("empty")
+    expect(!hasDraft())
+    type("about", "Boats and walks")
+    expect(hasDraft())
+    set(about: "")
+    expect(!hasDraft())
+    handle("pickedPhoto", args: ["photo.png"])
+    expect(hasDraft())
+    handle("photoMenu", args: ["remove"])
+    expect(!hasDraft())
+    set(name: "Lake club")
+    expect(hasDraft())
+    handle("done")
+    expectCall("peers.createChannel", args: ["Lake club", "", ""], count: 1)
+    expect(!hasDraft())
+}
+
+test "create needs a name" {
+    set(name: "")
+    handle("done")
+    expectCall("ui.shake", args: ["name"], count: 1)
+    expectCall("peers.createChannel", count: 0)
+}
+
+test "a channel needs more than spaces and at most 128 letters" {
+    set(name: "   ")
+    handle("done")
+    set(name: "abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghx")
+    handle("done")
+    expectCall("ui.shake", args: ["name"], count: 2)
+    expectCall("peers.createChannel", count: 0)
+}
+
+test "a channel's name loses the spaces around it" {
+    set(name: " abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefgh ", about: "")
+    handle("done")
+    expectCall("peers.createChannel", args: ["abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefgh", "", ""], count: 1)
+}
+
+test "create sends the name and description once" {
+    handle("done")
+    handle("done")
+    expectCall("peers.createChannel", args: ["Design News", "Daily links about interface design.", ""], count: 1)
+}
+
+test "a required username must be available" {
+    scenario("usernameTaken")
+    handle("done")
+    expectCall("ui.shake", args: ["username"], count: 1)
+}
+
+test "revoking a link frees the slot" {
+    scenario("revoke")
+    set(revoking: "")
+    handle("remove", args: ["500"])
+    handle("revokeConfirmed")
+    expectCall("peers.revokePublicName", args: ["500"], count: 1)
+    handle("revokeFinished", args: [true])
+    expect(element("username").exists)
+    expect(!element("500").exists)
+}
+
+test "revocable channels are newest first and show their link" {
+    scenario("revoke")
+    expect(revocableChannels()[0].id == "500" && revocableChannels()[1].id == "501" && revocableChannels()[2].id == "502")
+    expect(revocableChannels()[0].status == "t.me/designweekly")
+    set(options: [...options, "channels": [["id": "9", "title": "No Link", "created": 1]]])
+    expect(revocableChannels()[0].status == "t.me/unknown")
+}
+
+test "short usernames are not validated" {
+    scenario("username")
+    set(username: "abcd")
+    expectCall("peers.checkPublicName", args: [""])
+    set(username: "abcde")
+    expectCall("peers.checkPublicName", args: ["abcde"])
+}
+
+test "photo opens picker when empty and menu when set" {
+    tap("photo")
+    expectCall("ui.publish", args: ["pickPhoto"], count: 1)
+    handle("pickedPhoto", args: ["photo.png"])
+    tap("photo")
+    expectCall("ui.menu", count: 1)
+    handle("photoMenu", args: ["remove"])
+    expectCall("ui.publish", args: ["removePhoto"], count: 1)
+    expect(state("photo") == "")
+}
+
+test "a pasted link or name is checked as the name in it" {
+    scenario("usernameEmpty")
+    type("username", "https://t.me/ada_news")
+    expect(username == "ada_news")
+    expectCall("peers.checkPublicName", args: ["ada_news"], count: 1)
+    set(username: "")
+    type("username", "@abcdefghijklmnopqrstuvwxyz_12345")
+    expect(username == "abcdefghijklmnopqrstuvwxyz_12345")
+}

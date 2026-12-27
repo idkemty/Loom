@@ -1,0 +1,1067 @@
+{
+  "functions" : [
+    {
+      "arity" : 2,
+      "index" : 35,
+      "kind" : "pure",
+      "name" : "accountRow"
+    },
+    {
+      "arity" : 1,
+      "index" : 36,
+      "kind" : "pure",
+      "name" : "accountRows"
+    },
+    {
+      "arity" : 1,
+      "index" : 54,
+      "kind" : "pure",
+      "name" : "cappedCount"
+    },
+    {
+      "arity" : 0,
+      "index" : 1,
+      "kind" : "pure",
+      "name" : "capsuleTop"
+    },
+    {
+      "arity" : 0,
+      "index" : 0,
+      "kind" : "pure",
+      "name" : "capsuleWidth"
+    },
+    {
+      "arity" : 3,
+      "index" : 47,
+      "kind" : "pure",
+      "name" : "chatListMoved"
+    },
+    {
+      "arity" : 3,
+      "index" : 43,
+      "kind" : "pure",
+      "name" : "chatMenuDanger"
+    },
+    {
+      "arity" : 3,
+      "index" : 42,
+      "kind" : "pure",
+      "name" : "chatMenuEntry"
+    },
+    {
+      "arity" : 0,
+      "index" : 46,
+      "kind" : "pure",
+      "name" : "chatMenuSep"
+    },
+    {
+      "arity" : 0,
+      "index" : 11,
+      "kind" : "pure",
+      "name" : "commonWidth"
+    },
+    {
+      "arity" : 2,
+      "index" : 23,
+      "kind" : "pure",
+      "name" : "compactBadge"
+    },
+    {
+      "arity" : 1,
+      "index" : 5,
+      "kind" : "pure",
+      "name" : "fadeAlpha"
+    },
+    {
+      "arity" : 0,
+      "index" : 6,
+      "kind" : "pure",
+      "name" : "fadeColors"
+    },
+    {
+      "arity" : 0,
+      "index" : 3,
+      "kind" : "pure",
+      "name" : "fadeHeight"
+    },
+    {
+      "arity" : 0,
+      "index" : 4,
+      "kind" : "pure",
+      "name" : "fadeSolid"
+    },
+    {
+      "arity" : 0,
+      "index" : 7,
+      "kind" : "pure",
+      "name" : "fadeStops"
+    },
+    {
+      "arity" : 0,
+      "index" : 2,
+      "kind" : "pure",
+      "name" : "fadeTop"
+    },
+    {
+      "arity" : 2,
+      "index" : 14,
+      "kind" : "pure",
+      "name" : "iconLeft"
+    },
+    {
+      "arity" : 1,
+      "index" : 15,
+      "kind" : "pure",
+      "name" : "iconTop"
+    },
+    {
+      "arity" : 3,
+      "index" : 28,
+      "kind" : "pure",
+      "name" : "initialTabOrder"
+    },
+    {
+      "arity" : 1,
+      "index" : 41,
+      "kind" : "pure",
+      "name" : "ink"
+    },
+    {
+      "arity" : 1,
+      "index" : 44,
+      "kind" : "pure",
+      "name" : "inked"
+    },
+    {
+      "arity" : 3,
+      "index" : 26,
+      "kind" : "pure",
+      "name" : "insertTab"
+    },
+    {
+      "arity" : 2,
+      "index" : 30,
+      "kind" : "pure",
+      "name" : "insertVisibleTab"
+    },
+    {
+      "arity" : 1,
+      "index" : 13,
+      "kind" : "pure",
+      "name" : "itemLeft"
+    },
+    {
+      "arity" : 1,
+      "index" : 12,
+      "kind" : "pure",
+      "name" : "itemWidth"
+    },
+    {
+      "arity" : 1,
+      "index" : 21,
+      "kind" : "pure",
+      "name" : "keyAt"
+    },
+    {
+      "arity" : 1,
+      "index" : 19,
+      "kind" : "pure",
+      "name" : "lottieOf"
+    },
+    {
+      "arity" : 2,
+      "index" : 45,
+      "kind" : "pure",
+      "name" : "mark"
+    },
+    {
+      "arity" : 3,
+      "index" : 17,
+      "kind" : "pure",
+      "name" : "movedIndex"
+    },
+    {
+      "arity" : 1,
+      "index" : 40,
+      "kind" : "pure",
+      "name" : "pageFadeOpacity"
+    },
+    {
+      "arity" : 1,
+      "index" : 51,
+      "kind" : "pure",
+      "name" : "plain"
+    },
+    {
+      "arity" : 2,
+      "index" : 22,
+      "kind" : "pure",
+      "name" : "positionIn"
+    },
+    {
+      "arity" : 2,
+      "index" : 29,
+      "kind" : "pure",
+      "name" : "precedingTabs"
+    },
+    {
+      "arity" : 2,
+      "index" : 25,
+      "kind" : "pure",
+      "name" : "presentMenuItem"
+    },
+    {
+      "arity" : 3,
+      "index" : 24,
+      "kind" : "pure",
+      "name" : "presentTab"
+    },
+    {
+      "arity" : 1,
+      "index" : 8,
+      "kind" : "pure",
+      "name" : "px"
+    },
+    {
+      "arity" : 1,
+      "index" : 34,
+      "kind" : "pure",
+      "name" : "readAllMenu"
+    },
+    {
+      "arity" : 2,
+      "index" : 27,
+      "kind" : "pure",
+      "name" : "restoredTabOrder"
+    },
+    {
+      "arity" : 1,
+      "index" : 48,
+      "kind" : "pure",
+      "name" : "run"
+    },
+    {
+      "arity" : 3,
+      "index" : 49,
+      "kind" : "pure",
+      "name" : "runs"
+    },
+    {
+      "arity" : 2,
+      "index" : 32,
+      "kind" : "pure",
+      "name" : "savedTabOrder"
+    },
+    {
+      "arity" : 0,
+      "index" : 0,
+      "kind" : "action",
+      "name" : "selectTabAt"
+    },
+    {
+      "arity" : 1,
+      "index" : 37,
+      "kind" : "pure",
+      "name" : "settingsActions"
+    },
+    {
+      "arity" : 1,
+      "index" : 38,
+      "kind" : "pure",
+      "name" : "settingsMenu"
+    },
+    {
+      "arity" : 2,
+      "index" : 33,
+      "kind" : "pure",
+      "name" : "shortTitle"
+    },
+    {
+      "arity" : 0,
+      "index" : 16,
+      "kind" : "pure",
+      "name" : "shown"
+    },
+    {
+      "arity" : 1,
+      "index" : 20,
+      "kind" : "pure",
+      "name" : "shownTabs"
+    },
+    {
+      "arity" : 1,
+      "index" : 9,
+      "kind" : "pure",
+      "name" : "slotLeft"
+    },
+    {
+      "arity" : 1,
+      "index" : 10,
+      "kind" : "pure",
+      "name" : "slotWidth"
+    },
+    {
+      "arity" : 2,
+      "index" : 50,
+      "kind" : "pure",
+      "name" : "spans"
+    },
+    {
+      "arity" : 2,
+      "index" : 39,
+      "kind" : "pure",
+      "name" : "tabMenu"
+    },
+    {
+      "arity" : 2,
+      "index" : 53,
+      "kind" : "pure",
+      "name" : "unreadState"
+    },
+    {
+      "arity" : 3,
+      "index" : 52,
+      "kind" : "pure",
+      "name" : "unreadText"
+    },
+    {
+      "arity" : 1,
+      "index" : 31,
+      "kind" : "pure",
+      "name" : "visibleTabOrder"
+    },
+    {
+      "arity" : 1,
+      "index" : 18,
+      "kind" : "pure",
+      "name" : "withSelected"
+    }
+  ],
+  "scripts" : [
+    {
+      "name" : "default",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "args" : 2,
+          "op" : "handle",
+          "source" : "tabOrderLoad"
+        },
+        {
+          "args" : 3,
+          "op" : "handle",
+          "source" : "tabOrderInitial"
+        },
+        {
+          "args" : 2,
+          "op" : "handle",
+          "source" : "tabOrderPredecessors"
+        },
+        {
+          "args" : 1,
+          "op" : "handle",
+          "source" : "tabOrderVisible"
+        },
+        {
+          "args" : 2,
+          "op" : "handle",
+          "source" : "tabOrderSave"
+        },
+        {
+          "args" : 4,
+          "op" : "handle",
+          "source" : "layout"
+        },
+        {
+          "args" : 7,
+          "op" : "handle",
+          "source" : "tabs"
+        },
+        {
+          "args" : 5,
+          "op" : "handle",
+          "source" : "select"
+        },
+        {
+          "args" : 2,
+          "op" : "handle",
+          "source" : "tabPreview"
+        },
+        {
+          "args" : 2,
+          "op" : "handle",
+          "source" : "tabSelect"
+        },
+        {
+          "args" : 1,
+          "op" : "handle",
+          "source" : "backdropTab"
+        },
+        {
+          "args" : 1,
+          "op" : "handle",
+          "source" : "tabRepeat"
+        },
+        {
+          "args" : 2,
+          "op" : "handle",
+          "source" : "tabReorder"
+        },
+        {
+          "args" : 3,
+          "op" : "handle",
+          "source" : "tabMenu"
+        },
+        {
+          "args" : 2,
+          "op" : "handle",
+          "source" : "pageFade"
+        },
+        {
+          "args" : 1,
+          "op" : "handle",
+          "source" : "menuPick"
+        },
+        {
+          "args" : 1,
+          "op" : "handle",
+          "source" : "menuHover"
+        },
+        {
+          "op" : "scrollIfPresent"
+        },
+        {
+          "op" : "frame"
+        },
+        {
+          "op" : "idle"
+        }
+      ]
+    },
+    {
+      "name" : "test animated chats and the settings avatar share the tab capsule",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "animated chats and the settings avatar share the tab capsule"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "animated chats and the settings avatar share the tab capsule"
+        },
+        {
+          "index" : 2,
+          "op" : "fixture",
+          "source" : "animated chats and the settings avatar share the tab capsule"
+        },
+        {
+          "index" : 3,
+          "op" : "fixture",
+          "source" : "animated chats and the settings avatar share the tab capsule"
+        },
+        {
+          "index" : 4,
+          "op" : "fixture",
+          "source" : "animated chats and the settings avatar share the tab capsule"
+        },
+        {
+          "index" : 5,
+          "op" : "fixture",
+          "source" : "animated chats and the settings avatar share the tab capsule"
+        },
+        {
+          "index" : 6,
+          "op" : "fixture",
+          "source" : "animated chats and the settings avatar share the tab capsule"
+        },
+        {
+          "index" : 7,
+          "op" : "fixture",
+          "source" : "animated chats and the settings avatar share the tab capsule"
+        },
+        {
+          "index" : 8,
+          "op" : "fixture",
+          "source" : "animated chats and the settings avatar share the tab capsule"
+        },
+        {
+          "index" : 9,
+          "op" : "fixture",
+          "source" : "animated chats and the settings avatar share the tab capsule"
+        },
+        {
+          "index" : 10,
+          "op" : "fixture",
+          "source" : "animated chats and the settings avatar share the tab capsule"
+        }
+      ]
+    },
+    {
+      "name" : "test global and local unread counts use their own colors and formats and clear at zero",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "global and local unread counts use their own colors and formats and clear at zero"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "global and local unread counts use their own colors and formats and clear at zero"
+        },
+        {
+          "index" : 2,
+          "op" : "fixture",
+          "source" : "global and local unread counts use their own colors and formats and clear at zero"
+        },
+        {
+          "index" : 3,
+          "op" : "fixture",
+          "source" : "global and local unread counts use their own colors and formats and clear at zero"
+        },
+        {
+          "index" : 4,
+          "op" : "fixture",
+          "source" : "global and local unread counts use their own colors and formats and clear at zero"
+        },
+        {
+          "index" : 5,
+          "op" : "fixture",
+          "source" : "global and local unread counts use their own colors and formats and clear at zero"
+        },
+        {
+          "index" : 6,
+          "op" : "fixture",
+          "source" : "global and local unread counts use their own colors and formats and clear at zero"
+        },
+        {
+          "index" : 7,
+          "op" : "fixture",
+          "source" : "global and local unread counts use their own colors and formats and clear at zero"
+        },
+        {
+          "index" : 8,
+          "op" : "fixture",
+          "source" : "global and local unread counts use their own colors and formats and clear at zero"
+        },
+        {
+          "index" : 9,
+          "op" : "fixture",
+          "source" : "global and local unread counts use their own colors and formats and clear at zero"
+        },
+        {
+          "index" : 10,
+          "op" : "fixture",
+          "source" : "global and local unread counts use their own colors and formats and clear at zero"
+        },
+        {
+          "index" : 11,
+          "op" : "fixture",
+          "source" : "global and local unread counts use their own colors and formats and clear at zero"
+        }
+      ]
+    },
+    {
+      "name" : "test the chats tab menu offers Read All only while something is unread",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "the chats tab menu offers Read All only while something is unread"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "the chats tab menu offers Read All only while something is unread"
+        },
+        {
+          "index" : 2,
+          "op" : "fixture",
+          "source" : "the chats tab menu offers Read All only while something is unread"
+        },
+        {
+          "index" : 3,
+          "op" : "fixture",
+          "source" : "the chats tab menu offers Read All only while something is unread"
+        }
+      ]
+    },
+    {
+      "name" : "test the settings tab menu lists the other accounts with badges, then lock, dark mode and mute",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "the settings tab menu lists the other accounts with badges, then lock, dark mode and mute"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "the settings tab menu lists the other accounts with badges, then lock, dark mode and mute"
+        }
+      ]
+    },
+    {
+      "name" : "test a hidden private space adds the current account first; support and muted dark sessions change the actions",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "a hidden private space adds the current account first; support and muted dark sessions change the actions"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "a hidden private space adds the current account first; support and muted dark sessions change the actions"
+        },
+        {
+          "index" : 2,
+          "op" : "fixture",
+          "source" : "a hidden private space adds the current account first; support and muted dark sessions change the actions"
+        },
+        {
+          "index" : 3,
+          "op" : "fixture",
+          "source" : "a hidden private space adds the current account first; support and muted dark sessions change the actions"
+        }
+      ]
+    },
+    {
+      "name" : "test previewing a hidden avatar keeps the image tab and its unread badge in place",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "previewing a hidden avatar keeps the image tab and its unread badge in place"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "previewing a hidden avatar keeps the image tab and its unread badge in place"
+        },
+        {
+          "index" : 2,
+          "op" : "fixture",
+          "source" : "previewing a hidden avatar keeps the image tab and its unread badge in place"
+        },
+        {
+          "index" : 3,
+          "op" : "fixture",
+          "source" : "previewing a hidden avatar keeps the image tab and its unread badge in place"
+        },
+        {
+          "index" : 4,
+          "op" : "fixture",
+          "source" : "previewing a hidden avatar keeps the image tab and its unread badge in place"
+        },
+        {
+          "index" : 5,
+          "op" : "fixture",
+          "source" : "previewing a hidden avatar keeps the image tab and its unread badge in place"
+        },
+        {
+          "index" : 6,
+          "op" : "fixture",
+          "source" : "previewing a hidden avatar keeps the image tab and its unread badge in place"
+        },
+        {
+          "index" : 7,
+          "op" : "fixture",
+          "source" : "previewing a hidden avatar keeps the image tab and its unread badge in place"
+        },
+        {
+          "index" : 8,
+          "op" : "fixture",
+          "source" : "previewing a hidden avatar keeps the image tab and its unread badge in place"
+        },
+        {
+          "index" : 9,
+          "op" : "fixture",
+          "source" : "previewing a hidden avatar keeps the image tab and its unread badge in place"
+        },
+        {
+          "index" : 10,
+          "op" : "fixture",
+          "source" : "previewing a hidden avatar keeps the image tab and its unread badge in place"
+        },
+        {
+          "index" : 11,
+          "op" : "fixture",
+          "source" : "previewing a hidden avatar keeps the image tab and its unread badge in place"
+        }
+      ]
+    },
+    {
+      "name" : "test each tab page fades on its own element, and a page shown again replaces its fade",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "each tab page fades on its own element, and a page shown again replaces its fade"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "each tab page fades on its own element, and a page shown again replaces its fade"
+        },
+        {
+          "index" : 2,
+          "op" : "fixture",
+          "source" : "each tab page fades on its own element, and a page shown again replaces its fade"
+        },
+        {
+          "index" : 3,
+          "op" : "fixture",
+          "source" : "each tab page fades on its own element, and a page shown again replaces its fade"
+        },
+        {
+          "index" : 4,
+          "op" : "fixture",
+          "source" : "each tab page fades on its own element, and a page shown again replaces its fade"
+        },
+        {
+          "index" : 5,
+          "op" : "fixture",
+          "source" : "each tab page fades on its own element, and a page shown again replaces its fade"
+        },
+        {
+          "index" : 6,
+          "op" : "fixture",
+          "source" : "each tab page fades on its own element, and a page shown again replaces its fade"
+        },
+        {
+          "index" : 7,
+          "op" : "fixture",
+          "source" : "each tab page fades on its own element, and a page shown again replaces its fade"
+        },
+        {
+          "index" : 8,
+          "op" : "fixture",
+          "source" : "each tab page fades on its own element, and a page shown again replaces its fade"
+        },
+        {
+          "index" : 9,
+          "op" : "fixture",
+          "source" : "each tab page fades on its own element, and a page shown again replaces its fade"
+        },
+        {
+          "index" : 10,
+          "op" : "fixture",
+          "source" : "each tab page fades on its own element, and a page shown again replaces its fade"
+        },
+        {
+          "index" : 11,
+          "op" : "fixture",
+          "source" : "each tab page fades on its own element, and a page shown again replaces its fade"
+        }
+      ]
+    },
+    {
+      "name" : "test the capsule divides tabs at fractional and whole pixel scales",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "the capsule divides tabs at fractional and whole pixel scales"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "the capsule divides tabs at fractional and whole pixel scales"
+        },
+        {
+          "index" : 2,
+          "op" : "fixture",
+          "source" : "the capsule divides tabs at fractional and whole pixel scales"
+        },
+        {
+          "index" : 3,
+          "op" : "fixture",
+          "source" : "the capsule divides tabs at fractional and whole pixel scales"
+        },
+        {
+          "index" : 4,
+          "op" : "fixture",
+          "source" : "the capsule divides tabs at fractional and whole pixel scales"
+        },
+        {
+          "index" : 5,
+          "op" : "fixture",
+          "source" : "the capsule divides tabs at fractional and whole pixel scales"
+        },
+        {
+          "index" : 6,
+          "op" : "fixture",
+          "source" : "the capsule divides tabs at fractional and whole pixel scales"
+        },
+        {
+          "index" : 7,
+          "op" : "fixture",
+          "source" : "the capsule divides tabs at fractional and whole pixel scales"
+        },
+        {
+          "index" : 8,
+          "op" : "fixture",
+          "source" : "the capsule divides tabs at fractional and whole pixel scales"
+        },
+        {
+          "index" : 9,
+          "op" : "fixture",
+          "source" : "the capsule divides tabs at fractional and whole pixel scales"
+        }
+      ]
+    },
+    {
+      "name" : "test the settings animation yields to the private glyph only with multiple accounts",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "the settings animation yields to the private glyph only with multiple accounts"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "the settings animation yields to the private glyph only with multiple accounts"
+        },
+        {
+          "index" : 2,
+          "op" : "fixture",
+          "source" : "the settings animation yields to the private glyph only with multiple accounts"
+        },
+        {
+          "index" : 3,
+          "op" : "fixture",
+          "source" : "the settings animation yields to the private glyph only with multiple accounts"
+        },
+        {
+          "index" : 4,
+          "op" : "fixture",
+          "source" : "the settings animation yields to the private glyph only with multiple accounts"
+        }
+      ]
+    },
+    {
+      "name" : "test Unread items in excluded chats do not offer Read All",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "Unread items in excluded chats do not offer Read All"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "Unread items in excluded chats do not offer Read All"
+        }
+      ]
+    },
+    {
+      "name" : "test plugin symbols and missing glyphs both keep the plugin tab and its action",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "plugin symbols and missing glyphs both keep the plugin tab and its action"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "plugin symbols and missing glyphs both keep the plugin tab and its action"
+        },
+        {
+          "index" : 2,
+          "op" : "fixture",
+          "source" : "plugin symbols and missing glyphs both keep the plugin tab and its action"
+        },
+        {
+          "index" : 3,
+          "op" : "fixture",
+          "source" : "plugin symbols and missing glyphs both keep the plugin tab and its action"
+        },
+        {
+          "index" : 4,
+          "op" : "fixture",
+          "source" : "plugin symbols and missing glyphs both keep the plugin tab and its action"
+        },
+        {
+          "index" : 5,
+          "op" : "fixture",
+          "source" : "plugin symbols and missing glyphs both keep the plugin tab and its action"
+        }
+      ]
+    },
+    {
+      "name" : "test Restoring and saving the visible tab order preserves hidden slots",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "Restoring and saving the visible tab order preserves hidden slots"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "Restoring and saving the visible tab order preserves hidden slots"
+        },
+        {
+          "index" : 2,
+          "op" : "fixture",
+          "source" : "Restoring and saving the visible tab order preserves hidden slots"
+        },
+        {
+          "index" : 3,
+          "op" : "fixture",
+          "source" : "Restoring and saving the visible tab order preserves hidden slots"
+        }
+      ]
+    },
+    {
+      "name" : "test a dismissed Wallet backdrop can select Chats but never repeats the current tab",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "a dismissed Wallet backdrop can select Chats but never repeats the current tab"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "a dismissed Wallet backdrop can select Chats but never repeats the current tab"
+        },
+        {
+          "index" : 2,
+          "op" : "fixture",
+          "source" : "a dismissed Wallet backdrop can select Chats but never repeats the current tab"
+        },
+        {
+          "index" : 3,
+          "op" : "fixture",
+          "source" : "a dismissed Wallet backdrop can select Chats but never repeats the current tab"
+        },
+        {
+          "index" : 4,
+          "op" : "fixture",
+          "source" : "a dismissed Wallet backdrop can select Chats but never repeats the current tab"
+        },
+        {
+          "index" : 5,
+          "op" : "fixture",
+          "source" : "a dismissed Wallet backdrop can select Chats but never repeats the current tab"
+        },
+        {
+          "index" : 6,
+          "op" : "fixture",
+          "source" : "a dismissed Wallet backdrop can select Chats but never repeats the current tab"
+        },
+        {
+          "index" : 7,
+          "op" : "fixture",
+          "source" : "a dismissed Wallet backdrop can select Chats but never repeats the current tab"
+        }
+      ]
+    },
+    {
+      "name" : "test tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing",
+      "scenario" : "default",
+      "steps" : [
+        {
+          "index" : 0,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 1,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 2,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 3,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 4,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 5,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 6,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 7,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 8,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 9,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 10,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 11,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 12,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 13,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 14,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        },
+        {
+          "index" : 15,
+          "op" : "fixture",
+          "source" : "tab unread source prefers explicit zero global count over menu count, falls back when absent, and hides when both are missing"
+        }
+      ]
+    }
+  ],
+  "version" : 1
+}
