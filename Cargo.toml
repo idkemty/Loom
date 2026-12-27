@@ -1,0 +1,10 @@
+[package]
+name = "raster-pair"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+before = { package = "loom-raster-3d", git = "https://github.com/idkemty/Loom", rev = "40fb7230d5643ba38b5d0f7b83cd798a06a0b39e" }
+after = { package = "loom-raster-3d", git = "https://github.com/idkemty/Loom", rev = "2c35d963f2cf0c3538ec9bd91fc76e8fe31b2961" }
+
+[workspace]
