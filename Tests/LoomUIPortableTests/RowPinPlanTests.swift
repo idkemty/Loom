@@ -19,15 +19,15 @@ final class RowPinPlanTests: XCTestCase {
         let pin = try spec(["from": .int(1), "to": .int(2), "line": .double(0.3)])
         let plan = LoomRowPinPlan([(pin, 10)], rows: rows([20.3, 20, 100]), viewport: 80)
         let item = try XCTUnwrap(plan.items[0])
-        let resting = plan.placement(item, at: 0.1, scale: 2, glide: [])
+        let resting = plan.placement(item, at: 0.1, scale: 2, heldAlong: [0.1], awayAt: 0.1)
         XCTAssertEqual(resting.shift, 20.5)
         XCTAssertNil(resting.heldAway)
-        let future = plan.placement(item, at: 0.1, scale: 2, glide: [0, 30])
+        let future = plan.placement(item, at: 0.1, scale: 2, heldAlong: [0.1, 30.1], awayAt: 0.1)
         XCTAssertEqual(future.heldAway, false)
-        let pinned = plan.placement(item, at: 30.3, scale: 2, glide: [])
+        let pinned = plan.placement(item, at: 30.3, scale: 2, heldAlong: [30.3], awayAt: 30.3)
         XCTAssertEqual(pinned.shift, 0.5)
         XCTAssertEqual(pinned.heldAway, true)
-        XCTAssertNil(plan.placement(item, at: 150, scale: 2, glide: []).heldAway)
+        XCTAssertNil(plan.placement(item, at: 150, scale: 2, heldAlong: [150], awayAt: 150).heldAway)
     }
 
     func testStackedPlacementAndReleaseFollowTheActualLeader() throws {
@@ -35,7 +35,7 @@ final class RowPinPlanTests: XCTestCase {
         let next = try spec(["from": .int(1), "to": .int(2), "level": .int(1)])
         let plan = LoomRowPinPlan([(first, 30), (next, 24)], rows: rows([30, 24, 500]), viewport: 400)
         let item = try XCTUnwrap(plan.items[1])
-        let place = plan.placement(item, at: 100, scale: 1, glide: [])
+        let place = plan.placement(item, at: 100, scale: 1, heldAlong: [100], awayAt: 100)
         XCTAssertEqual(place.leader, 0)
         XCTAssertEqual(place.top, 130)
         XCTAssertEqual(place.shift, 30)

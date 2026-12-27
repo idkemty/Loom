@@ -25,35 +25,14 @@ final class RowPinPlanTests: XCTestCase {
         return LoomRowPinScrollView(scroll: scroll, rows: list)
     }
 
-    func testPlacementAlongAPathKeepsBothHostFormulas() throws {
+    func testAPinIsHeldAlongItsPathAndAwayAtItsEnd() throws {
         let pin = try spec(["from": .int(1), "to": .int(2), "line": .double(0.3)])
         let plan = LoomRowPinPlan([(pin, 10)], rows: rows([20.3, 20, 100, 45, 45]), viewport: 80)
         let item = try XCTUnwrap(plan.items[0])
-        let glides: [[CGFloat]] = [[], [0], [0, 30], [12, -8, 0], [400]]
-        for offset in [CGFloat(-20), 0, 8, 30.3, 70, 150] {
-            let base = plan.placement(item, at: offset, scale: 2, glide: [])
-            for glide in glides {
-                let old = plan.placement(item, at: offset, scale: 2, glide: glide)
-                let along = plan.placement(item, at: offset, scale: 2, heldAlong: [offset] + glide.map { offset + $0 }, awayAt: offset)
-                XCTAssertEqual(along.top, old.top)
-                XCTAssertEqual(along.shift, old.shift)
-                XCTAssertEqual(along.leader, old.leader)
-                XCTAssertEqual(along.heldAway, old.heldAway)
-            }
-            for way in [[], [offset], [offset, offset + 20, offset + 80]] as [[CGFloat]] {
-                let end = way.last ?? offset
-                let old = way.isEmpty ? base : plan.placement(item, at: end, scale: 2, glide: way.map { $0 - end })
-                let along = plan.placement(item, at: offset, scale: 2, heldAlong: way.isEmpty ? [offset] : way, awayAt: end)
-                XCTAssertEqual(along.top, base.top)
-                XCTAssertEqual(along.shift, base.shift)
-                XCTAssertEqual(along.leader, base.leader)
-                XCTAssertEqual(along.heldAway, old.heldAway)
-            }
-        }
         XCTAssertEqual(plan.placement(item, at: 0, scale: 2, heldAlong: [0, 70], awayAt: 0).heldAway, false)
         XCTAssertEqual(plan.placement(item, at: 0, scale: 2, heldAlong: [0, 70], awayAt: 70).heldAway, true)
         XCTAssertNil(plan.placement(item, at: 0, scale: 2, heldAlong: [0], awayAt: 0).heldAway)
-        let base = plan.placement(item, at: 0, scale: 2, glide: [])
+        let base = plan.placement(item, at: 0, scale: 2, heldAlong: [0], awayAt: 0)
         XCTAssertEqual(plan.shift(base, origin: 100, own: 7, rowTop: 3), base.shift + 90)
     }
 

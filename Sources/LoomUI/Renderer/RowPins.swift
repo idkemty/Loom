@@ -36,7 +36,11 @@ final class RowPins {
         return (active.reduce(shift) { $0 + $1.value(at: time) }, !active.isEmpty)
     }
 
-    func follow(_ source: Screen?) {
+    func follow(_ source: Screen?, replacing old: RowPins?) {
+        if let old {
+            release = old.release
+            state.hold(like: old.state)
+        }
         guard self.source !== source else { return }
         (self.source, moves) = (source, [:])
         state.resetSource()
@@ -67,7 +71,10 @@ final class RowPins {
         let list = list
         seen = list.map { LoomRowPinScrollView(scroll: $0.scroll, rows: $0.rows) }
         guard let source, let (scroll, rows) = list else { return false }
-        guard state.before == nil || release != nil else { return noteScroll(LoomRowPinScrollView(scroll: scroll, rows: rows), screen) }
+        guard state.before == nil || release != nil else {
+            state.placeHeld(in: scroll, scale: CGFloat(screen.scale))
+            return noteScroll(LoomRowPinScrollView(scroll: scroll, rows: rows), screen)
+        }
         let runtime = screen.runtime, time = screen.clock.advanced, offset = scroll.scrollOffset.y, viewport = scroll.frame.height
         let way = source.scrollActions.way(of: scroll, from: time), end = way.last ?? offset
         if let changed = state.updateWindow(rows: rows, at: end, viewport: viewport, in: runtime) { return changed }
@@ -108,8 +115,8 @@ final class RowPins {
 }
 
 extension Screen {
-    func pinRows(to source: Screen?) {
-        painter.rowPins?.follow(source)
+    func pinRows(to source: Screen?, replacing old: Screen? = nil) {
+        painter.rowPins?.follow(source, replacing: old?.painter.rowPins)
         loom_host_redraw()
     }
 

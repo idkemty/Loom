@@ -84,7 +84,7 @@ public protocol LoomViewSurface: AnyObject {
     func textLink(at point: CGPoint) -> (element: Element, target: String)?
     func segmentFrames(of element: Element) -> [CGRect]
     func scrollsTitles(_ element: Element) -> Bool
-    func pinRows(of source: LoomViewSurface?)
+    func pinRows(of source: LoomViewSurface?, replacing old: LoomViewSurface?)
     func holdRowPins()
     func releaseRowPins(duration: Double, timing: LoomTiming)
     func shownFrame(of row: Element) -> (frame: CGRect, isClipped: Bool)
@@ -294,7 +294,7 @@ public extension LoomViewSurface {
     func skipNextAppearances() {}
     func shownOpacity(of element: Element) -> Double { element.style.opacity }
     func textLink(at point: CGPoint) -> (element: Element, target: String)? { nil }
-    func pinRows(of source: LoomViewSurface?) {}
+    func pinRows(of source: LoomViewSurface?, replacing old: LoomViewSurface?) {}
     func holdRowPins() {}
     func releaseRowPins(duration: Double, timing: LoomTiming) {}
     func shownFrame(of row: Element) -> (frame: CGRect, isClipped: Bool) { (RenderedInspection.frame(row) { _ in nil }, false) }
@@ -487,6 +487,8 @@ public final class LoomView: LoomHostView, LoomRuntimeDelegate, LoomDocumentHost
     var hostRules = LoomView.defaultHostRules { didSet { surface.session.hostRules = hostRules } }
     weak var scrollContentHost: LoomHostView?
     var viewportFollowers = LoomWeakSet<LoomHostView>()
+    weak var rowPinSource: LoomView?
+    var rowPinFollowers = LoomWeakSet<LoomView>()
     var viewportSlide: (end: Double, timing: LoomTiming)?
     public override var needsLayout: Bool { didSet { if needsLayout { enqueue() } } }
     var explicitLayoutDirection: LoomInterfaceDirection?
@@ -1018,6 +1020,8 @@ public final class LoomView: LoomHostView, LoomRuntimeDelegate, LoomDocumentHost
         surface.suspendsPointerTransforms = suspendsPointerTransforms
         adoptSwipeHooks()
         surface.textRules = textRules
+        if let rowPinSource { surface.pinRows(of: rowPinSource.surface, replacing: old) }
+        rowPinFollowers.live.forEach { $0.surface.pinRows(of: surface, replacing: nil) }
         attachPlugins(for: next)
         rebuildSlots()
         unmountHostedLayers()

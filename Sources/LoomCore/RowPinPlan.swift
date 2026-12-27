@@ -258,7 +258,7 @@ public struct LoomRowPinPlan {
         public let heldAway: Bool?
     }
 
-    public func placement(_ item: Item, at offset: CGFloat, scale: CGFloat, glide: [CGFloat]) -> Placement {
+    public func placement(_ item: Item, at offset: CGFloat, scale: CGFloat, heldAlong path: [CGFloat], awayAt spot: CGFloat) -> Placement {
         let top: CGFloat
         let leader: Int?
         if item.leading.isEmpty {
@@ -271,16 +271,9 @@ public struct LoomRowPinPlan {
         }
         let density = max(1, scale)
         func snap(_ y: CGFloat) -> CGFloat { (y * density).rounded() / density }
-        let distance = abs(top - item.pin.start)
-        let shift = distance < 0.01 ? snap(top) + snap(-offset) : snap(top - offset)
-        let held = isHeld(item, top: top, at: offset) || glide.contains { isHeld(item, at: offset + $0) }
-        return Placement(top: top, shift: shift, leader: leader, heldAway: held ? distance >= item.pin.height / 2 : nil)
-    }
-
-    public func placement(_ item: Item, at offset: CGFloat, scale: CGFloat, heldAlong path: [CGFloat], awayAt spot: CGFloat) -> Placement {
-        let base = placement(item, at: offset, scale: scale, glide: [])
+        let shift = abs(top - item.pin.start) < 0.01 ? snap(top) + snap(-offset) : snap(top - offset)
         let held = path.contains { isHeld(item, at: $0) }
-        return Placement(top: base.top, shift: base.shift, leader: base.leader, heldAway: held ? isAway(item, at: spot) : nil)
+        return Placement(top: top, shift: shift, leader: leader, heldAway: held ? isAway(item, at: spot) : nil)
     }
 
     public func shift(_ placement: Placement, origin: CGFloat, own: CGFloat, rowTop: CGFloat) -> CGFloat {
@@ -291,21 +284,13 @@ public struct LoomRowPinPlan {
         item.leading.isEmpty ? item.pin.top(at: offset) : item.pin.top(at: offset, below: item.leading, viewport: viewport)
     }
 
-    public func leader(of item: Item, at offset: CGFloat) -> Int? {
-        guard !item.leading.isEmpty else { return nil }
-        return item.pin.stacked(at: offset, below: item.leading, viewport: viewport).leader.map { item.leaders[$0] }
-    }
-
     public func isAway(_ item: Item, at offset: CGFloat) -> Bool {
         abs(top(item, at: offset) - item.pin.start) >= item.pin.height / 2
     }
 
     public func isHeld(_ item: Item, at offset: CGFloat) -> Bool {
-        isHeld(item, top: top(item, at: offset), at: offset)
-    }
-
-    private func isHeld(_ item: Item, top: CGFloat, at offset: CGFloat) -> Bool {
-        abs(top - item.pin.start) > LoomSpanPin.tolerance && top + item.pin.height > offset
+        let top = self.top(item, at: offset)
+        return abs(top - item.pin.start) > LoomSpanPin.tolerance && top + item.pin.height > offset
     }
 
     public func glide(_ item: Item, times: [TimeInterval], offsets: [CGFloat], from offset: CGFloat) -> (times: [TimeInterval], values: [CGFloat]) {
@@ -353,6 +338,21 @@ public final class LoomRowPinState {
 
     public func hold(scroll: Element?, rows: LoomPinRows?) {
         if before == nil { before = (placed, rows, scroll?.scrollOffset.y ?? 0, scroll?.frame.height ?? 0) }
+    }
+
+    public func hold(like old: LoomRowPinState) {
+        before = old.before.map { ([:], $0.rows, $0.offset, $0.viewport) }
+    }
+
+    public func placeHeld(in scroll: Element, scale: CGFloat) {
+        guard let before, let rows = before.rows else { return }
+        let offset = before.offset, plan = LoomRowPinPlan(elements.map { ($0.spec, $0.element.frame.height) }, rows: rows, viewport: before.viewport)
+        for (item, (element, _, own)) in zip(plan.items, elements) where placed[ObjectIdentifier(element)] == nil {
+            guard let item else { continue }
+            let placement = plan.placement(item, at: offset, scale: scale, heldAlong: [], awayAt: offset)
+            let shift = plan.shift(placement, origin: scroll.rowPinTop + scroll.frame.minY, own: own, rowTop: element.frame.minY)
+            placed[ObjectIdentifier(element)] = Placed(element: element, shift: shift, top: placement.top - offset, resting: item.pin.placed(at: offset), leader: nil)
+        }
     }
 
     public func updateWindow(rows: LoomPinRows, at offset: CGFloat, viewport: CGFloat, in runtime: LoomRuntime) -> Bool? {

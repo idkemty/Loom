@@ -8,10 +8,7 @@ import LoomNavigation
 @testable import LoomUI
 import XCTest
 
-final class ReloadPlaceTests: XCTestCase {
-    private let size = CGSize(width: 300, height: 300)
-    private var window: LoomViewWindow!
-    private var stage: DesktopStage!
+final class ReloadPlaceTests: LayerWindowTestCase {
     private var view: LoomView!
 
     private static func source(title: String = "Name", field: Bool = true, rows: String = "range(200) key i") -> String {
@@ -29,26 +26,15 @@ final class ReloadPlaceTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        prepareDesktopText()
-        DesktopStage.install()
+        size = CGSize(width: 300, height: 300)
         hold(Desktop.drawsFrames, true) { Desktop.drawsFrames = $0 }
-        Screen.isWindowActive = { true }
-    }
-
-    override func tearDown() {
-        (window, stage, view) = (nil, nil, nil)
-        Desktop.leaveStage()
-        LoomHostMotion.now = { LoomHostClock.now }
-        LoomHostMotion.onNeedsFrame = nil
-        Screen.isWindowActive = loom_host_active
-        super.tearDown()
+        hold(Screen.isWindowActive, { true }) { Screen.isWindowActive = $0 }
+        addTeardownBlock { [unowned self] in view = nil }
     }
 
     private func open(_ source: String) throws {
-        window = LoomViewWindow(size: size)
-        stage = try DesktopStage(window, title: "Reload")
-        view = LoomView(document: try LoomCompiler.compile(source), context: LoomUIContext(theme: .light, localize: { $0 }), frame: window.root.bounds, trust: .app)
-        window.root.addSubview(view)
+        view = LoomView(document: try LoomCompiler.compile(source), context: LoomUIContext(theme: .light, localize: { $0 }), frame: CGRect(origin: .zero, size: size), trust: .app)
+        try openWindow("Reload", with: view)
         draw()
     }
 
@@ -58,8 +44,9 @@ final class ReloadPlaceTests: XCTestCase {
         }
     }
 
-    private func reload(_ source: String) throws {
-        view.reload(context: view.context, document: try LoomCompiler.compile(source))
+    private func reload(_ source: String, in changed: LoomView? = nil) throws {
+        let changed: LoomView = changed ?? view
+        changed.reload(context: changed.context, document: try LoomCompiler.compile(source))
         draw()
     }
 
@@ -118,6 +105,46 @@ final class ReloadPlaceTests: XCTestCase {
         try reload(Self.source(title: "Full name"))
         XCTAssertEqual(try element("feed").scrollOffset.y, 1005)
         XCTAssertEqual(ended, [false])
+    }
+
+    func testPinsStayBesideTheRowsOfAnotherViewThroughNewDocuments() throws {
+        func photos(_ width: Int) -> String {
+            "ZStack(alignment: .topLeading) { for run in range(3) key run { Rect().frame(width: \(width), height: 36).rowPin(from: run * 5, to: run * 5 + 3, line: 10, edge: .bottom).id(\"p\\(run)\") } }.fillWidth().fillHeight()"
+        }
+        try open(Self.source())
+        let pins = LoomView(document: try LoomCompiler.compile(photos(36)), context: view.context, frame: window.root.bounds, trust: .app)
+        window.root.addSubview(pins)
+        func check(_ tops: [CGFloat], travel: CGFloat = 0, _ message: String) throws {
+            let screen = try XCTUnwrap(pins.surface as? Screen), shown = try ["p0", "p1", "p2"].map { try XCTUnwrap(pins.element(id: $0)) }
+            XCTAssertEqual(shown.map { screen.window($0).apply(.zero).y }, tops, message)
+            let pose = screen.painter.rowPins?.pose(of: shown[0], at: screen.painter.time)?.shift, rest = screen.painter.rowPins?.shift(of: shown[0])
+            XCTAssertEqual((pose ?? 0) - (rest ?? 0), travel, accuracy: 0.5, message)
+        }
+        for (list, held, places) in [(view, false, [69, 139, 225]), (view, true, [69, 139, 225]), (nil, false, [0, 0, 0])] as [(LoomView?, Bool, [CGFloat])] {
+            pins.pinRows(to: list)
+            for (index, order) in [[pins], [view!], [pins, view!], [view!, pins]].enumerated() {
+                let message = "\(places) \(held) \(index)"
+                view.scroll(try element("feed"), toOffset: 0, animated: false)
+                draw()
+                if held { pins.holdRowPins() }
+                view.scroll(try element("feed"), toOffset: 60, animated: false)
+                for changed in order {
+                    try reload(changed === pins ? photos(index) : Self.source(title: "\(index)"), in: changed)
+                    try check(held ? [129, 185, 285] : places, message)
+                }
+                pins.surface.releaseRowPins(duration: 1000, timing: .named("linear"))
+                draw()
+                try check(places, travel: held ? 60 : 0, message)
+            }
+        }
+        pins.pinRows(to: view)
+        weak var closed = view
+        view.removeFromSuperview()
+        view = nil
+        draw()
+        XCTAssertNil(closed)
+        try reload(photos(36), in: pins)
+        try check([0, 0, 0], "closed")
     }
 
     func testAHiddenViewKeepsItsPlaceThroughANewDocument() throws {
