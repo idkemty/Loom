@@ -1,4 +1,7 @@
-use loom_glass::wave::{WaveModel, WaveRandom, WaveSpec};
+use loom_glass::wave::{DiscModel, WaveFields, WaveModel, WaveRandom, WaveSpec};
+use loom_glass::wave_rules::{
+    BAR_ALPHAS, COLOR_DURATION, DISC_ALPHAS, WaveColors, WaveShapes, color_progress, should_animate_wave, step,
+};
 
 #[test]
 fn seeded_draws_stay_in_range_and_copy_the_random_state() {
@@ -81,4 +84,212 @@ fn the_same_draws_give_the_shapes_of_the_reference_waves() {
             assert!((a - b).abs() < 0.00001, "frame {frame}, value {i}: {a} vs {b}");
         }
     }
+}
+
+fn spec(fields: WaveFields) -> WaveSpec {
+    WaveSpec::new(WaveFields { seed: fields.seed.or(Some(7)), ..fields })
+}
+
+fn round(disc: f64) -> WaveSpec {
+    spec(WaveFields { disc: Some(disc), ..Default::default() })
+}
+
+fn shapes(spec: &WaveSpec) -> WaveShapes {
+    let mut shapes = WaveShapes::default();
+    assert!(shapes.configure(spec, &WaveSpec::default()));
+    shapes
+}
+
+#[test]
+fn seeds_repeat_and_unseeded_models_differ() {
+    let shape = |seed| WaveModel::new(3, seed).parameters(200., &WaveSpec::default());
+    assert_eq!(shape(Some(7)), shape(Some(7)));
+    assert_ne!(shape(Some(7)), shape(Some(8)));
+    assert_ne!(shape(None), shape(None));
+}
+
+#[test]
+fn copied_models_advance_independently_from_the_same_random_state() {
+    let spec = WaveSpec::default();
+    let mut bar = WaveModel::new(3, Some(i64::MAX));
+    bar.advance(0.6);
+    let mut other = bar.clone();
+    other.set_level(1.);
+    other.advance(2.);
+    assert_eq!(bar.target(), 0.);
+    assert_ne!(bar.parameters(180., &spec), other.parameters(180., &spec));
+    bar.set_level(1.);
+    bar.advance(2.);
+    assert_eq!(bar.parameters(180., &spec), other.parameters(180., &spec));
+
+    let mut disc = DiscModel::new(Some(0));
+    let mut lifted = disc.clone();
+    lifted.set_active(true);
+    lifted.advance(1.5);
+    assert!(disc.is_settled() && !disc.is_active());
+    assert_ne!(disc.presence(), lifted.presence());
+    disc.set_active(true);
+    disc.advance(1.5);
+    assert_eq!(disc.parameters(60., false), lifted.parameters(60., false));
+}
+
+#[test]
+fn the_spec_reads_its_arguments_and_the_natural_height() {
+    let plain = WaveSpec::default();
+    assert_eq!(plain.overflow(), (20_f64 * 1.7 * 0.25 * 1.3 + 16. + 2. + 18. + 0.5).ceil());
+    assert_eq!(plain.height(), 35. + plain.overflow());
+    let own = WaveSpec::new(WaveFields {
+        rest: Some(40.),
+        max: Some(2.),
+        crests: Some(2.),
+        travel: Some(0.),
+        amplitude: Some(f64::NAN),
+        seed: Some(3),
+        ..Default::default()
+    });
+    assert_eq!([own.rest, own.max_level, own.travel, own.amplitude], [40., 2., 0., 20.]);
+    assert_eq!((own.crests, own.seed, own.disc), (2, Some(3), None));
+    assert!(own.animated && !own.flat);
+    let flat = spec(WaveFields { flat: true, ..Default::default() });
+    let values = WaveModel::new(3, Some(1)).parameters(100., &flat);
+    assert!(values[..24].iter().skip(1).step_by(2).all(|y| *y == 0.));
+}
+
+#[test]
+fn only_another_seed_or_number_of_crests_restarts_the_wave() {
+    let first = spec(WaveFields::default());
+    let mut wave = shapes(&first);
+    wave.advance(0.4);
+    let moved = wave.parameters(200., &first);
+    let calm = WaveSpec { amplitude: 9., travel: 3., flat: true, animated: false, ..first };
+    assert!(!wave.configure(&calm, &first));
+    assert_eq!(wave.parameters(200., &first), moved);
+    assert!(wave.configure(&WaveSpec { crests: 2, ..first }, &first));
+    assert!(wave.configure(&first, &WaveSpec { seed: Some(8), ..first }));
+    assert_eq!(wave.parameters(200., &first).unwrap(), WaveModel::new(3, Some(7)).parameters(200., &first));
+}
+
+#[test]
+fn a_disc_lasts_as_long_as_the_spec_has_one() {
+    let bar = spec(WaveFields::default());
+    let mut wave = shapes(&bar);
+    assert!(wave.disc().is_none());
+    assert!(!wave.configure(&round(60.), &bar));
+    assert!(wave.disc().unwrap().is_active());
+    wave.advance(0.4);
+    let presence = wave.disc().unwrap().presence();
+    assert!(!wave.configure(&WaveSpec { animated: false, ..round(80.) }, &round(60.)));
+    assert_eq!(wave.disc().unwrap().presence(), presence);
+    assert!(!wave.disc().unwrap().is_active());
+    let other = WaveSpec { seed: Some(8), ..round(80.) };
+    assert!(wave.configure(&other, &round(60.)));
+    assert_ne!(wave.disc().unwrap().presence(), presence);
+    assert!(!wave.configure(&WaveSpec { disc: None, ..other }, &other));
+    assert!(wave.disc().is_none());
+}
+
+#[test]
+fn a_level_is_heard_once_until_the_wave_restarts() {
+    let first = spec(WaveFields::default());
+    let mut wave = shapes(&first);
+    assert_eq!([0., 0., 0.5].map(|level| wave.hears(level)), [true, false, true]);
+    assert!(!wave.configure(&WaveSpec { max_level: 3., ..first }, &first));
+    assert!(!wave.hears(0.5));
+    assert!(wave.configure(&WaveSpec { seed: Some(8), ..first }, &first));
+    assert!(wave.hears(0.5));
+}
+
+#[test]
+fn a_level_is_a_share_of_the_maximum() {
+    let round = WaveSpec { max_level: 2., ..round(60.) };
+    let mut wave = shapes(&round);
+    wave.set_level(0.5, &round);
+    assert_eq!([wave.model().unwrap().target(), wave.disc().unwrap().target()], [0.25, 0.25]);
+}
+
+#[test]
+fn only_the_shown_shape_moves() {
+    let (bar, round) = (spec(WaveFields::default()), round(60.));
+    let mut wave = shapes(&round);
+    let model = |wave: &WaveShapes| wave.model().unwrap().parameters(200., &bar);
+    let (still, resting) = (model(&wave), wave.parameters(200., &round));
+    wave.advance(0.4);
+    assert_eq!(model(&wave), still);
+    assert_ne!(wave.parameters(200., &round), resting);
+    assert_eq!(wave.parameters(200., &round).unwrap(), wave.disc().unwrap().parameters(60., false));
+    assert!(!wave.configure(&bar, &round));
+    wave.advance(0.4);
+    assert_ne!(model(&wave), still);
+    assert_eq!(wave.parameters(200., &bar).unwrap(), model(&wave));
+}
+
+#[test]
+fn nothing_is_drawn_before_the_first_configuration() {
+    assert!(WaveShapes::default().parameters(200., &WaveSpec::default()).is_none());
+}
+
+#[test]
+fn frames_run_only_while_a_wave_moves() {
+    assert_eq!(COLOR_DURATION, 0.3);
+    assert_eq!((BAR_ALPHAS, DISC_ALPHAS), ([0.35, 0.55, 1.], [0.15, 0.3, 1.]));
+    assert_eq!([-0.1, 1.].map(color_progress), [0., 1.]);
+    assert!((color_progress(0.15) - 0.5).abs() < 1e-12);
+    assert_eq!([0.01, 1., 0., -1.].map(step), [0.01, 0.05, 1. / 60., 1. / 60.]);
+    let moves = |flat, calm, settled, animated, active| should_animate_wave(flat, || calm, settled, animated, || active);
+    assert!(!moves(true, false, Some(false), true, true));
+    assert!(moves(false, false, Some(false), false, false));
+    assert!(!moves(false, false, Some(true), true, true));
+    assert!(moves(false, false, None, true, true));
+    assert!(!moves(false, false, None, true, false));
+    assert!(!moves(false, false, None, false, true));
+    assert!(!moves(false, true, None, true, true) && !moves(false, true, Some(false), true, true));
+}
+
+fn mix(from: &f64, to: &f64, share: f64) -> f64 {
+    from + (to - from) * share
+}
+
+fn colors() -> WaveColors<i32, f64> {
+    let mut colors = WaveColors::default();
+    assert!(colors.change(vec![0], true));
+    assert!(!colors.is_fading(), "the first colours are there at once");
+    colors.show(vec![0.], mix);
+    colors
+}
+
+#[test]
+fn other_colors_fade_over_300_milliseconds_from_what_is_shown() {
+    let near = |wave: &WaveColors<i32, f64>, value: f64| assert!((wave.shown()[0] - value).abs() < 1e-9, "{value}");
+    let mut wave = colors();
+    assert!(!wave.change(vec![0], true) && !wave.is_fading());
+    assert!(wave.change(vec![1], true));
+    for step in 0..3 {
+        wave.show(vec![1.], mix);
+        near(&wave, f64::from(step) / 6.);
+        wave.advance(0.05);
+    }
+    wave.show(vec![1.], mix);
+    near(&wave, 0.5);
+    assert!(wave.change(vec![3], true));
+    wave.show(vec![3.], mix);
+    near(&wave, 0.5);
+    wave.advance(0.15);
+    wave.show(vec![3.], mix);
+    near(&wave, 1.75);
+    wave.advance(0.14);
+    assert!(wave.is_fading());
+    wave.advance(0.02);
+    assert!(!wave.is_fading());
+    wave.show(vec![3.], mix);
+    assert_eq!(wave.shown(), [3.]);
+}
+
+#[test]
+fn a_change_without_a_fade_is_there_at_once_and_ends_the_fade_before() {
+    let mut wave = colors();
+    assert!(wave.change(vec![1], true));
+    assert!(wave.change(vec![2], false));
+    assert!(!wave.is_fading());
+    wave.show(vec![2.], mix);
+    assert_eq!(wave.shown(), [2.]);
 }

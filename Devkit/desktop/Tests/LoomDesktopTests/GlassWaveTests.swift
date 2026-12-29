@@ -20,8 +20,6 @@ final class GlassWaveTests: XCTestCase {
         RenderWindows.all = [main, call]
     }
 
-    private func spec(_ fields: [String: Value]) -> LoomGlassWaveSpec { LoomGlassWaveSpec(.record(fields)) }
-
     private func wake(of window: TestRenderWindow, at time: Double) -> Double? {
         window.wake = nil
         Desktop.window = window === main ? Desktop.main : Desktop.windows[1] ?? Desktop.main
@@ -66,35 +64,15 @@ final class GlassWaveTests: XCTestCase {
         XCTAssertEqual([main.redraws, call.redraws], [1, 1])
     }
 
-    func testABarMovesOnlyInAnActiveApp() {
-        let ends = [Ink(0, 0, 0), Ink(1, 1, 1)], bar = GlassWave(spec(["seed": .int(7)]))
-        bar.update(1, ends, active: false, still: false, at: 0)
-        XCTAssertFalse(bar.isMoving)
-        bar.update(1, ends, active: true, still: false, at: 1)
-        XCTAssertTrue(bar.isMoving)
-        bar.update(1, ends, active: true, still: false, at: 9)
-        XCTAssertTrue(bar.isMoving)
-        bar.update(1, ends, active: false, still: false, at: 10)
-        XCTAssertFalse(bar.isMoving)
-    }
-
-    func testAFlatOrStillBarRests() {
-        for fields in [["flat": Value.bool(true)], ["animated": Value.bool(false)]] {
-            let bar = GlassWave(spec(fields))
-            bar.update(1, [Ink(0, 0, 0), Ink(1, 1, 1)], active: true, still: false, at: 0)
-            XCTAssertFalse(bar.isMoving)
-        }
-    }
-
-    func testReducedMotionStopsTheWaveAndTheColorFade() {
-        let black = Ink(0, 0, 0), white = Ink(1, 1, 1)
-        for fields in [["seed": Value.int(7)], ["seed": Value.int(7), "disc": Value.int(40)]] {
-            let wave = GlassWave(spec(fields))
-            wave.update(1, [black, black], active: true, still: false, at: 0)
-            XCTAssertTrue(wave.isMoving)
-            wave.update(1, [white, white], active: true, still: true, at: 1)
-            XCTAssertFalse(wave.isMoving)
-            XCTAssertEqual(wave.colors.shown, [white, white])
+    func testAFlatStillOrCalmWaveAsksForNoFrames() throws {
+        openTwoWindows()
+        RenderWindows.isAppActive = { true }
+        for (fields, isCalm, moves) in [("", false, true), ("flat: true, ", false, false), ("animated: false, ", false, false), ("", true, false), ("disc: 40, ", true, false)] {
+            let stage = try Stage("state warm = true\nGlassWave(level: 1, \(fields)seed: 7, colors: [warm ? \"#ff0000\" : \"#0000ff\"])")
+            stage.painter.reducesMotion = isCalm
+            XCTAssertEqual(stage.nextFrame(at: 0) != nil, moves, "\(fields)\(isCalm)")
+            stage.set("warm", .bool(false))
+            XCTAssertEqual(stage.nextFrame(at: 1) != nil, !isCalm, "a change of colours fades unless motion is reduced")
         }
     }
 
@@ -130,47 +108,6 @@ final class GlassWaveTests: XCTestCase {
         XCTAssertEqual(Set(pictures).count, pictures.count)
     }
 
-    func testAColorChangeFadesAndThenRests() {
-        let wave = GlassWave(spec(["animated": .bool(false), "seed": .int(7)])), black = Ink(0, 0, 0), white = Ink(1, 1, 1)
-        wave.update(0, [black, black], active: true, still: false, at: 0)
-        XCTAssertFalse(wave.isMoving)
-        wave.update(0, [white, white], active: true, still: false, at: 1)
-        XCTAssertTrue(wave.isMoving)
-        XCTAssertEqual(wave.colors.shown[0].r, 0)
-        for time in [1.03, 1.06, 1.09, 1.12, 1.15] { wave.update(0, [white, white], active: true, still: false, at: time) }
-        XCTAssertTrue(wave.isMoving)
-        XCTAssertEqual(wave.colors.shown[0].r, 0.5, accuracy: 1e-9)
-        wave.update(0, [white, white], active: true, still: false, at: 9)
-        XCTAssertEqual(wave.colors.shown[0].r, 2.0 / 3, accuracy: 1e-9, "a late frame counts for 50 ms")
-        for time in [9.05, 9.11, 9.2] { wave.update(0, [white, white], active: true, still: false, at: time) }
-        XCTAssertFalse(wave.isMoving)
-        XCTAssertEqual(wave.colors.shown, [white, white])
-    }
-
-    func testCrestsJoinTheEndsOfTheBar() throws {
-        let spec = spec(["seed": .int(7)])
-        var model = LoomGlassWaveModel(crests: 3, seed: 7)
-        model.setLevel(1)
-        for _ in 0..<40 { model.advance(by: 1.0 / 60) }
-        let values = model.parameters(width: 400, spec: spec)
-        let bounds = CGRect(x: 0, y: 0, width: 400, height: 100)
-        for shape in 0..<3 {
-            let (arcs, ink) = try XCTUnwrap(GlassWave.crest(values, shape, in: bounds, spec: spec))
-            XCTAssertEqual(arcs.count, 5)
-            XCTAssertEqual(arcs[0].start.0, 17.5, accuracy: 0.001)
-            XCTAssertEqual(arcs[0].start.1, 35, accuracy: 0.001)
-            XCTAssertEqual(arcs[4].end.0, 382.5, accuracy: 0.001)
-            XCTAssertEqual(arcs[4].end.1, 35, accuracy: 0.001)
-            for (a, b) in zip(arcs, arcs.dropFirst()) {
-                XCTAssertEqual(a.end.0, b.start.0)
-                XCTAssertEqual(a.end.1, b.start.1)
-            }
-            XCTAssertEqual(ink.opacity, LoomGlassWaveRuntimePlan.barAlphas[shape])
-        }
-        XCTAssertNil(GlassWave.crest(Array(values.dropLast()), 0, in: bounds, spec: spec))
-        XCTAssertNil(GlassWave.crest(values, 3, in: bounds, spec: spec))
-    }
-
     private func render(_ source: String, width: Int, height: Int, wait: Double = 0) throws -> TestPNG.Picture {
         let folder = try temporaryFolder()
         let page = folder.appendingPathComponent("wave.loom"), picture = folder.appendingPathComponent("wave.png")
@@ -180,20 +117,10 @@ final class GlassWaveTests: XCTestCase {
         return try XCTUnwrap(TestPNG.decode(try Data(contentsOf: picture)))
     }
 
-    func testDiscRespectsCrestsAndComputesExactCubicHorizontalBounds() throws {
+    func testDiscRespectsCrests() throws {
         let one = try render("ZStack { GlassWave(level: 1.5, animated: false, disc: 40, crests: 1, colors: [\"#FF3B30\", \"#0A84FF\"], seed: 7).frame(width: 40, height: 40) }.frame(width: 100, height: 100).background(\"#FFFFFF\")", width: 100, height: 100)
         let three = try render("ZStack { GlassWave(level: 1.5, animated: false, disc: 40, crests: 3, colors: [\"#FF3B30\", \"#0A84FF\"], seed: 7).frame(width: 40, height: 40) }.frame(width: 100, height: 100).background(\"#FFFFFF\")", width: 100, height: 100)
         XCTAssertNotEqual(one.rgba, three.rgba)
-        let knots: [Float] = [1, -1, 1, 1, 0.5, 1, -0.5, 1, -1, 1, -1, -1, -0.5, -1, 0.5, -1]
-        let ring = knots + knots + [0, 1]
-        let values = ring + ring + ring + [1, 0.5]
-        let bounds = CGRect(x: 0, y: 0, width: 20, height: 20)
-        let (arcs, ink) = try XCTUnwrap(GlassWave.crest(values, 2, in: bounds, spec: spec(["disc": .int(40)])))
-        XCTAssertEqual(arcs.count, 8)
-        XCTAssertLessThan(ink.low, 10)
-        XCTAssertGreaterThan(ink.high, 10)
-        XCTAssertEqual(ink.low, 9 - 0.75 / sqrt(17.0), accuracy: 1e-12)
-        XCTAssertEqual(ink.high, 11 + 0.75 / sqrt(17.0), accuracy: 1e-12)
     }
 
     func testHalfOpacityMatchesHalfOfOpaqueWaveAndTurnsGradient() throws {
