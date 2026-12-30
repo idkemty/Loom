@@ -2513,6 +2513,21 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn token_query_keeps_typing_after_a_click() {
+        use Input::{Bool, Int, Null, Text};
+
+        let id = token_field(0, "", "");
+        send_to_field(id, &[Int(16), Text("find"), Int(0)]);
+        let (x, y) = (Int(160), Int(95));
+        send_to_field(id, &[Int(0), x, y, Int(1)]);
+        send_to_field(id, &[Int(16), Null, x, y, Int(1), Bool(false)]);
+        send_to_field(id, &[Int(1), x, y, Null, Bool(false), Int(1)]);
+        send_to_field(id, &[Int(12), Text("b")]);
+        assert_eq!(field_state(id), ("change b, ".into(), "b".into(), Some((1..1, None))));
+        assert!(crate::free(id));
+    }
+
+    #[test]
     fn token_clear_keeps_the_other_editor_until_a_chip_is_chosen() {
         use Input::{Bool, Double, Int, Null, Text};
 
