@@ -37,7 +37,7 @@ extension LoomView {
         let scaling = LoomPressFeedback.scaling(of: e, pressed: on, allowed: Self.allowsPressScaling)
         let scale = on ? e.style.pressScale : 1
         let scaled = scaling == .animated && pressRustLayers(of: e, CATransform3DMakeScale(scale, scale, 1), by: LoomView.pressSpring(keyPath: "transform", on: on), forKey: LoomView.pressScaleKey)
-        guard scaling != .none, let l = e.appKitLayer else { return scaled }
+        guard scaling != .none, let l = e.appKitLayer else { return scaled || scaling == .switchedOff }
         if scaling == .animated, LoomView.pressScale(l, e.style.pressScale, on) { followPress(of: e, layer: l) }
         return true
     }
