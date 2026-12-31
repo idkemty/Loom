@@ -327,6 +327,31 @@ fn a_frozen_bus_does_not_hold_the_notifications() {
 }
 
 #[test]
+fn quitting_does_not_wait_for_a_frozen_bus() {
+    let _one = ONE_BUS.lock().unwrap();
+    let (daemon, address) = bus::testing::daemon();
+    let (service, calls) = server(&address);
+    let (receive, events) = told();
+    let connection = connect(bus::testing::client(&address), receive).unwrap();
+    service.reply(&next(&calls, "GetCapabilities").header(), &vec!["actions", "body"]).unwrap();
+    wait_for(&events, |event| matches!(event, Event::Ready));
+    assert_eq!(show(connection, "m1").ticket, 1);
+    service.reply(&next(&calls, "Notify").header(), &7u32).unwrap();
+    wait_for(&events, |event| matches!(event, Event::Delivered(1)));
+
+    daemon.signal("-STOP");
+    let (send, removed) = mpsc::channel();
+    thread::spawn(move || {
+        loom_notifications_remove_shown(connection);
+        send.send(())
+    });
+    assert_eq!(removed.recv_timeout(bus::PATIENCE), Ok(()));
+    daemon.signal("-CONT");
+    assert_eq!(next(&calls, "CloseNotification").body().deserialize::<u32>().unwrap(), 7);
+    disconnect(daemon);
+}
+
+#[test]
 fn notifications_keep_their_actions_hints_and_replies() {
     let _one = ONE_BUS.lock().unwrap();
     let (daemon, address) = bus::testing::daemon();
@@ -1863,6 +1888,17 @@ fn center_the_app_plays_the_sound_when_the_server_cannot() {
     assert_eq!(sounds_for(&[Some("default")], &["body", "sound"], None, false, Duration::ZERO), Vec::<String>::new());
     assert_eq!(sounds_for(&[Some("default")], &["body"], None, true, Duration::ZERO), Vec::<String>::new());
     assert_eq!(sounds_for(&[Some("default"), Some("/tone.ogg")], &["body"], None, false, Duration::from_secs(60)), ["message-new-instant"]);
+}
+
+#[test]
+fn center_several_messages_make_one_sound() {
+    let played = |names: &[Option<&str>]| sounds_for(names, &["body"], None, false, Duration::from_secs(60));
+    assert_eq!(played(&[Some("/first.ogg"), Some("/second.ogg"), Some("default")]), ["/first.ogg"]);
+}
+
+#[test]
+fn center_a_silent_message_does_not_hold_back_the_next_sound() {
+    assert_eq!(sounds_for(&[None, Some("/second.ogg")], &["body"], None, false, Duration::from_secs(60)), ["/second.ogg"]);
 }
 
 #[test]
